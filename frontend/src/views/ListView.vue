@@ -135,14 +135,6 @@ const passthroughCount = computed(() => store.counts.passthrough)
 const streamingCount = computed(() => store.counts.streaming)
 const errorCount = computed(() => store.counts.error)
 
-/** 当前会话筛选的展示标签：从已加载记录中查找会话头来源以复用 sessionLabel */
-const activeSessionLabel = computed(() => {
-  const sid = store.sessionFilter
-  if (!sid) return ''
-  const row = store.items.find(r => r.sessionId === sid)
-  return sessionLabel(sid, row?.sessionIdKey)
-})
-
 function clearSessionFilter() {
   store.setSessionFilter(store.sessionFilter)
 }
@@ -171,20 +163,6 @@ function formatCacheHit(cache: number, total: number): string {
   if (!total) return '0%'
   return (cache / total * 100).toFixed(2) + '%'
 }
-
-const SESSION_KEY_ABBREV: Record<string, string> = {
-  'x-claude-code-session-id': 'CC',
-  'session_id': 'Codex',
-  'x-amp-thread-id': 'AMP',
-  'x-grok-conv-id': 'Grok',
-  'x-session-affinity': 'Affinity',
-}
-
-function sessionLabel(sid?: string, key?: string): string {
-  if (!sid || !key) return '-'
-  const abbrev = SESSION_KEY_ABBREV[key] ?? (key.endsWith('session-id') ? key.replace(/[-_]?session-id$/i, '').slice(0, 8) : key.slice(0, 6))
-  return abbrev + ' ' + sid.slice(0, 8)
-}
 </script>
 
 <template>
@@ -201,7 +179,7 @@ function sessionLabel(sid?: string, key?: string): string {
       </div>
       <div class="top-actions">
         <span v-if="store.sessionFilter" class="session-chip" :title="store.sessionFilter">
-          会话: {{ activeSessionLabel }}
+          <span class="session-chip-id">会话 {{ store.sessionFilter }}</span>
           <button class="session-chip-close" @click="clearSessionFilter" title="清除会话筛选">×</button>
         </span>
         <input v-model="searchQuery" placeholder="搜索路径、模型、请求、响应…" class="search-input" />
@@ -288,12 +266,13 @@ function sessionLabel(sid?: string, key?: string): string {
                 <span v-else>{{ row.record.preview }}</span>
               </td>
               <td class="cell-session" :title="row.record.sessionId || undefined">
-                <span
+                <button
                   v-if="row.record.sessionId"
                   class="session-link"
+                  type="button"
                   :class="{ active: store.sessionFilter === row.record.sessionId }"
                   @click.stop="store.setSessionFilter(row.record.sessionId)"
-                >{{ sessionLabel(row.record.sessionId, row.record.sessionIdKey) }}</span>
+                >{{ row.record.sessionId }}</button>
                 <span v-else>-</span>
               </td>
               <td class="cell-duration">
@@ -401,17 +380,23 @@ tbody tr:last-child td { border-bottom: none; }
 .cell-status { white-space: nowrap; text-align: center; }
 .cell-preview { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-secondary); }
 .cell-session { white-space: nowrap; font-family: var(--font-mono); font-size: 0.76rem; color: var(--text-muted); text-align: center; }
-.session-link { cursor: pointer; padding: 2px 6px; border-radius: var(--radius-sm); transition: background .15s, color .15s; }
+/* 只通过样式缩略会话 ID，筛选值和提示仍使用完整 ID。 */
+.session-link, .session-chip-id { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.session-link {
+  max-width: 100%; vertical-align: middle; cursor: pointer; padding: 2px 6px; border: none;
+  color: inherit; font: inherit; background: transparent; border-radius: var(--radius-sm);
+  transition: background .15s, color .15s;
+}
 .session-link:hover { background: var(--bg-inset); color: var(--text-secondary); }
 .session-link.active { background: #e0e7ff; color: #3730a3; }
 .session-chip {
   display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px;
   border-radius: var(--radius-sm); background: #e0e7ff; color: #3730a3;
   font-size: 0.78rem; font-family: var(--font-mono); white-space: nowrap;
-  max-width: 240px; overflow: hidden; text-overflow: ellipsis;
+  max-width: 240px; min-width: 0;
 }
 .session-chip-close {
-  border: none; background: transparent; color: #3730a3; cursor: pointer;
+  flex-shrink: 0; border: none; background: transparent; color: #3730a3; cursor: pointer;
   font-size: 0.95rem; line-height: 1; padding: 0; margin-left: 2px;
 }
 .session-chip-close:hover { color: #1e1b4b; }

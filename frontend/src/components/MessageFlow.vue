@@ -53,23 +53,16 @@ const totalGroupCount = computed(() => groups.value.length)
 const expandedGroupIds = ref(new Set<string>())
 const activeGroupId = ref('')
 const groupElements = new Map<string, HTMLElement>()
-const rootEl = ref<HTMLElement | null>(null)
+const scrollBody = ref<HTMLElement | null>(null)
 const activeGroupIndex = computed(() => groups.value.findIndex(group => group.id === activeGroupId.value))
 const activeGroupPosition = computed(() => activeGroupIndex.value >= 0 ? activeGroupIndex.value + 1 : 0)
-const renderedGroupIds = ref(new Set<string>())
-const pinnedGroupIds = ref(new Set<string>())
-const renderWindowSize = 2
-
-watch(groups, nextGroups => {
+watch(groups, (nextGroups, previousGroups) => {
   const nextIds = new Set(nextGroups.map(group => group.id))
-  const expanded = new Set([...expandedGroupIds.value].filter(id => nextIds.has(id)))
-  for (const group of nextGroups) {
-    if (!expandedGroupIds.value.has(group.id)) expanded.add(group.id)
-  }
-  expandedGroupIds.value = expanded
+  // 首次只展开开头的三组。分组更新时保留用户的展开和折叠操作。
+  expandedGroupIds.value = new Set(previousGroups
+    ? [...expandedGroupIds.value].filter(id => nextIds.has(id))
+    : nextGroups.slice(0, 3).map(group => group.id))
   if (!nextIds.has(activeGroupId.value)) activeGroupId.value = nextGroups[0]?.id ?? ''
-  const activeIndex = nextGroups.findIndex(group => group.id === activeGroupId.value)
-  updateRenderedGroups(activeIndex < 0 ? 0 : activeIndex)
 }, { immediate: true })
 
 function isGroupExpanded(groupId: string): boolean {
@@ -77,11 +70,9 @@ function isGroupExpanded(groupId: string): boolean {
 }
 
 function toggleGroup(groupId: string) {
-  const expanded = new Set(expandedGroupIds.value)
+  const expanded = expandedGroupIds.value
   if (expanded.has(groupId)) expanded.delete(groupId)
   else expanded.add(groupId)
-  expandedGroupIds.value = expanded
-  if (expanded.has(groupId)) renderGroup(groupId)
 }
 
 function setGroupElement(groupId: string, element: Element | ComponentPublicInstance | null) {
@@ -89,37 +80,18 @@ function setGroupElement(groupId: string, element: Element | ComponentPublicInst
   else groupElements.delete(groupId)
 }
 
-/** 消息流内容的滚动容器（顶栏固定，仅 .msg-flow-body 滚动） */
-function scrollContainerOf(el: HTMLElement | null): HTMLElement | null {
-  return el?.querySelector<HTMLElement>('.msg-flow-body') ?? null
-}
-
-/** 累加 offsetTop 到滚动容器，得到目标相对容器的静态偏移（不受当前滚动位置影响） */
-function offsetTopWithin(target: HTMLElement, container: HTMLElement): number {
-  let top = 0
-  let el: HTMLElement | null = target
-  while (el && el !== container) {
-    top += el.offsetTop
-    el = el.offsetParent as HTMLElement | null
-  }
-  return top
-}
-
 function focusGroup(index: number) {
   const group = groups.value[index]
   if (!group) return
   activeGroupId.value = group.id
-  updateRenderedGroups(index)
-  const expanded = new Set(expandedGroupIds.value)
-  expanded.add(group.id)
-  expandedGroupIds.value = expanded
+  expandedGroupIds.value.add(group.id)
   nextTick(() => {
-    const container = scrollContainerOf(rootEl.value)
+    const container = scrollBody.value
     const target = groupElements.get(group.id)
-    if (!container || !target) return
-    const head = rootEl.value?.querySelector<HTMLElement>('.msg-flow-sticky-head')
-    const offset = offsetTopWithin(target, container) - (head?.offsetHeight ?? 0)
-    container.scrollTop = Math.max(offset, 0)
+    if (!container || !target || activeGroupId.value !== group.id) return
+    // 顶栏在滚动容器之外。待目标正文挂载后，再按容器的可视区域定位。
+    const offset = target.getBoundingClientRect().top - container.getBoundingClientRect().top
+    container.scrollTop += offset - container.clientTop
   })
 }
 
@@ -135,29 +107,6 @@ function focusNextGroup() {
 function timelineTitle(group: MessageFlowGroupDescriptor, index: number): string {
   return `#${index + 1} ${group.title} ${group.badges.join(' ')}`
 }
-
-function shouldRenderGroupBody(groupId: string): boolean {
-  return renderedGroupIds.value.has(groupId)
-}
-
-function renderGroup(groupId: string) {
-  pinnedGroupIds.value = new Set([...pinnedGroupIds.value, groupId])
-  if (!renderedGroupIds.value.has(groupId)) {
-    renderedGroupIds.value = new Set([...renderedGroupIds.value, groupId])
-  }
-}
-
-function updateRenderedGroups(centerIndex: number) {
-  const nextRendered = new Set(pinnedGroupIds.value)
-  const start = Math.max(centerIndex - renderWindowSize, 0)
-  const end = Math.min(centerIndex + renderWindowSize, groups.value.length - 1)
-  for (let index = start; index <= end; index++) {
-    const group = groups.value[index]
-    if (group) nextRendered.add(group.id)
-  }
-  renderedGroupIds.value = nextRendered
-}
-
 
 function buildGroups(body: Record<string, unknown>, fmt: MessageFlowFormat, previousBody?: Record<string, unknown>): MessageFlowGroupDescriptor[] {
   const groups: MessageFlowGroupDescriptor[] = [
@@ -551,7 +500,7 @@ function arrayOfRecords(value: unknown): Record<string, unknown>[] {
 </script>
 
 <template>
-  <div class="msg-flow" ref="rootEl">
+  <div class="msg-flow">
     <div class="msg-flow-sticky-head">
       <div class="msg-flow-toolbar">
         <span class="msg-flow-total">总数 {{ totalGroupCount }}</span>
@@ -563,7 +512,7 @@ function arrayOfRecords(value: unknown): Record<string, unknown>[] {
         本次新增 {{ newGroupCount }} 组内容
       </div>
     </div>
-    <div class="msg-flow-body">
+    <div class="msg-flow-body" ref="scrollBody">
     <div
       v-for="(group, index) in groups"
       :key="group.id"
@@ -579,7 +528,7 @@ function arrayOfRecords(value: unknown): Record<string, unknown>[] {
       >
         #{{ index + 1 }}
       </button>
-      <button class="msg-flow-group-head" type="button" @click="toggleGroup(group.id)">
+      <button class="msg-flow-group-head" type="button" :aria-expanded="isGroupExpanded(group.id)" @click="toggleGroup(group.id)">
         <div class="msg-flow-group-title">
           <span class="msg-flow-toggle">{{ isGroupExpanded(group.id) ? '收起' : '展开' }}</span>
           <span>{{ group.title }}</span>
@@ -590,19 +539,11 @@ function arrayOfRecords(value: unknown): Record<string, unknown>[] {
         </div>
         <div v-if="group.subtitle" class="msg-flow-group-subtitle">{{ group.subtitle }}</div>
       </button>
-      <div v-if="isGroupExpanded(group.id) && shouldRenderGroupBody(group.id)" class="msg-flow-group-body">
+      <div v-if="isGroupExpanded(group.id)" class="msg-flow-group-body">
         <div v-for="card in group.cards" :key="card.id" class="msg-flow-item" :class="`flow-${card.type}`">
           <component :is="componentFor(card.type)" v-bind="card.props" />
         </div>
       </div>
-      <button
-        v-else-if="isGroupExpanded(group.id)"
-        class="msg-flow-lazy-body"
-        type="button"
-        @click="renderGroup(group.id)"
-      >
-        已展开，点击加载本组内容
-      </button>
     </div>
     </div>
   </div>
@@ -614,8 +555,8 @@ function arrayOfRecords(value: unknown): Record<string, unknown>[] {
   flex-direction: column;
   gap: 0;
   min-width: 0;
+  min-height: 0;
   max-width: 100%;
-  height: 100%;
 }
 
 .msg-flow-sticky-head {
@@ -625,7 +566,6 @@ function arrayOfRecords(value: unknown): Record<string, unknown>[] {
   gap: 10px;
   margin-left: 4px;
   padding: 12px 14px 10px 52px;
-  overflow-y: scroll;
   background: var(--bg-card);
   border-bottom: 1px solid var(--border);
 }
@@ -634,7 +574,7 @@ function arrayOfRecords(value: unknown): Record<string, unknown>[] {
   position: relative;
   flex: 1;
   min-height: 0;
-  overflow-y: scroll;
+  overflow-y: auto;
   margin-left: 4px;
   border-left: 2px solid var(--border);
   padding: 12px 14px 16px 52px;
@@ -836,23 +776,6 @@ function arrayOfRecords(value: unknown): Record<string, unknown>[] {
   flex-direction: column;
   row-gap: 12px;
   padding: 10px;
-}
-
-.msg-flow-lazy-body {
-  width: 100%;
-  min-height: 42px;
-  padding: 10px 12px;
-  border: 0;
-  background: var(--bg-inset);
-  color: var(--text-muted);
-  cursor: pointer;
-  font-size: 0.76rem;
-  text-align: left;
-}
-
-.msg-flow-lazy-body:hover {
-  color: var(--accent);
-  background: var(--bg-card);
 }
 
 .msg-flow-item {

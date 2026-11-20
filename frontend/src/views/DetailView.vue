@@ -125,70 +125,26 @@ const diffViewerRef = ref<InstanceType<typeof DiffViewer> | null>(null)
 /** 请求体标题摘要 */
 const requestBodySummary = computed(() => contextAnalysis.value?.summary ?? '')
 
-/** diff 对比的目标记录 */
-const diffTarget = computed(() =>
-  diffDirection.value === 'prev' ? prevRecord.value : nextRecord.value
-)
-
-/**
- * diff 的 old/new：prev 模式 old=prev new=cur；next 模式 old=cur new=next
- * 保证旧到新的方向正确
- */
-function diffPair(field: (r: RecordedRequest) => unknown) {
-  const t = diffTarget.value
-  if (!t) return { old: '', new: '', oldLabel: '', newLabel: '' }
-  const oldR = diffDirection.value === 'prev' ? t : record.value!
-  const newR = diffDirection.value === 'prev' ? record.value! : t
-  const short = (r: RecordedRequest) => r.id.slice(0, 8) + ' ' + new Date(r.timestamp).toLocaleTimeString('zh-CN')
-  return {
-    old: formatDiffJSON(field(oldR)),
-    new: formatDiffJSON(field(newR)),
-    oldLabel: short(oldR),
-    newLabel: short(newR),
-  }
-}
-
-/** 会话 diff 响应体：透传 / 无 responseContent 时优先用 responseBody 原文 */
-function responseBodyForDiff(r: RecordedRequest): string {
-  if (typeof r.responseBody === 'string' && r.responseBody.length > 0) {
-    if (r.apiEndpoint === 'passthrough' || r.apiType === 'passthrough' || r.responseContent == null) {
-      try { return JSON.stringify(JSON.parse(r.responseBody), null, 2) } catch { return r.responseBody }
-    }
-  }
-  return r.responseContent != null ? JSON.stringify(r.responseContent, null, 2) : ''
-}
-
-/** diff 的四个维度 */
-const diffHeadReq = computed(() => diffPair(r => r.requestHeaders))
-const diffBodyReq = computed(() => diffPair(r => parseRecordBody(r, 'diff 请求体')))
-const diffHeadRes = computed(() => diffPair(r => r.responseHeaders))
-const diffBodyRes = computed(() => {
-  const t = diffTarget.value
-  if (!t) return { old: '', new: '', oldLabel: '', newLabel: '' }
-  const oldR = diffDirection.value === 'prev' ? t : record.value!
-  const newR = diffDirection.value === 'prev' ? record.value! : t
-  const short = (r: RecordedRequest) => r.id.slice(0, 8) + ' ' + new Date(r.timestamp).toLocaleTimeString('zh-CN')
-  return {
-    old: responseBodyForDiff(oldR),
-    new: responseBodyForDiff(newR),
-    oldLabel: short(oldR),
-    newLabel: short(newR),
-  }
+/** 与上一条或下一条对比时，两侧始终按时间由旧到新排列。 */
+const diffRecords = computed(() => {
+  const current = record.value
+  const previous = diffDirection.value === 'prev'
+  const neighbor = previous ? prevRecord.value : nextRecord.value
+  if (!current || !neighbor) return null
+  return previous ? { old: neighbor, new: current } : { old: current, new: neighbor }
 })
 
-const diffOld = computed(() => diffDirection.value === 'prev' ? diffTarget.value! : record.value!)
-const diffNew = computed(() => diffDirection.value === 'prev' ? record.value! : diffTarget.value!)
-
-function formatDiffJSON(val: unknown): string {
-  if (!val) return ''
-  if (typeof val === 'string') {
-    try { return JSON.stringify(JSON.parse(val), null, 2) }
-    catch (e) {
-      console.warn(`[DetailView] diff JSON 格式化失败: ${formatErrorChain(e)}`)
-      return val
-    }
+function diffValue(r: RecordedRequest, tab: typeof diffTab.value): unknown {
+  switch (tab) {
+    case 'reqHead': return r.requestHeaders
+    // 使用已录制的请求体，JSON 格式化和纯文本回退由 DiffViewer 的 Worker 处理。
+    case 'reqBody': return r.requestBody
+    case 'resHead': return r.responseHeaders
+    case 'resBody':
+      return r.responseBody && (r.apiEndpoint === ApiEndpoint.Passthrough || r.responseContent == null)
+        ? r.responseBody
+        : r.responseContent
   }
-  return JSON.stringify(val, null, 2)
 }
 
 function resetSessionNeighbors() {
@@ -569,7 +525,7 @@ function createRequestAnalysisWorker(): Worker {
 
       <!-- Diff 弹窗 -->
       <Teleport to="body">
-        <div v-if="diffOpen && diffTarget" class="diff-overlay" @click.self="diffOpen = false">
+        <div v-if="diffOpen && diffRecords" class="diff-overlay" @click.self="diffOpen = false">
           <div class="diff-modal">
             <div class="diff-modal-header">
               <div class="diff-tabs-row">
@@ -579,8 +535,8 @@ function createRequestAnalysisWorker(): Worker {
                 <button class="diff-tab" :class="{ active: diffTab === 'resBody' }" @click="diffTab = 'resBody'">响应体</button>
               </div>
               <div class="diff-pair-info">
-                <span class="diff-pair-old" :title="diffOld.id">--- {{ diffOld.id.slice(0,8) }} {{ new Date(diffOld.timestamp).toLocaleTimeString('zh-CN') }}</span>
-                <span class="diff-pair-new" :title="diffNew.id">+++ {{ diffNew.id.slice(0,8) }} {{ new Date(diffNew.timestamp).toLocaleTimeString('zh-CN') }}</span>
+                <span class="diff-pair-old" :title="diffRecords.old.id">--- {{ diffRecords.old.id.slice(0,8) }} {{ new Date(diffRecords.old.timestamp).toLocaleTimeString('zh-CN') }}</span>
+                <span class="diff-pair-new" :title="diffRecords.new.id">+++ {{ diffRecords.new.id.slice(0,8) }} {{ new Date(diffRecords.new.timestamp).toLocaleTimeString('zh-CN') }}</span>
               </div>
               <div class="diff-toolbar">
                 <button class="diff-tool-btn" :class="{ active: diffCollapsed }" @click="diffCollapsed = !diffCollapsed" :title="diffCollapsed ? '展开全部' : '折叠上下文'">
@@ -597,31 +553,11 @@ function createRequestAnalysisWorker(): Worker {
             <div class="diff-modal-body">
               <DiffViewer
                 ref="diffViewerRef"
-                v-if="diffTab === 'reqHead'"
-                :old-string="diffHeadReq.old" :new-string="diffHeadReq.new"
-                :old-label="`请求头 (${diffHeadReq.oldLabel})`" :new-label="`请求头 (${diffHeadReq.newLabel})`"
-                :mode="diffMode" :collapsed="diffCollapsed" :context="3"
-              />
-              <DiffViewer
-                ref="diffViewerRef"
-                v-if="diffTab === 'reqBody'"
-                :old-string="diffBodyReq.old" :new-string="diffBodyReq.new"
-                :old-label="`请求体 (${diffBodyReq.oldLabel})`" :new-label="`请求体 (${diffBodyReq.newLabel})`"
-                :mode="diffMode" :collapsed="diffCollapsed" :context="5"
-              />
-              <DiffViewer
-                ref="diffViewerRef"
-                v-if="diffTab === 'resHead'"
-                :old-string="diffHeadRes.old" :new-string="diffHeadRes.new"
-                :old-label="`响应头 (${diffHeadRes.oldLabel})`" :new-label="`响应头 (${diffHeadRes.newLabel})`"
-                :mode="diffMode" :collapsed="diffCollapsed" :context="3"
-              />
-              <DiffViewer
-                ref="diffViewerRef"
-                v-if="diffTab === 'resBody'"
-                :old-string="diffBodyRes.old" :new-string="diffBodyRes.new"
-                :old-label="`响应体 (${diffBodyRes.oldLabel})`" :new-label="`响应体 (${diffBodyRes.newLabel})`"
-                :mode="diffMode" :collapsed="diffCollapsed" :context="5"
+                :old-value="diffValue(diffRecords.old, diffTab)"
+                :new-value="diffValue(diffRecords.new, diffTab)"
+                :request-body="diffTab === 'reqBody'"
+                :mode="diffMode" :collapsed="diffCollapsed"
+                :context="diffTab === 'reqBody' || diffTab === 'resBody' ? 5 : 3"
               />
             </div>
           </div>
@@ -927,17 +863,11 @@ function createRequestAnalysisWorker(): Worker {
 .diff-close-btn:hover { background: var(--error); color: #fff; border-color: var(--error); }
 
 .diff-modal-body {
-  flex: 1; overflow: hidden; display: flex;
+  flex: 1; min-height: 0; overflow: hidden; display: flex;
 }
 .diff-modal-body.flow-body {
-  min-height: 0;
-  overflow: hidden;
   padding: 0;
 }
-.diff-modal-body .diff-viewer {
-  flex: 1; border: none; border-radius: 0; display: flex; flex-direction: column;
-}
-.diff-modal-body .diff-lines { flex: 1; }
 
 .diff-title {
   font-size: 0.84rem; font-weight: 700; color: var(--accent);

@@ -76,7 +76,7 @@ export function mediaTypeOf(contentType: string | undefined | null): string {
   return contentType.split(';', 1)[0].trim().toLowerCase()
 }
 
-function tryParseJson(text: string): unknown | undefined {
+export function tryParseJson(text: string): unknown | undefined {
   const trimmed = text.trim()
   if (!trimmed) return undefined
   // 快速排除明显不是 JSON 的形态：只尝试对象/数组与 JSON 字面量

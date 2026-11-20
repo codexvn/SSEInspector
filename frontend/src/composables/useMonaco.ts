@@ -1,15 +1,21 @@
 import { onUnmounted } from 'vue'
 import type * as Monaco from 'monaco-editor'
+import EditorWorker from 'monaco-editor/esm/vs/editor/editor.worker.js?worker'
+import JsonWorker from 'monaco-editor/esm/vs/language/json/json.worker.js?worker'
 
 let monaco: typeof Monaco | null = null
 let loading: Promise<typeof Monaco> | null = null
 
-async function loadMonaco(): Promise<typeof Monaco> {
+/** 用 Vite 打包后的 Worker 处理编辑器任务，避免差异计算退回主线程。 */
+export async function loadMonaco(): Promise<typeof Monaco> {
   if (monaco) return monaco
-  if (loading) { await loading; return monaco! }
-  loading = import('monaco-editor').then(m => { monaco = m; loading = null; return m })
-  await loading
-  return monaco!
+  globalThis.MonacoEnvironment ??= {
+    getWorker: (_id, label) => label === 'json' ? new JsonWorker() : new EditorWorker(),
+  }
+  loading ??= import('monaco-editor')
+    .then(module => { monaco = module; return module })
+    .finally(() => { loading = null })
+  return loading
 }
 
 /** 创建 Monaco 编辑器，组件销毁时自动 dispose */
