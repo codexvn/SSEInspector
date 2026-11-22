@@ -88,6 +88,13 @@ const requestContentType = computed(() =>
 const responseContentType = computed(() =>
   getHeaderValue(record.value?.responseHeaders, 'content-type'),
 )
+/** 显示 HTTP 原始内容编码；WebSocket 和尚未收到响应头的记录不推断压缩状态。 */
+function contentEncodingLabel(headers: Record<string, string> | undefined): string | null {
+  if (!headers || record.value?.method === 'WS') return null
+  const encoding = getHeaderValue(headers, 'content-encoding')?.trim()
+  if (!encoding || encoding.toLowerCase() === 'identity') return '未压缩'
+  return `压缩：${encoding}`
+}
 
 // ---- 会话导航 & diff ----
 const prevRecord = ref<RecordedRequest | null>(null)
@@ -586,6 +593,7 @@ function createRequestAnalysisWorker(): Worker {
           title="请求体"
           :body="record.requestBody"
           :content-type="requestContentType"
+          :content-encoding-label="contentEncodingLabel(record.requestHeaders)"
           v-model:open="requestBodyOpen"
         />
 
@@ -600,6 +608,7 @@ function createRequestAnalysisWorker(): Worker {
           title="响应体"
           :body="record.responseBody"
           :content-type="responseContentType"
+          :content-encoding-label="contentEncodingLabel(record.responseHeaders)"
           v-model:open="responseBodyOpen"
         />
       </template>
@@ -614,6 +623,7 @@ function createRequestAnalysisWorker(): Worker {
           title="请求体"
           :body="record.requestBody"
           :content-type="requestContentType"
+          :content-encoding-label="contentEncodingLabel(record.requestHeaders)"
           :summary="requestBodySummary"
           v-model:open="requestBodyOpen"
         >
@@ -682,6 +692,7 @@ function createRequestAnalysisWorker(): Worker {
           title="响应体"
           :body="record.responseBody"
           :content-type="responseContentType"
+          :content-encoding-label="contentEncodingLabel(record.responseHeaders)"
           :merged-text="mergedContentText"
           enable-merged
           v-model:open="responseBodyOpen"

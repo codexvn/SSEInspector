@@ -2,6 +2,7 @@ import 'reflect-metadata';
 import { DataSource } from 'typeorm';
 import { RequestEntity } from '../entity/RequestEntity';
 import { ToolCall } from '../entity/ToolCall';
+import { RawResponse } from '../entity/RawResponse';
 import { config } from '../config';
 import { SlowQueryLogger } from './slow-query-logger';
 import { getLogger } from '../logger';
@@ -24,7 +25,7 @@ export const AppDataSource = new DataSource({
   synchronize: true,
   logger: new SlowQueryLogger(),
   maxQueryExecutionTime: 200,
-  entities: [RequestEntity, ToolCall],
+  entities: [RequestEntity, ToolCall, RawResponse],
 });
 
 /** 异步初始化：WAL + FK + 标记未完成，完成后回调启动服务 */

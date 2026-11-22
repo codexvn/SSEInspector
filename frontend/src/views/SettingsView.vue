@@ -17,11 +17,12 @@ const state = ref<RoutingState | null>(null)
 
 /** 草稿：默认上游（空串表示不设默认）与规则数组，保存时整文档替换 */
 const defaultUpstream = ref('')
+const defaultUpstreamCompression = ref(false)
 const routes = ref<UpstreamRoute[]>([])
 const loadedSnapshot = ref('')
 
 function serializeDraft(): string {
-  return JSON.stringify({ defaultUpstream: defaultUpstream.value.trim() || null, routes: routes.value })
+  return JSON.stringify({ defaultUpstream: defaultUpstream.value.trim() || null, defaultUpstreamCompression: defaultUpstreamCompression.value, routes: routes.value })
 }
 
 const dirty = computed(() => serializeDraft() !== loadedSnapshot.value)
@@ -36,6 +37,7 @@ onMounted(async () => {
     const loaded = await fetchRouting()
     state.value = loaded
     defaultUpstream.value = loaded.persistedDefault ?? ''
+    defaultUpstreamCompression.value = loaded.defaultUpstreamCompression
     routes.value = loaded.routes.map(route => ({ ...route }))
     loadedSnapshot.value = serializeDraft()
   } catch (e) {
@@ -62,7 +64,7 @@ function removeRoute(index: number): void {
   routes.value.splice(index, 1)
 }
 
-const adding = ref({ name: '', prefix: '', upstream: '' })
+const adding = ref({ name: '', prefix: '', upstream: '', upstreamCompression: false })
 const addError = ref('')
 
 function addRoute(): void {
@@ -79,8 +81,9 @@ function addRoute(): void {
     enabled: true,
     prefix,
     upstream,
+    upstreamCompression: adding.value.upstreamCompression,
   })
-  adding.value = { name: '', prefix: '', upstream: '' }
+  adding.value = { name: '', prefix: '', upstream: '', upstreamCompression: false }
 }
 
 async function onSave(): Promise<void> {
@@ -89,10 +92,12 @@ async function onSave(): Promise<void> {
   try {
     const saved = await saveRouting({
       defaultUpstream: defaultUpstream.value.trim() || null,
+      defaultUpstreamCompression: defaultUpstreamCompression.value,
       routes: routes.value,
     })
     state.value = saved
     defaultUpstream.value = saved.persistedDefault ?? ''
+    defaultUpstreamCompression.value = saved.defaultUpstreamCompression
     routes.value = saved.routes.map(route => ({ ...route }))
     loadedSnapshot.value = serializeDraft()
   } catch (e) {
@@ -218,8 +223,12 @@ async function downloadArchive(name: string): Promise<void> {
             class="text-input"
             :disabled="cliOverridden"
           />
+          <label class="compression-toggle">
+            <input v-model="defaultUpstreamCompression" type="checkbox" />
+            请求压缩
+          </label>
           <span v-if="cliOverridden" class="override-hint">
-            CLI --upstream 已指定 {{ state?.cliUpstream }}，本次运行以此为准，界面值不生效
+            CLI --upstream 已指定 {{ state?.cliUpstream }}，本次运行以此地址为准；压缩设置仍然生效。
           </span>
         </div>
       </section>
@@ -230,8 +239,10 @@ async function downloadArchive(name: string): Promise<void> {
           自上而下取第一条启用且前缀命中的规则（按路径段边界匹配，/v1 命中 /v1/... 但不命中 /v1foo）；
           命中时前缀按挂载点语义剥离后转发（/easytier/v1/models → 上游收到 /v1/models），需要保留前缀时把它写进上游地址的路径；
           上游为 http(s) 地址，允许携带路径前缀（与剥离后的路径拼接）。修改后需点击「保存」，保存即时生效、无需重启。
+          勾选「请求压缩」后会请求上游使用 gzip，实际是否压缩由上游决定；客户端不支持时代理会解压后转发。
         </p>
-        <table v-if="routes.length > 0" class="routes-table">
+        <div v-if="routes.length > 0" class="table-scroll">
+        <table class="routes-table">
           <thead>
             <tr>
               <th class="col-order">顺序</th>
@@ -239,6 +250,7 @@ async function downloadArchive(name: string): Promise<void> {
               <th>名称</th>
               <th>路径前缀</th>
               <th>上游</th>
+              <th class="col-compression">请求压缩</th>
               <th class="col-op">操作</th>
             </tr>
           </thead>
@@ -254,18 +266,21 @@ async function downloadArchive(name: string): Promise<void> {
               <td><input v-model="route.name" class="text-input" placeholder="可选" /></td>
               <td><input v-model="route.prefix" class="text-input mono" placeholder="/v1/messages" /></td>
               <td><input v-model="route.upstream" class="text-input mono" placeholder="http://host:port" /></td>
+              <td class="col-compression"><input v-model="route.upstreamCompression" type="checkbox" :aria-label="`规则 ${index + 1} 请求压缩`" /></td>
               <td class="col-op">
                 <button class="mini-btn danger" title="删除" @click="removeRoute(index)">删除</button>
               </td>
             </tr>
           </tbody>
         </table>
+        </div>
         <div v-else class="empty-rules">暂无规则；未命中规则的请求将走默认上游。</div>
 
         <div class="add-row">
           <input v-model="adding.name" class="text-input" placeholder="名称（可选）" />
           <input v-model="adding.prefix" class="text-input mono" placeholder="路径前缀，如 /beta" />
           <input v-model="adding.upstream" class="text-input mono" placeholder="上游，如 http://10.0.0.1:8000" />
+          <label class="compression-toggle"><input v-model="adding.upstreamCompression" type="checkbox" />请求压缩</label>
           <button class="mini-btn" @click="addRoute">添加</button>
         </div>
         <div v-if="addError" class="error">{{ addError }}</div>
@@ -430,13 +445,15 @@ async function downloadArchive(name: string): Promise<void> {
   display: flex;
   align-items: center;
   gap: 12px;
+  flex-wrap: wrap;
 }
-.default-row .text-input { flex: 1; }
+.default-row .text-input { flex: 1 1 300px; min-width: 0; }
+.compression-toggle { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; font-size: 0.82rem; }
 
 .override-hint {
   color: var(--warning);
   font-size: 0.8rem;
-  white-space: nowrap;
+  flex: 1 1 100%;
 }
 
 .text-input {
@@ -459,6 +476,8 @@ async function downloadArchive(name: string): Promise<void> {
   border-collapse: collapse;
   margin-bottom: 12px;
 }
+.table-scroll { overflow-x: auto; }
+.table-scroll .routes-table { min-width: 720px; }
 .routes-table th {
   text-align: left;
   font-size: 0.78rem;
@@ -474,7 +493,8 @@ async function downloadArchive(name: string): Promise<void> {
 .routes-table tr.disabled td { opacity: 0.55; }
 .col-order { width: 76px; white-space: nowrap; }
 .col-enabled { width: 48px; text-align: center; }
-.col-op { width: 60px; }
+.routes-table .col-compression { width: 72px; text-align: center; white-space: nowrap; }
+.col-op { width: 60px; white-space: nowrap; }
 
 .mini-btn {
   padding: 4px 10px;
@@ -498,8 +518,9 @@ async function downloadArchive(name: string): Promise<void> {
   display: flex;
   gap: 8px;
   align-items: center;
+  flex-wrap: wrap;
 }
-.add-row .text-input { flex: 1; }
+.add-row .text-input { flex: 1 1 160px; min-width: 0; }
 .add-row .mini-btn { padding: 8px 14px; white-space: nowrap; }
 
 .error {

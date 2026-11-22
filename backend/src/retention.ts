@@ -41,7 +41,7 @@ export function buildArchiveFileName(date: Date): string {
  */
 export async function writeArchiveFile(
   filePath: string,
-  data: { triggerCount: number; keepCount: number; requests: unknown[]; toolCalls: unknown[] },
+  data: { triggerCount: number; keepCount: number; requests: unknown[]; toolCalls: unknown[]; rawResponses?: AsyncIterable<{ request_id: string; bodyChunks: AsyncIterable<Buffer> }> },
 ): Promise<void> {
   const output = fs.createWriteStream(filePath);
   const gzip = zlib.createGzip();
@@ -62,6 +62,21 @@ export async function writeArchiveFile(
     await write('],"toolCalls":[');
     for (let i = 0; i < data.toolCalls.length; i++) {
       await write(i === 0 ? JSON.stringify(data.toolCalls[i]) : `,${JSON.stringify(data.toolCalls[i])}`);
+    }
+    await write('],"rawResponses":[');
+    let firstRaw = true;
+    for await (const raw of data.rawResponses ?? []) {
+      await write(`${firstRaw ? '' : ','}{"request_id":${JSON.stringify(raw.request_id)},"body_base64":"`);
+      firstRaw = false;
+      let remainder = Buffer.alloc(0);
+      for await (const chunk of raw.bodyChunks) {
+        const input = remainder.length ? Buffer.concat([remainder, chunk]) : chunk;
+        const end = input.length - input.length % 3;
+        if (end) await write(input.subarray(0, end).toString('base64'));
+        remainder = Buffer.from(input.subarray(end));
+      }
+      if (remainder.length) await write(remainder.toString('base64'));
+      await write('"}');
     }
     await write(']}');
     // gzip.end 的回调只代表可写端结束：必须等输出流 finish（pipe 在 gzip 冲刷

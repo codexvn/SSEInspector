@@ -1,8 +1,10 @@
 import { Request, Response } from 'express';
 import crypto from 'crypto';
-import type { IncomingHttpHeaders, IncomingMessage } from 'http';
+import type { IncomingHttpHeaders, IncomingMessage, ServerResponse } from 'http';
 import type { ProxyServer } from 'httpxy' with { 'resolution-mode': 'import' };
 import { Transform } from 'stream';
+import { pipeline } from 'node:stream';
+import { createGunzip } from 'node:zlib';
 import { EndpointDefinition } from './endpoints';
 import { formatErrorChain, getLogger, serializeError } from './logger';
 import { resolveUpstream } from './routing';
@@ -28,6 +30,8 @@ interface ProxyContext {
   downstreamClosed: boolean;
   finalized: boolean;
   requestTap?: Transform;
+  decompressForClient: boolean;
+  forceCompression: boolean;
 }
 
 let proxyServerPromise: Promise<ProxyServer> | null = null;
@@ -156,7 +160,16 @@ async function forward(req: Request, res: Response, endpointDefinition?: Endpoin
     responseStarted: false,
     downstreamClosed: false,
     finalized: false,
+    decompressForClient: false,
+    forceCompression: false,
   };
+  // 条件请求和范围请求依赖原始表示的校验信息，不更改其内容协商。
+  const forceCompression = resolved.upstreamCompression && req.method !== 'HEAD'
+    && !['range', 'if-range', 'if-match', 'if-none-match', 'if-modified-since', 'if-unmodified-since'].some(name => req.headers[name] !== undefined)
+    && !/\bno-transform\b/i.test(firstHeader(req.headers['cache-control']) ?? '')
+    && acceptsEncoding(firstHeader(req.headers['accept-encoding']), 'identity');
+  context.decompressForClient = forceCompression && !acceptsEncoding(firstHeader(req.headers['accept-encoding']), 'gzip');
+  context.forceCompression = forceCompression;
   proxyContexts.set(req, context);
 
   const requestTap = createRequestCaptureTap(id, context);
@@ -184,9 +197,10 @@ async function forward(req: Request, res: Response, endpointDefinition?: Endpoin
     changeOrigin: true,
     xfwd: false,
     followRedirects: false,
-    selfHandleResponse: false,
+    selfHandleResponse: context.decompressForClient,
     proxyTimeout: 0,
     buffer: requestTap,
+    ...(forceCompression ? { headers: { 'accept-encoding': 'gzip' } } : {}),
   });
 }
 
@@ -210,7 +224,6 @@ async function getProxyServer(): Promise<ProxyServer> {
       changeOrigin: true,
       xfwd: false,
       followRedirects: false,
-      selfHandleResponse: false,
       proxyTimeout: 0,
     });
     registerProxyEvents(proxy);
@@ -220,7 +233,7 @@ async function getProxyServer(): Promise<ProxyServer> {
 }
 
 function registerProxyEvents(proxy: ProxyServer): void {
-  proxy.on('proxyRes', (proxyRes, req) => {
+  proxy.on('proxyRes', (proxyRes, req, res) => {
     const context = proxyContexts.get(req);
     if (!context || context.finalized) return;
     context.responseStarted = true;
@@ -229,6 +242,11 @@ function registerProxyEvents(proxy: ProxyServer): void {
     const contentType = firstHeader(proxyRes.headers['content-type']) ?? '';
     const streaming = contentType.toLowerCase().includes('text/event-stream');
     beginCaptureResponse(context.id, context.responseStatus, flattenHeaders(responseHeaders), streaming);
+    if (context.forceCompression) {
+      const vary = firstHeader(proxyRes.headers.vary);
+      if (!vary) proxyRes.headers.vary = 'Accept-Encoding';
+      else if (!vary.split(',').some(value => ['*', 'accept-encoding'].includes(value.trim().toLowerCase()))) proxyRes.headers.vary = `${vary}, Accept-Encoding`;
+    }
     proxyRes.on('data', (value: Buffer | string) => {
       if (context.finalized) return;
       captureResponseChunk(context.id, typeof value === 'string' ? Buffer.from(value) : value);
@@ -241,16 +259,13 @@ function registerProxyEvents(proxy: ProxyServer): void {
         finalizeFailure(context, new Error('上游响应在完成前关闭'), 'upstream_aborted');
       }
     });
+    if (context.decompressForClient) forwardDecodedResponse(proxyRes, res, context);
   });
   proxy.on('end', (req) => {
     const context = proxyContexts.get(req);
-    if (!context || context.finalized) return;
-    context.finalized = true;
-    getLogger(context.label).info({
-      ...contextLogFields(context),
-      reason: 'upstream_complete',
-    }, 'proxy request ended');
-    completeCapture(context.id);
+    // 接管响应时，上游结束早于解压管道结束，最终状态由管道回调决定。
+    if (!context || context.decompressForClient) return;
+    finalizeComplete(context);
   });
   proxy.on('econnreset', (_error, req) => {
     const context = proxyContexts.get(req);
@@ -269,6 +284,75 @@ function registerProxyEvents(proxy: ProxyServer): void {
       res.destroy(error);
     }
   });
+}
+
+/** 仅在客户端不支持 gzip 时接管响应；录制仍从上游原始字节获取。 */
+function forwardDecodedResponse(proxyRes: IncomingMessage, res: ServerResponse, context: ProxyContext): void {
+  const encoding = (firstHeader(proxyRes.headers['content-encoding']) ?? '').trim().toLowerCase();
+  if (encoding && encoding !== 'identity' && encoding !== 'gzip' && encoding !== 'x-gzip') {
+    finalizeFailure(context, new Error('上游返回了无法向客户端转发的内容编码'), 'upstream_error');
+    res.writeHead(502, { 'content-type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({ error: '上游返回了无法向客户端转发的内容编码' }));
+    proxyRes.destroy();
+    return;
+  }
+  const compressed = (encoding === 'gzip' || encoding === 'x-gzip')
+    && proxyRes.statusCode !== 204 && proxyRes.statusCode !== 304;
+  if (compressed && (/\bno-transform\b/i.test(firstHeader(proxyRes.headers['cache-control']) ?? '') || proxyRes.statusCode === 206 || proxyRes.headers['content-range'])) {
+    finalizeFailure(context, new Error('上游禁止转换或返回了部分压缩内容'), 'upstream_error');
+    res.writeHead(502, { 'content-type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({ error: '上游禁止转换或返回了部分压缩内容' }));
+    proxyRes.destroy();
+    return;
+  }
+  const headers = filterHeaders(proxyRes.headers as IncomingHttpHeaders);
+  if (compressed) {
+    // 原始表示的长度和校验值不再适用于解压后的字节。
+    for (const name of ['content-encoding', 'content-length', 'content-md5', 'digest', 'content-digest', 'repr-digest', 'etag', 'accept-ranges']) delete headers[name];
+  }
+  if (proxyRes.statusMessage) res.writeHead(proxyRes.statusCode ?? 502, proxyRes.statusMessage, headers);
+  else res.writeHead(proxyRes.statusCode ?? 502, headers);
+  // httpxy 与 pipeline 都监听响应关闭；仅提高此响应对象的监听数上限。
+  const listenerLimit = res.getMaxListeners();
+  if (listenerLimit > 0) {
+    res.setMaxListeners(listenerLimit + 6);
+    res.once('close', () => res.setMaxListeners(listenerLimit));
+  }
+  const complete = (error: NodeJS.ErrnoException | null) => {
+    if (error) {
+      if (!context.downstreamClosed) finalizeFailure(context, error, 'upstream_error');
+    } else finalizeComplete(context);
+  };
+  if (compressed) {
+    const decompressor = createGunzip();
+    // 在 pipeline 关闭客户端连接之前记录解压错误，避免误判为客户端主动关闭。
+    decompressor.once('error', error => finalizeFailure(context, error, 'upstream_error'));
+    pipeline(proxyRes, decompressor, res, complete);
+  }
+  else pipeline(proxyRes, res, complete);
+}
+
+function finalizeComplete(context: ProxyContext): void {
+  if (context.finalized) return;
+  context.finalized = true;
+  getLogger(context.label).info({ ...contextLogFields(context), reason: 'upstream_complete' }, 'proxy request ended');
+  completeCapture(context.id);
+}
+
+/** 根据客户端的 q 值判断可接收的编码，缺省时只选择 identity。 */
+function acceptsEncoding(header: string | undefined, encoding: 'gzip' | 'identity'): boolean {
+  if (!header) return encoding === 'identity';
+  const values = new Map<string, number>();
+  for (const item of header.toLowerCase().split(',')) {
+    const [name, ...parameters] = item.trim().split(';');
+    const quality = parameters.map(value => value.trim()).find(value => value.startsWith('q='));
+    const q = quality === undefined ? 1 : Number(quality.slice(2));
+    if (name) values.set(name, Number.isFinite(q) && q >= 0 && q <= 1 ? q : 0);
+  }
+  const direct = values.get(encoding);
+  if (direct !== undefined) return direct > 0;
+  if (encoding === 'identity') return values.get('*') !== 0;
+  return (values.get('*') ?? 0) > 0;
 }
 
 function finalizeClosed(

@@ -2,7 +2,7 @@ import { parentPort, workerData } from 'worker_threads';
 import { TextDecoder } from 'util';
 import fs from 'node:fs';
 import path from 'node:path';
-import zlib from 'node:zlib';
+import { ResponseDecoder } from './response-decoder';
 import { config, setConfig } from '../config';
 import { isPassthroughEndpoint } from '../record-identity';
 import { MainToRecorderMessage, RecorderRpcMethod, RecorderToMainMessage, CaptureMetadata } from './protocol';
@@ -43,9 +43,12 @@ interface CaptureState {
   chunkTimeline: Array<[number, number, number, number]>;
   /** 已解码响应文本的累计字符数（chunk 字符区间的游标） */
   decodedChars: number;
-  /** 响应体带内容编码（gzip/deflate/br）时保留的原始压缩字节，持久化时解压得解压后字节数；identity 不保留 */
+  /** 保留线上压缩字节，解压文本另行用于展示和协议解析。 */
   responseRawChunks?: Buffer[];
   responseEncoding?: string;
+  responseDecompressor?: ResponseDecoder;
+  responseDecodeError?: string;
+  responseFinished?: boolean;
 }
 
 /** chunk 时间线记录上限：超出后统计照常，仅不再逐 chunk 记录（防御异常超大流） */
@@ -157,7 +160,8 @@ async function handleMessage(message: MainToRecorderMessage): Promise<void> {
       // chunk 时间线随解码同步记录：偏移、字节与解码后字符区间（带上限）
       state.chunkCount += 1;
       const charStart = state.decodedChars;
-      state.responseText += state.responseDecoder.decode(chunk, { stream: true });
+      const decoded = state.responseDecompressor ? await state.responseDecompressor.write(chunk) : state.responseRawChunks ? Buffer.alloc(0) : chunk;
+      state.responseText += state.responseDecoder.decode(decoded, { stream: true });
       state.decodedChars = state.responseText.length;
       if (state.chunkTimeline.length < CHUNK_TIMELINE_LIMIT) {
         state.chunkTimeline.push([
@@ -263,11 +267,17 @@ async function startResponseCapture(
   state.responseStatus = status;
   state.responseHeaders = headers;
   state.streaming = streaming;
-  // 压缩响应保留原始字节用于解压统计（解压后字节数 → 压缩比）；解压只做字节计数，不影响录制文本
-  const encoding = String(headers['content-encoding'] ?? '').toLowerCase();
-  if (encoding === 'gzip' || encoding === 'deflate' || encoding === 'br') {
+  // 原始压缩字节保留供持久化；展示及协议解析只使用增量解压后的副本。
+  const encoding = String(headers['content-encoding'] ?? '').trim().toLowerCase();
+  if (encoding && encoding !== 'identity') {
     state.responseEncoding = encoding;
     state.responseRawChunks = [];
+    try {
+      state.responseDecompressor = new ResponseDecoder(encoding);
+    } catch (error) {
+      state.responseDecodeError = '不支持的响应内容编码';
+      logger.warn({ requestId: state.metadata.id, encoding, err: serializeError(error) }, 'response decompression initialization failed');
+    }
   }
   state.record = buildRecord(state, 'streaming');
   const { upsertRecord } = require('../store') as typeof import('../store');
@@ -301,7 +311,7 @@ async function closeCapture(
     return;
   }
 
-  finishResponseText(state);
+  await finishResponseText(state);
   if (isPassthroughEndpoint(state.metadata.apiEndpoint)) {
     // 透传不做 terminal SSE 判断；有 response_start 则记为完成，否则 partial
     if (state.record) {
@@ -318,29 +328,6 @@ async function closeCapture(
   }
 
   await persistPartialCapture(state, status, '客户端在响应完成前断开', endedAt);
-}
-
-/**
- * 压缩响应的解压后字节数：对保留的原始压缩字节整体解压一次，只取长度。
- * 解压失败（坏数据 / 中途截断）记 debug 返回 null，不影响其余指标。
- */
-function decodedResponseBytes(state: CaptureState): number | undefined {
-  if (!state.responseRawChunks || state.responseEncoding == null) return undefined;
-  try {
-    const raw = Buffer.concat(state.responseRawChunks);
-    const encoding = state.responseEncoding;
-    if (encoding === 'gzip') return zlib.gunzipSync(raw).length;
-    if (encoding === 'br') return zlib.brotliDecompressSync(raw).length;
-    // deflate：标准 zlib 包装优先，失败退回裸 deflate（部分服务端发裸流）
-    try {
-      return zlib.inflateSync(raw).length;
-    } catch {
-      return zlib.inflateRawSync(raw).length;
-    }
-  } catch (error) {
-    logger.debug({ requestId: state.metadata.id, encoding: state.responseEncoding, err: serializeError(error) }, 'response bytes decompression failed');
-    return undefined;
-  }
 }
 
 /**
@@ -365,13 +352,13 @@ function applyTimingFields(state: CaptureState, record: RecordedRequest, endedAt
   record.responseBytes = state.responseBytes;
   record.responseChunkCount = state.chunkCount;
   if (state.chunkTimeline.length > 0) record.responseChunkTimeline = state.chunkTimeline;
-  const decoded = decodedResponseBytes(state);
-  if (decoded != null) record.responseDecodedBytes = decoded;
+  if (state.responseDecompressor && !state.responseDecodeError) record.responseDecodedBytes = state.responseDecompressor.decodedBytes;
+  if (state.responseRawChunks) record.responseRawBody = Buffer.concat(state.responseRawChunks);
 }
 
 async function persistCompletedCapture(state: CaptureState, finished: 'ok' | 'client_close', endedAt: number): Promise<void> {
   await finishRequestCapture(state);
-  finishResponseText(state);
+  await finishResponseText(state);
   if (!state.record) throw new Error(`响应完成前缺少 response_start: id=${state.metadata.id}`);
   const responseContent = await buildResponseContent(state);
   state.record.responseContent = responseContent;
@@ -383,6 +370,10 @@ async function persistCompletedCapture(state: CaptureState, finished: 'ok' | 'cl
   applyTimingFields(state, state.record, endedAt);
   state.record.streaming = state.streaming;
   state.record.state = 'done';
+  if (state.responseDecodeError) {
+    state.record.state = 'error';
+    state.record.error = state.responseDecodeError;
+  }
   state.record.finished = finished;
   delete state.record.streamText;
 
@@ -403,7 +394,7 @@ async function persistCompletedCapture(state: CaptureState, finished: 'ok' | 'cl
 
 async function persistPartialCapture(state: CaptureState, status: number, error: string, endedAt: number): Promise<void> {
   await finishRequestCapture(state);
-  finishResponseText(state);
+  await finishResponseText(state);
   const record = state.record ?? buildRecord(state, 'streaming');
   const responseContent = await buildResponseContent(state);
   record.responseStatus = status;
@@ -438,7 +429,7 @@ async function persistPartialCapture(state: CaptureState, status: number, error:
 }
 
 async function persistAbortedCapture(state: CaptureState, status: number, endedAt: number): Promise<void> {
-  finishResponseText(state);
+  await finishResponseText(state);
   const record = state.record ?? buildRecord(state, 'streaming');
   record.responseStatus = status;
   record.responseHeaders = state.responseHeaders;
@@ -456,7 +447,7 @@ async function persistAbortedCapture(state: CaptureState, status: number, endedA
 
 async function failCapture(state: CaptureState, status: number, error: string, endedAt: number): Promise<void> {
   await finishRequestCapture(state);
-  finishResponseText(state);
+  await finishResponseText(state);
   const record = state.record ?? buildRecord(state, 'streaming');
   record.responseStatus = status;
   record.responseHeaders = state.responseHeaders;
@@ -471,8 +462,25 @@ async function failCapture(state: CaptureState, status: number, error: string, e
   await upsertRecord(record);
 }
 
-function finishResponseText(state: CaptureState): void {
+async function finishResponseText(state: CaptureState): Promise<void> {
+  if (state.responseFinished) return;
+  state.responseFinished = true;
+  if (state.responseDecompressor) {
+    // HEAD、204 和 304 可以携带内容编码头但没有响应体。
+    const decoded = state.responseBytes === 0 ? Buffer.alloc(0) : await state.responseDecompressor.finish();
+    if (state.responseBytes === 0) state.responseDecompressor.close();
+    state.responseText += state.responseDecoder.decode(decoded, { stream: true });
+    const error = state.responseDecompressor.error;
+    if (error) {
+      state.responseDecodeError = '响应解压失败，内容可能不完整';
+      logger.warn({ requestId: state.metadata.id, encoding: state.responseEncoding, err: serializeError(error) }, 'response decompression failed');
+    }
+  }
   state.responseText += state.responseDecoder.decode();
+  // 超出时间线上限后，尾部字符不能归到已经记录的最后一个片段。
+  if (state.chunkTimeline.length > 0 && state.chunkCount === state.chunkTimeline.length) {
+    state.chunkTimeline[state.chunkTimeline.length - 1][3] = state.responseText.length;
+  }
 }
 
 function isTerminalCapture(state: CaptureState): boolean {
@@ -620,6 +628,7 @@ async function handleRpc(correlationId: number, method: RecorderRpcMethod, args:
           keepCount: conf.keepCount,
           requests: oldest,
           toolCalls,
+          rawResponses: store.iterateRawResponses(oldest.map(row => row.id)),
         });
         const deleted = await store.deleteRequests(oldest.map(row => row.id));
         logger.info({ deleted, archivedFile: fileName, total: total - deleted }, 'retention rotated');
@@ -660,6 +669,7 @@ async function handleRpc(correlationId: number, method: RecorderRpcMethod, args:
 
 async function shutdown(): Promise<void> {
   if (!shuttingDown) return;
+  for (const state of captures.values()) state.responseDecompressor?.close();
   const { AppDataSource } = require('../db') as typeof import('../db');
   if (AppDataSource.isInitialized) await AppDataSource.destroy();
   parentPort!.close();

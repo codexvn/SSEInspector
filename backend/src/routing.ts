@@ -29,11 +29,15 @@ export interface UpstreamRoute {
   prefix: string;
   /** http(s) 地址，允许携带路径前缀（转发时与请求路径拼接） */
   upstream: string;
+  /** 请求该上游使用 gzip 压缩响应。旧配置缺省时关闭。 */
+  upstreamCompression?: boolean;
 }
 
 export interface PersistedRoutingConfig {
   /** 界面持久化的默认上游；null 表示不设默认 */
   defaultUpstream: string | null;
+  /** 默认上游的压缩设置，包括 CLI 覆盖的默认上游。 */
+  defaultUpstreamCompression?: boolean;
   /** 顺序即优先级 */
   routes: UpstreamRoute[];
 }
@@ -42,6 +46,7 @@ export interface RoutingState {
   cliUpstream: string | null;
   persistedDefault: string | null;
   effectiveDefault: string | null;
+  defaultUpstreamCompression: boolean;
   routes: UpstreamRoute[];
 }
 
@@ -49,6 +54,7 @@ export interface ResolvedUpstream {
   upstream: string;
   source: 'route' | 'default';
   routeName: string;
+  upstreamCompression: boolean;
   /** 命中规则的匹配前缀（默认上游为 undefined）；转发时据此剥离（挂载点语义） */
   prefix?: string;
 }
@@ -167,6 +173,7 @@ export function getRoutingState(): RoutingState {
     cliUpstream: rt.cliUpstream,
     persistedDefault: rt.persisted.defaultUpstream,
     effectiveDefault: rt.effectiveDefault,
+    defaultUpstreamCompression: rt.persisted.defaultUpstreamCompression ?? false,
     routes: rt.persisted.routes.map(route => ({ ...route })),
   };
 }
@@ -177,11 +184,11 @@ export function resolveUpstream(pathname: string): ResolvedUpstream | null {
   for (const route of rt.persisted.routes) {
     if (!route.enabled) continue;
     if (prefixMatches(route.prefix, pathname)) {
-      return { upstream: route.upstream, source: 'route', routeName: route.name, prefix: route.prefix };
+      return { upstream: route.upstream, source: 'route', routeName: route.name, prefix: route.prefix, upstreamCompression: route.upstreamCompression ?? false };
     }
   }
   if (rt.effectiveDefault) {
-    return { upstream: rt.effectiveDefault, source: 'default', routeName: '' };
+    return { upstream: rt.effectiveDefault, source: 'default', routeName: '', upstreamCompression: rt.persisted.defaultUpstreamCompression ?? false };
   }
   return null;
 }
@@ -211,6 +218,10 @@ export function validateRoutingConfig(raw: unknown): RoutingValidation {
     return { ok: false, errors: ['配置必须是对象'] };
   }
   const input = raw as Record<string, unknown>;
+  if (input.defaultUpstreamCompression !== undefined && typeof input.defaultUpstreamCompression !== 'boolean') {
+    errors.push('默认上游压缩设置必须是布尔值');
+  }
+  const defaultUpstreamCompression = input.defaultUpstreamCompression === true;
 
   let defaultUpstream: string | null = null;
   if (input.defaultUpstream !== null && input.defaultUpstream !== undefined) {
@@ -230,6 +241,9 @@ export function validateRoutingConfig(raw: unknown): RoutingValidation {
         return;
       }
       const route = item as Record<string, unknown>;
+      if (route.upstreamCompression !== undefined && typeof route.upstreamCompression !== 'boolean') {
+        errors.push(`${label} 的压缩设置必须是布尔值`);
+      }
       if (typeof route.id !== 'string' || route.id.length === 0) {
         errors.push(`${label} 缺少有效 id`);
       } else if (seenIds.has(route.id)) {
@@ -244,13 +258,13 @@ export function validateRoutingConfig(raw: unknown): RoutingValidation {
       const prefix = normalizePrefix(route.prefix, `${label} 前缀`, errors);
       const upstream = normalizeUpstream(route.upstream, `${label} 上游`, errors);
       if (prefix !== null && upstream !== null) {
-        routes.push({ id: route.id as string, name, enabled: route.enabled as boolean, prefix, upstream });
+        routes.push({ id: route.id as string, name, enabled: route.enabled as boolean, prefix, upstream, upstreamCompression: route.upstreamCompression === true });
       }
     });
   }
 
   if (errors.length > 0) return { ok: false, errors };
-  return { ok: true, config: { defaultUpstream, routes } };
+  return { ok: true, config: { defaultUpstream, defaultUpstreamCompression, routes } };
 }
 
 function normalizePrefix(raw: unknown, label: string, errors: string[]): string | null {

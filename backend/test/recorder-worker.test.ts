@@ -2,8 +2,58 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import os from 'node:os'
+import zlib from 'node:zlib'
 import { Worker } from 'node:worker_threads'
 import type { RecorderToMainMessage } from '../src/recorder/protocol'
+import 'reflect-metadata'
+import { DataSource } from 'typeorm'
+import { RequestEntity } from '../src/entity/RequestEntity'
+import { ToolCall } from '../src/entity/ToolCall'
+import { ResponseDecoder } from '../src/recorder/response-decoder'
+
+/** 验证超过原有 128 MiB 限制的响应可以分段解压至结束。 */
+async function assertLargeCompressedResponse(): Promise<void> {
+  const expectedBytes = 129 * 1024 * 1024
+  const compressed = zlib.gzipSync(Buffer.alloc(expectedBytes, 97))
+  const decoder = new ResponseDecoder('gzip')
+  let decodedBytes = 0
+  for (let offset = 0; offset < compressed.length; offset += 4096) {
+    decodedBytes += (await decoder.write(compressed.subarray(offset, offset + 4096))).length
+  }
+  decodedBytes += (await decoder.finish()).length
+  assert.equal(decoder.error, undefined)
+  assert.equal(decodedBytes, expectedBytes)
+}
+
+/** 旧库启动时只新增压缩原文表，不重建或清空已有请求表。 */
+async function assertLegacyDatabase(): Promise<void> {
+  const rootDir = process.cwd()
+  const dbPath = path.join(os.tmpdir(), `sse-inspector-legacy-${process.pid}-${Date.now()}.db`)
+  const legacy = new DataSource({ type: 'better-sqlite3', database: dbPath, synchronize: true, entities: [RequestEntity, ToolCall] })
+  await legacy.initialize()
+  await legacy.getRepository(RequestEntity).save({ id: 'legacy-record', timestamp: new Date().toISOString(), method: 'POST', path: '/v1/responses', upstream_url: 'http://127.0.0.1:1/v1/responses', api_type: 'openai', api_endpoint: 'openai-responses', response_body: 'legacy content' })
+  const before = (await legacy.query("SELECT rootpage FROM sqlite_master WHERE type='table' AND name='requests'"))[0].rootpage
+  await legacy.destroy()
+  const worker = new Worker(path.join(rootDir, 'bin', 'recorder-worker.js'), {
+    stdout: true, stderr: true,
+    workerData: { dev: false, rootDir, config: { upstreamUrl: 'http://127.0.0.1:1', port: 0, dbPath, configured: true } },
+  })
+  await waitForMessage(worker, message => message.type === 'ready')
+  worker.postMessage({ type: 'shutdown' })
+  await new Promise<void>((resolve, reject) => {
+    worker.once('exit', code => code === 0 ? resolve() : reject(new Error(`Recorder Worker 退出码异常: ${code}`)))
+    worker.once('error', reject)
+  })
+  const Database = require('better-sqlite3') as typeof import('better-sqlite3')
+  const db = new Database(dbPath, { readonly: true })
+  const after = db.prepare("SELECT rootpage FROM sqlite_master WHERE type='table' AND name='requests'").get() as { rootpage: number }
+  const row = db.prepare('SELECT response_body FROM requests WHERE id = ?').get('legacy-record') as { response_body: string }
+  assert.equal(after.rootpage, before, '升级不应重建大型请求表')
+  assert.equal(row.response_body, 'legacy content')
+  assert.ok(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='raw_responses'").get())
+  db.close()
+  await Promise.all([fs.rm(dbPath, { force: true }), fs.rm(`${dbPath}-wal`, { force: true }), fs.rm(`${dbPath}-shm`, { force: true })])
+}
 
 async function runWorker(dev: boolean): Promise<void> {
   const rootDir = process.cwd()
@@ -161,12 +211,21 @@ async function runWorker(dev: boolean): Promise<void> {
   await assertRequestAbortedCapture(worker, mode, 6)
   await assertPassthroughCapture(worker, mode, 5)
   await assertPassthroughClientClose(worker, mode, 7)
+  const rawResponses = await assertCompressedResponses(worker, mode)
+  await assertTimelineLimit(worker, mode)
 
   worker.postMessage({ type: 'shutdown' })
   await new Promise<void>((resolve, reject) => {
     worker.once('exit', code => code === 0 ? resolve() : reject(new Error(`Recorder Worker 退出码异常: ${code}`)))
     worker.once('error', reject)
   })
+  const Database = require('better-sqlite3') as typeof import('better-sqlite3')
+  const db = new Database(dbPath, { readonly: true })
+  for (const [id, expected] of rawResponses) {
+    const row = db.prepare('SELECT body FROM raw_responses WHERE request_id = ?').get(id) as { body: Buffer }
+    assert.deepEqual(row.body, expected, '必须保存完整的压缩原始字节')
+  }
+  db.close()
   const workerLogs = workerStdout
     .join('')
     .split(/\r?\n/)
@@ -187,6 +246,86 @@ async function runWorker(dev: boolean): Promise<void> {
     fs.rm(`${dbPath}-wal`, { force: true }),
     fs.rm(`${dbPath}-shm`, { force: true }),
   ])
+}
+
+/** 超过时间线上限后，已记录的最后一个片段不得吸收后续内容。 */
+async function assertTimelineLimit(worker: Worker, mode: string): Promise<void> {
+  const id = `${mode}-timeline-limit`
+  const at = Date.now()
+  worker.postMessage({ type: 'capture.start', metadata: { id, startedAt: at, timestamp: new Date(at).toISOString(), method: 'POST', path: '/timeline', upstreamUrl: 'http://127.0.0.1:1/timeline', requestHeaders: {}, apiType: 'passthrough', apiEndpoint: 'passthrough' } })
+  worker.postMessage({ type: 'capture.request_end', id, at })
+  worker.postMessage({ type: 'capture.response_start', id, status: 200, headers: { 'content-type': 'text/plain' }, streaming: false, at })
+  for (let i = 0; i < 10001; i++) worker.postMessage({ type: 'capture.response_chunk', id, chunk: Uint8Array.of(97), at: at + i })
+  worker.postMessage({ type: 'capture.complete', id, at: at + 10001 })
+  worker.postMessage({ type: 'rpc', correlationId: 800, method: 'requests.detail', args: [id] })
+  const result = await waitForMessage(worker, message => message.type === 'rpc.result' && message.correlationId === 800)
+  assert.equal(result.type, 'rpc.result')
+  assert.equal(result.ok, true)
+  if (result.ok) {
+    const detail = result.value as { responseBody: string; responseChunkCount: number; responseChunkTimeline: Array<[number, number, number, number]> }
+    assert.equal(detail.responseBody.length, 10001)
+    assert.equal(detail.responseChunkCount, 10001)
+    assert.equal(detail.responseChunkTimeline.length, 10000)
+    assert.deepEqual(detail.responseChunkTimeline.at(-1)?.slice(2), [9999, 10000])
+  }
+}
+
+/** 压缩响应必须在完成前可见，且错误数据不能使 Worker 退出。 */
+async function assertCompressedResponses(worker: Worker, mode: string): Promise<Array<[string, Buffer]>> {
+  const sse = 'data: {"id":"chat-1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"你好"},"finish_reason":null}]}\n\ndata: [DONE]\n\n'
+  const json = JSON.stringify({ id: 'response-compressed', object: 'response', output: [] })
+  const cases = [
+    { encoding: 'gzip', text: sse, body: zlib.gzipSync(Buffer.from(sse)), streaming: true },
+    { encoding: 'gzip', text: json, body: zlib.gzipSync(Buffer.from(json)), streaming: false },
+    { encoding: 'deflate', text: json, body: zlib.deflateSync(Buffer.from(json)), streaming: false },
+    { encoding: 'deflate', text: json, body: zlib.deflateRawSync(Buffer.from(json)), streaming: false },
+    { encoding: 'br', text: json, body: zlib.brotliCompressSync(Buffer.from(json)), streaming: false },
+    { encoding: 'gzip, br', text: json, body: zlib.brotliCompressSync(zlib.gzipSync(Buffer.from(json))), streaming: false },
+    { encoding: 'gzip', text: '', body: Buffer.from('invalid gzip'), streaming: false, broken: true },
+    { encoding: 'gzip', text: '', body: zlib.gzipSync(Buffer.from(json)).subarray(0, -5), streaming: false, broken: true },
+  ]
+  if (typeof zlib.zstdCompressSync === 'function') {
+    cases.push({ encoding: 'zstd', text: json, body: zlib.zstdCompressSync(Buffer.from(json)), streaming: false })
+  }
+  const rawResponses: Array<[string, Buffer]> = []
+  for (const [index, item] of cases.entries()) {
+    const id = `${mode}-compressed-${index}`
+    const at = Date.now()
+    const endpoint = item.streaming ? 'openai-chat' : 'openai-responses'
+    const requestPath = item.streaming ? '/v1/chat/completions' : '/v1/responses'
+    worker.postMessage({ type: 'capture.start', metadata: { id, startedAt: at, timestamp: new Date(at).toISOString(), method: 'POST', path: requestPath, upstreamUrl: `http://127.0.0.1:1${requestPath}`, requestHeaders: {}, apiType: 'openai', apiEndpoint: endpoint } })
+    worker.postMessage({ type: 'capture.request_end', id, at })
+    worker.postMessage({ type: 'capture.response_start', id, status: 200, headers: { 'content-encoding': item.encoding, 'content-type': item.streaming ? 'text/event-stream' : 'application/json' }, streaming: item.streaming, at })
+    const split = item.streaming ? item.body.length - 8 : Math.floor(item.body.length / 2)
+    worker.postMessage({ type: 'capture.response_chunk', id, chunk: Uint8Array.from(item.body.subarray(0, split)), at: at + 10 })
+    if (item.streaming) {
+      worker.postMessage({ type: 'rpc', correlationId: 200 + index, method: 'requests.detail', args: [id] })
+      const live = await waitForMessage(worker, message => message.type === 'rpc.result' && message.correlationId === 200 + index)
+      assert.equal(live.type, 'rpc.result')
+      assert.equal(live.ok, true)
+      if (live.ok) assert.equal((live.value as { streamText: string }).streamText, item.text)
+    }
+    worker.postMessage({ type: 'capture.response_chunk', id, chunk: Uint8Array.from(item.body.subarray(split)), at: at + 20 })
+    worker.postMessage({ type: 'capture.complete', id, at: at + 30 })
+    worker.postMessage({ type: 'rpc', correlationId: 300 + index, method: 'requests.detail', args: [id] })
+    const result = await waitForMessage(worker, message => message.type === 'rpc.result' && message.correlationId === 300 + index)
+    assert.equal(result.type, 'rpc.result')
+    assert.equal(result.ok, true)
+    if (result.ok) {
+      const detail = result.value as { state: string; responseBody?: string; responseContent?: unknown; responseBytes: number; responseDecodedBytes?: number; error?: string; responseChunkTimeline: Array<[number, number, number, number]> }
+      assert.equal(detail.responseBytes, item.body.length)
+      if (item.broken) {
+        assert.match(detail.error ?? '', /响应解压失败/)
+      } else {
+        assert.equal(detail.responseBody, item.text)
+        assert.ok(detail.responseContent)
+        assert.equal(detail.responseDecodedBytes, Buffer.byteLength(item.text))
+        assert.equal(detail.responseChunkTimeline.at(-1)?.[3], item.text.length)
+      }
+    }
+    rawResponses.push([id, item.body])
+  }
+  return rawResponses
 }
 
 async function assertPassthroughCapture(worker: Worker, mode: string, correlationId: number): Promise<void> {
@@ -458,9 +597,11 @@ function waitForMessage(
 }
 
 async function main(): Promise<void> {
+  await assertLargeCompressedResponse()
   await runWorker(true)
   await fs.access(path.join(process.cwd(), 'dist', 'recorder', 'worker.js'))
   await runWorker(false)
+  await assertLegacyDatabase()
   console.log('recorder worker dev/prod tests passed')
 }
 

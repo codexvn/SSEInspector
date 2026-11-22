@@ -40,6 +40,7 @@ assert.deepEqual(resolveUpstream('/v1/chat/completions'), {
   upstream: 'http://lazy-default:1',
   source: 'default',
   routeName: '',
+  upstreamCompression: false,
 });
 
 // ---- prefixMatches：段边界语义 ----
@@ -97,7 +98,7 @@ initRouting({ cliUpstream: 'http://cli:6', filePath: fileA });
 // CLI 覆盖持久默认值（effectiveDefault 取 CLI，persistedDefault 保留）
 assert.equal(resolveUpstream('/unknown')!.upstream, 'http://cli:6');
 // 顺序优先：/alpha 命中第一条；停用规则跳过，/v1 命中启用中的那条
-assert.deepEqual(resolveUpstream('/alpha/x'), { upstream: 'http://alpha:3', source: 'route', routeName: '前缀A', prefix: '/alpha' });
+assert.deepEqual(resolveUpstream('/alpha/x'), { upstream: 'http://alpha:3', source: 'route', routeName: '前缀A', prefix: '/alpha', upstreamCompression: false });
 assert.equal(resolveUpstream('/v1/chat').upstream, 'http://v1:5');
 // 段边界：/alphax 不命中 /alpha，回落默认
 assert.equal(resolveUpstream('/alphax').source, 'default');
@@ -133,6 +134,7 @@ assert.equal(resolveUpstream('/other'), null);
 const persisted = JSON.parse(fs.readFileSync(fileB, 'utf8'));
 assert.equal(persisted.routes.length, 1);
 assert.equal(persisted.defaultUpstream, null);
+assert.equal(persisted.defaultUpstreamCompression, false);
 // 非法配置抛出且不落盘、不换内存
 assert.throws(() => replaceRoutingConfig({ defaultUpstream: 'notaurl', routes: [] }));
 assert.equal(resolveUpstream('/only')!.upstream, 'http://only:7');
@@ -141,6 +143,21 @@ assert.equal(resolveUpstream('/only')!.upstream, 'http://only:7');
 assert.throws(() => initRouting({ cliUpstream: 'garbage', filePath: fileB }), /--upstream/);
 initRouting({ cliUpstream: 'http://cli:9/base/', filePath: fileB });
 assert.equal(resolveUpstream('/any/x')!.upstream, 'http://cli:9/base');
+
+// 默认上游与每条规则独立控制压缩，保存与重启后保持一致。
+replaceRoutingConfig({ defaultUpstream: 'http://default:1', defaultUpstreamCompression: true, routes: [
+  route({ prefix: '/compressed', upstream: 'http://compressed:1', upstreamCompression: true }),
+  route({ prefix: '/plain', upstream: 'http://plain:1', upstreamCompression: false }),
+] });
+assert.equal(resolveUpstream('/other')!.upstreamCompression, true);
+assert.equal(resolveUpstream('/compressed/x')!.upstreamCompression, true);
+assert.equal(resolveUpstream('/plain/x')!.upstreamCompression, false);
+initRouting({ cliUpstream: null, filePath: fileB });
+assert.equal(resolveUpstream('/other')!.upstreamCompression, true);
+assert.equal(resolveUpstream('/compressed/x')!.upstreamCompression, true);
+assert.equal(resolveUpstream('/plain/x')!.upstreamCompression, false);
+assert.ok(!validateRoutingConfig({ defaultUpstream: null, defaultUpstreamCompression: 'true', routes: [] }).ok);
+assert.ok(!validateRoutingConfig({ defaultUpstream: null, routes: [{ id: 'x', enabled: true, prefix: '/x', upstream: 'http://x', upstreamCompression: 1 }] }).ok);
 
 // ---- 清理临时目录 ----
 for (const dir of tempDirs) fs.rmSync(dir, { recursive: true, force: true });

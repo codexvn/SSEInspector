@@ -27,7 +27,7 @@ npm run test:all                                                    # 全量测�
 
 ## 代理数据面红线
 
-1. `backend/src/proxy.ts` 中 httpxy 是 request/response pipe、背压、headers、双向 socket 销毁的唯一所有者。禁止重新引入手写 `http.request`、`res.write` 循环或 `selfHandleResponse`。
+1. `backend/src/proxy.ts` 默认由 httpxy 管理请求和响应管道。只有启用上游压缩且客户端不支持 gzip 时，才允许使用 `selfHandleResponse` 与流式管道解压响应；必须处理背压、响应头和连接中断。禁止手写 `http.request` 或 `res.write` 循环。
 2. 原始字节原样保存，`responseContent` 等合并结果是展示层产物，不得替代、截断或改写原始响应数据。
 3. 代理主线程不解析 JSON/SSE、不计算 token、不访问数据库。SSE 合并、usage、preview、工具配对、TypeORM/SQLite 只属于 Recorder Worker（`backend/src/recorder/worker.ts`）；Express 查询一律经 Worker RPC。capture 的 chunk 与生命周期控制消息必须保序进入同一延迟队列。
 4. 协议身份只来源于 endpoint 注册表（`backend/src/endpoints.ts`）与记录的 `api_endpoint` 列。未知 path 一律透传（`passthrough`），不得默认回退 Chat，不得从 SSE 内容猜测协议。

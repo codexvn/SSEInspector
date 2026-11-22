@@ -182,6 +182,8 @@ export interface RecordedRequest {
   finished?: string;
   streamText?: string;
   responseBody?: string;
+  /** 仅用于持久化压缩响应的线上字节，不通过详情接口返回。 */
+  responseRawBody?: Buffer;
   /** 接口原始 usage 对象（JSON TEXT 列 api_usage），字段因供应商而异 */
   apiUsage?: string;
   /** API 报告输出 token 数（从 apiUsage 解析：completion_tokens / output_tokens） */

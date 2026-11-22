@@ -109,6 +109,7 @@ function parseRoutingState(value: unknown, label: string): RoutingState {
   if (typeof value !== 'object' || value === null) throw new Error(`${label} 不是对象`)
   const state = value as Partial<RoutingState>
   if (!Array.isArray(state.routes)) throw new Error(`${label} 缺少 routes 数组`)
+  if (typeof state.defaultUpstreamCompression !== 'boolean') throw new Error(`${label} 缺少默认上游压缩设置`)
   state.routes.forEach((route, index) => assertRoutingRoute(route, `路由规则第 ${index + 1} 条`))
   return state as RoutingState
 }
@@ -153,9 +154,10 @@ export function retentionArchiveUrl(name: string): Promise<string> {
   return authorizedUrl(`/retention/archives/${encodeURIComponent(name)}`)
 }
 
-function assertRoutingRoute(value: { id?: unknown; name?: unknown; enabled?: unknown; prefix?: unknown; upstream?: unknown }, label: string): asserts value is UpstreamRoute {
+function assertRoutingRoute(value: { id?: unknown; name?: unknown; enabled?: unknown; prefix?: unknown; upstream?: unknown; upstreamCompression?: unknown }, label: string): asserts value is UpstreamRoute {
   if (typeof value.id !== 'string' || typeof value.name !== 'string'
-    || typeof value.enabled !== 'boolean' || typeof value.prefix !== 'string' || typeof value.upstream !== 'string') {
+    || typeof value.enabled !== 'boolean' || typeof value.prefix !== 'string' || typeof value.upstream !== 'string'
+    || typeof value.upstreamCompression !== 'boolean') {
     throw new Error(`${label} 结构非法`)
   }
 }

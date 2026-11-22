@@ -10,6 +10,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import zlib from 'node:zlib';
 import { setConfig } from '../src/config';
 import { ApiEndpoint, ApiType, type RecordedRequest } from '../src/types';
@@ -77,6 +78,7 @@ async function main(): Promise<void> {
       keepCount: 400,
       requests: [{ id: 'r01', responseBody: '{"n":1}' }],
       toolCalls: [{ request_id: 'r01', tool_call_id: 'tc-1' }],
+      rawResponses: Readable.from([{ request_id: 'r01', bodyChunks: Readable.from([Buffer.from([0x1f]), Buffer.from([0x8b, 0x00, 0xff])]) }]),
     });
     const rawArchive = fs.readFileSync(archivePath);
     assert.equal(rawArchive[0], 0x1f, '归档必须是 gzip 魔数开头');
@@ -85,10 +87,12 @@ async function main(): Promise<void> {
       triggerCount: number;
       requests: Array<{ id: string }>;
       toolCalls: Array<{ request_id: string }>;
+      rawResponses: Array<{ request_id: string; body_base64: string }>;
     };
     assert.equal(decoded.triggerCount, 500);
     assert.equal(decoded.requests[0].id, 'r01');
     assert.deepEqual(decoded.toolCalls.map(tc => tc.request_id), ['r01']);
+    assert.deepEqual(decoded.rawResponses, [{ request_id: 'r01', body_base64: 'H4sA/w==' }]);
   } finally {
     fs.rmSync(tempDir, { recursive: true, force: true });
   }
@@ -130,6 +134,11 @@ async function main(): Promise<void> {
 
     // 给最老的两条挂 tool_calls，验证级联删除
     const toolRepo = dbModule.AppDataSource.getRepository(ToolCall);
+    const { RawResponse } = await import('../src/entity/RawResponse');
+    const rawRepo = dbModule.AppDataSource.getRepository(RawResponse);
+    const rawBody = Buffer.alloc(192 * 1024 + 5);
+    for (let i = 0; i < rawBody.length; i++) rawBody[i] = i % 251;
+    await rawRepo.save({ request_id: 'r01', body: rawBody });
     await toolRepo.save([
       { request_id: 'r01', tool_call_id: 'tc-1', tool_name: 'demo', created_at: new Date().toISOString() },
       { request_id: 'r02', tool_call_id: 'tc-2', tool_name: 'demo', created_at: new Date().toISOString() },
@@ -143,11 +152,17 @@ async function main(): Promise<void> {
     assert.deepEqual(oldest.map(row => row.id), ['r01', 'r02', 'r03', 'r04', 'r05']);
     assert.equal(oldest[0].response_body, '{"n":1}', '导出保留全字段原始列');
     assert.deepEqual(toolCalls.map(row => row.request_id).sort(), ['r01', 'r02'], '导出包含关联 tool_calls');
+    const dbArchivePath = path.join(dbDir, 'raw-test.json.gz');
+    await writeArchiveFile(dbArchivePath, { triggerCount: 10, keepCount: 7, requests: oldest, toolCalls, rawResponses: store.iterateRawResponses(oldest.map(row => row.id)) });
+    const dbArchive = JSON.parse(zlib.gunzipSync(fs.readFileSync(dbArchivePath)).toString('utf8')) as { rawResponses: Array<{ request_id: string; body_base64: string }> };
+    assert.equal(dbArchive.rawResponses[0].request_id, 'r01');
+    assert.deepEqual(Buffer.from(dbArchive.rawResponses[0].body_base64, 'base64'), rawBody, '跨分块边界的归档原文必须完整');
 
     const deleted = await store.deleteRequests(oldest.map(row => row.id));
     assert.equal(deleted, 5);
     assert.equal((await store.getStats()).total, 7, '删除后剩余 keep 量');
     assert.equal(await toolRepo.count(), 0, 'tool_calls 级联删除');
+    assert.equal(await rawRepo.count(), 0, '压缩响应原始字节级联删除');
     assert.equal(await store.deleteRequests([]), 0, '空删除清单应返回 0 而不产生 SQL');
     const remaining = await store.getAll(undefined, undefined, 'all') as Array<{ id: string }>;
     assert.ok(remaining.some(row => row.id === 'r06'), '剩余记录包含 r06');

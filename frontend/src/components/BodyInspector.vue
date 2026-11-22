@@ -14,6 +14,8 @@ const props = withDefaults(defineProps<{
   title: string
   body: unknown
   contentType?: string | null
+  /** 请求或上游响应头中的内容编码，未提供时不显示编码标签。 */
+  contentEncodingLabel?: string | null
   /** 折叠区标题旁摘要（如 AI 请求体 model/stream 摘要） */
   summary?: string
   /** 受控展开 */
@@ -133,6 +135,7 @@ const visible = computed(() => {
       <span class="bi-summary-row">
         <span class="bi-title">{{ title }}</span>
         <span v-if="!presentation.empty" class="bi-kind">{{ presentation.kindLabel }}</span>
+        <span v-if="contentEncodingLabel" class="bi-kind" title="根据 HTTP Content-Encoding 标识传输时的内容编码">{{ contentEncodingLabel }}</span>
         <span v-if="summary" class="bi-summary">{{ summary }}</span>
         <span class="bi-actions" @click.stop>
           <slot name="actions" />

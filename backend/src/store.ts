@@ -1,6 +1,7 @@
 import { EventEmitter } from 'events';
 import { RecordedRequest, RecordSummary, MergedContent, RecordState, RequestListFilter, ApiEndpoint, ApiType } from './types';
 import { AppDataSource } from './db';
+import { RawResponse } from './entity/RawResponse';
 import { RequestEntity } from './entity/RequestEntity';
 import { ToolCall } from './entity/ToolCall';
 import { Not, IsNull, Repository, FindManyOptions, FindOptionsWhere } from 'typeorm';
@@ -300,7 +301,7 @@ export async function upsertRecord(r: RecordedRequest): Promise<void> {
     });
   } else {
     // 全量写入（流式开始 / 流式完成 / 非流式 / 错误）
-    await repo.save({
+    const row = {
       id: r.id,
       timestamp: r.timestamp,
       model: summary.model,
@@ -334,7 +335,16 @@ export async function upsertRecord(r: RecordedRequest): Promise<void> {
       session_id: r.sessionId ?? null,
       session_id_key: r.sessionIdKey ?? null,
       stream_id: r.streamId ?? null,
-    });
+    };
+    if (r.responseRawBody !== undefined) {
+      // 记录与压缩原文必须一起提交，避免页面显示成功但原始字节丢失。
+      await AppDataSource.transaction(async manager => {
+        await manager.getRepository(RequestEntity).save(row);
+        await manager.getRepository(RawResponse).save({ request_id: r.id, body: r.responseRawBody });
+      });
+    } else {
+      await repo.save(row);
+    }
   }
 
   emitter.emit('update', summary);
@@ -435,6 +445,30 @@ export async function getOldestRequests(count: number): Promise<{ requests: Requ
       .where('t.request_id IN (:...ids)', { ids })
       .getMany();
   return { requests, toolCalls };
+}
+
+/** 归档时分块读取压缩原文，避免整批 BLOB 和 Base64 副本同时驻留内存。 */
+export async function* iterateRawResponses(ids: string[]): AsyncGenerator<{ request_id: string; bodyChunks: AsyncIterable<Buffer> }> {
+  if (ids.length === 0) return;
+  const metadata: Array<{ request_id: string; size: number }> = await AppDataSource.getRepository(RawResponse)
+    .createQueryBuilder('raw').select('raw.request_id', 'request_id').addSelect('length(raw.body)', 'size')
+    .where('raw.request_id IN (:...ids)', { ids }).getRawMany();
+  for (const { request_id, size } of metadata) {
+    async function* readChunks(): AsyncGenerator<Buffer> {
+      const chunkSize = 192 * 1024;
+      for (let offset = 0; offset < size; offset += chunkSize) {
+        const rows: Array<{ chunk: Buffer }> = await AppDataSource.query(
+          'SELECT substr(body, ?, ?) AS chunk FROM raw_responses WHERE request_id = ?',
+          [offset + 1, chunkSize, request_id],
+        );
+        if (!rows[0]?.chunk || rows[0].chunk.length !== Math.min(chunkSize, size - offset)) {
+          throw new Error(`归档压缩响应时数据缺失: requestId=${request_id}`);
+        }
+        yield rows[0].chunk;
+      }
+    }
+    yield { request_id, bodyChunks: readChunks() };
+  }
 }
 
 /** 按主键批量删除记录。tool_calls 依赖数据库外键级联（PRAGMA foreign_keys=ON，ToolCall onDelete CASCADE）随主记录删除，返回删除的记录条数 */

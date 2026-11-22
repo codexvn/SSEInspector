@@ -1,6 +1,6 @@
 # SSEInspector 项目架构
 
-SSEInspector 是 OpenAI / Anthropic API 的透明代理检查器：客户端把上游地址指向本代理，请求与响应字节原样转发，录制、合并与展示全部在旁路完成，不影响数据面语义。整个项目由三部分构成——主进程代理数据面（31 个 TypeScript 文件、约 4,980 行）、Recorder Worker 观察面（独立 worker_threads，持有数据库与全部解析逻辑）、Vue 3 前端（40 个文件、约 6,050 行），配套 23 个测试文件（后端 19 个、前端 4 个）。当前注册 3 个 AI endpoint（`openai-chat`、`openai-responses`、`anthropic-messages`），其余 HTTP 路径一律透传录制，`/v1/responses` 的 WebSocket 升级走独立桥接（见「典型场景」）；上游目标由 `routing.ts` 按分流规则在多个上游中选定，规则与默认上游可在设置页动态配置（见「多上游分流」）；代理与观察面之间以保序延迟队列衔接，每轮投递量以 1 MiB 为软上限，主线程零解析、零数据库访问。
+SSEInspector 是 OpenAI / Anthropic API 的透明代理检查器：客户端把上游地址指向本代理，默认原样转发请求与响应，可选的上游压缩功能会在需要时解压响应；录制、合并与展示在旁路完成。整个项目由三部分构成——主进程代理数据面（31 个 TypeScript 文件、约 4,980 行）、Recorder Worker 观察面（独立 worker_threads，持有数据库与全部解析逻辑）、Vue 3 前端（40 个文件、约 6,050 行），配套 23 个测试文件（后端 19 个、前端 4 个）。当前注册 3 个 AI endpoint（`openai-chat`、`openai-responses`、`anthropic-messages`），其余 HTTP 路径一律透传录制，`/v1/responses` 的 WebSocket 升级走独立桥接（见「典型场景」）；上游目标由 `routing.ts` 按分流规则在多个上游中选定，规则与默认上游可在设置页动态配置（见「多上游分流」）；代理与观察面之间以保序延迟队列衔接，每轮投递量以 1 MiB 为软上限，主线程零解析、零数据库访问。
 
 对 AI 编码代理的行为约束见仓库根目录 `AGENTS.md`；本文描述架构事实与维护规则。
 
@@ -15,7 +15,7 @@ flowchart TB
         INDEX["index.ts<br/>Express 装配：内部 API · 代理路由 · 前端托管 · 关停编排"]
         PROXY["proxy.ts · forward()<br/>handleProxy（注册表命中）/ handlePassthrough（catch-all）"]
         ROUTING["routing.ts<br/>多上游分流：前缀规则（挂载点剥离）+ 默认上游解析<br/>routing.json 持久化 · GET/PUT /api/routing"]
-        HTTPXY["httpxy 传输层<br/>pipe · 背压 · headers · socket 销毁（唯一所有者）"]
+        HTTPXY["httpxy 传输层<br/>默认转发与连接管理"]
         WSPROXY["ws-proxy.ts<br/>升级接管 · proxyUpgrade 桥接 · 双向字节 tee（GET /responses 升级）"]
         TEE["请求 Transform tee + 响应观察<br/>字节旁路复制，不阻塞转发"]
         QUEUE["DeferredCaptureQueue<br/>保序延迟队列 · 每轮约 1 MiB（软上限）"]
@@ -70,7 +70,7 @@ flowchart TB
     PINIA -->|"fetch /api/*"| INDEX
 ```
 
-图中有三条贯穿全系统的路径：其一是**代理路径**，客户端流量经 Express 路由进入 `forward()`（WebSocket 升级流量经 `ws-proxy.ts` 的升级接管进入 httpxy 桥接），由 httpxy 原样转发到上游；其二是**观察路径**，转发过程中的请求与响应字节被 tee 旁路复制（HTTP 经 proxy.ts 的请求 Transform 与响应观察，WebSocket 经 ws-proxy.ts 的双向 socket tee），经延迟队列与 `postMessage` 进入 Recorder Worker，在那里完成解码、合并与落库；其三是**展示路径**，前端通过内部 REST API 拉取数据，并通过 `/api/events` 的 SSE 通道接收实时增量。三条路径彼此隔离：观察路径落后或崩溃不影响代理路径，代理路径不等待观察路径。
+图中有三条贯穿全系统的路径：其一是**代理路径**，客户端流量经 Express 路由进入 `forward()`（WebSocket 升级流量经 `ws-proxy.ts` 的升级接管进入 httpxy 桥接），默认由 httpxy 原样转发到上游，并在可选上游压缩模式下按客户端能力处理响应；其二是**观察路径**，转发过程中的请求与响应字节被 tee 旁路复制（HTTP 经 proxy.ts 的请求 Transform 与响应观察，WebSocket 经 ws-proxy.ts 的双向 socket tee），经延迟队列与 `postMessage` 进入 Recorder Worker，在那里完成解码、合并与落库；其三是**展示路径**，前端通过内部 REST API 拉取数据，并通过 `/api/events` 的 SSE 通道接收实时增量。三条路径彼此隔离：观察路径落后或崩溃不影响代理路径，代理路径不等待观察路径。
 
 ## 一次请求的完整数据流
 
@@ -104,13 +104,19 @@ sequenceDiagram
     IDX->>W: recorderRpc 查询
 ```
 
-时序中的每一步都服务于同一组不变量。主线程只做字节搬运：请求体经原生 `Transform` tee 后交给 httpxy 的 `buffer` 选项，响应体在 `proxyRes` 事件后观察复制，两路 chunk 与生命周期控制消息进入同一保序队列，复制与投递推迟到后续事件循环，每轮投递量以 1 MiB 为软上限（单个超过 1 MiB 的 chunk 单轮仍全量投递）。队列没有 pending 上限也没有截断——Worker 慢或大体量并发时主线程内存可无限增长（已知风险，换取「完整记录、绝不截断」的产品语义）。请求身份在进入 `forward()` 时一次确定：注册表命中的走对应 `apiType/apiEndpoint`，未命中的固定 `passthrough`，并从请求头提取会话标识（已知 session 头列表优先，任意 `*-session-id` 后缀头兜底）。上游目标同样在进入转发前由 `routing.ts` 按分流规则一次解析（细则见「多上游分流」），记录的 `upstream_url` 即最终目标。
+时序中的每一步都服务于同一组不变量。默认模式下主线程只做字节搬运；可选上游压缩模式会在必要时流式解压响应：请求体经原生 `Transform` tee 后交给 httpxy 的 `buffer` 选项，响应体在 `proxyRes` 事件后观察复制，两路 chunk 与生命周期控制消息进入同一保序队列，复制与投递推迟到后续事件循环，每轮投递量以 1 MiB 为软上限（单个超过 1 MiB 的 chunk 单轮仍全量投递）。队列没有 pending 上限也没有截断——Worker 慢或大体量并发时主线程内存可无限增长（已知风险，换取「完整记录、绝不截断」的产品语义）。请求身份在进入 `forward()` 时一次确定：注册表命中的走对应 `apiType/apiEndpoint`，未命中的固定 `passthrough`，并从请求头提取会话标识（已知 session 头列表优先，任意 `*-session-id` 后缀头兜底）。上游目标同样在进入转发前由 `routing.ts` 按分流规则一次解析（细则见「多上游分流」），记录的 `upstream_url` 即最终目标。
 
 终态判定全部在 Worker 内完成。AI endpoint 依据 terminal SSE 事件（如 `response.completed`）判断客户端提前关闭时结果是完整还是部分错误；透传记录不做协议判断，只按通用完成 / 中断状态落库。`request_aborted`（上传中断，记 499）只持久化已捕获字节，不解析未完成请求。Worker 异常退出时代理继续透传、内部 API 返回 503，并按 1s / 2s / 5s 退避重启；进程收到 SIGINT / SIGTERM 后先停止接收新连接，Worker 有 4 秒优雅收尾加至多 1 秒强制终止，总关停时间不超过 5 秒。
 
 ## 典型场景
 
 HTTP 流量场景共用同一条 `forward()` 管线，差异只在入口判定与观察面分支，入口判定由 `endpoints.ts` 注册表完成（三个 AI endpoint 均以 POST 方法注册）；WebSocket 流量走独立的升级接管路径，不经过 Express。
+
+### 压缩响应与可选转发解压
+
+Worker 按响应的 `Content-Encoding` 增量解压 gzip、deflate、br 和运行时支持的 zstd，按编码相反的顺序处理多层编码。解压结果用于展示和协议解析，线上压缩字节写入独立的 `raw_responses` 表，并与请求记录一起事务提交；轮转归档分块读取并编码这些字节，删除记录时由外键级联删除。解压不设置总量限制，展示和协议解析仍需在内存中保存解压后的内容；压缩数据损坏时保留已收到的原始字节并标记解压错误。
+
+默认上游和各条分流规则分别维护「请求压缩」设置，保存在 `routing.json` 中，默认关闭并在设置页保存后即时生效；CLI 覆盖默认上游地址时，默认上游的压缩设置仍然生效。启用后，代理对符合条件的请求向上游声明支持 gzip；上游可以选择不压缩。当客户端不接受 gzip 时，代理使用流式管道解压，并移除不再适用的内容长度与校验头；录制仍使用上游原始字节。范围请求、条件请求、HEAD 和客户端禁止转换的请求不修改内容协商；上游禁止转换或返回无法解压的编码时，代理返回 502。响应会按 `Accept-Encoding` 区分缓存。
 
 ### OpenAI 协议流量
 
@@ -152,7 +158,7 @@ WebSocket 升级请求（`GET /v1/responses` 携带 `Upgrade: websocket` 头）�
 
 ### 压缩请求体
 
-代理转发不感知压缩：`/api` 以外的路由不挂任何 body 消费型中间件，tee 复制的是原始压缩字节，转发语义不受影响（这也是代理路由绕开 `express.json` 的原因——body-parser 会消费并破坏压缩体，且对 zstd 等编码抛错）。压缩只在观察面解开：请求头 `content-encoding` 随 capture metadata 进入 Worker，`body-decode.ts` 按 identity / gzip / deflate / br / zstd 解压后再 `JSON.parse`；解码失败只记录 error 不抛出，绝不影响代理透传。
+请求体转发不感知压缩：`/api` 以外的路由不挂任何 body 消费型中间件，tee 复制的是原始压缩字节，转发语义不受影响（这也是代理路由绕开 `express.json` 的原因——body-parser 会消费并破坏压缩体，且对 zstd 等编码抛错）。请求体压缩只在观察面解开：请求头 `content-encoding` 随 capture metadata 进入 Worker，`body-decode.ts` 按 identity / gzip / deflate / br / zstd 解压后再 `JSON.parse`；解码失败只记录 error 不抛出，绝不影响代理透传。
 
 ### 时间与耗时记录
 
@@ -164,7 +170,7 @@ WebSocket 升级请求（`GET /v1/responses` 携带 `Upgrade: websocket` 头）�
 
 ### 主进程：代理数据面
 
-`proxy.ts` 的 `forward()` 是唯一转发入口，`handleProxy` 与 `handlePassthrough` 只差一个 `EndpointDefinition` 参数——注册表命中与未命中共用同一条 capture 管线，均生成 UUID 并录制。httpxy 是传输的唯一所有者（pipe、背压、headers 改写、keep-alive、双向 socket 销毁），转发参数固定为 `changeOrigin: true`、`xfwd: false`、`selfHandleResponse: false`；数据面不引入手写 `http.request` 或 `res.write` 循环。客户端先关闭时由 httpxy 终止上游连接，只记录 `downstream_closed`；上游异常才输出转发失败日志。
+`proxy.ts` 的 `forward()` 是唯一转发入口，`handleProxy` 与 `handlePassthrough` 只差一个 `EndpointDefinition` 参数——注册表命中与未命中共用同一条 capture 管线，均生成 UUID 并录制。默认由 httpxy 管理转发与连接；启用上游压缩且客户端不支持 gzip 时，响应交由流式解压管道转发。共同参数为 `changeOrigin: true`、`xfwd: false`；数据面不引入手写 `http.request` 或 `res.write` 循环。客户端先关闭时由 httpxy 终止上游连接，只记录 `downstream_closed`；上游异常才输出转发失败日志。
 
 ### 主进程：内部 API 与前端托管
 
@@ -208,6 +214,8 @@ TypeORM 以 `synchronize: true` 同步 schema，不维护 migration；实体不�
 | `backend/src/recorder/ui-event-buffer.ts` | `/api/events` 连接级背压缓冲 |
 | `backend/src/recorder/protocol.ts` | 主线程与 Worker 的强类型消息协议 |
 | `backend/src/recorder/worker.ts` | 观察面主体：解码、合并、usage、工具配对、持久化 |
+| `backend/src/recorder/response-decoder.ts` | 压缩响应的增量解压、编码顺序与解压上限 |
+| `backend/src/entity/RawResponse.ts` | 压缩响应原始字节及其与请求记录的关联 |
 | `backend/src/sse-parser.ts` | SSE 底层解析（raw 文本 → `SSEChunk[]`，无业务语义） |
 | `backend/src/sse-merger.ts` + `stream-accumulators/` | 按 endpoint 分派的流式合并门面与三个 accumulator |
 | `backend/src/body-decode.ts` | 请求体解压 + JSON 解码纯函数（失败只返回 error 不抛） |

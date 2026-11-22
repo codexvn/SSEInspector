@@ -155,6 +155,7 @@ export interface UpstreamRoute {
   enabled: boolean
   prefix: string
   upstream: string
+  upstreamCompression: boolean
 }
 
 /** 设置页读回的路由状态：CLI 默认上游、界面持久值与生效值 */
@@ -162,12 +163,14 @@ export interface RoutingState {
   cliUpstream: string | null
   persistedDefault: string | null
   effectiveDefault: string | null
+  defaultUpstreamCompression: boolean
   routes: UpstreamRoute[]
 }
 
 /** 保存请求体：整文档替换 */
 export interface RoutingSavePayload {
   defaultUpstream: string | null
+  defaultUpstreamCompression: boolean
   routes: UpstreamRoute[]
 }
 
