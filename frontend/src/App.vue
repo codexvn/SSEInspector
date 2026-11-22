@@ -1,13 +1,15 @@
 <script setup lang="ts">
 import { onMounted, onUnmounted, ref } from 'vue'
-import { authFetch, clearSession, setSession } from './auth'
+import { authFetch, setSession } from './auth'
 
 const ready = ref(false)
 const authenticated = ref(false)
 const authEnabled = ref(false)
 const password = ref('')
+const remember = ref(true)
 const errorMessage = ref('')
 const busy = ref(false)
+const insecureTransport = window.location.protocol === 'http:' && !['localhost', '127.0.0.1', '[::1]'].includes(window.location.hostname)
 
 function sessionExpired(): void {
   authenticated.value = false
@@ -18,7 +20,8 @@ onMounted(async () => {
   try {
     const response = await authFetch('/api/auth/status')
     if (!response.ok) throw new Error(`HTTP ${response.status}`)
-    const status = await response.json() as { enabled: boolean; authenticated: boolean }
+    const status = await response.json() as { enabled: boolean; authenticated: boolean; csrfToken?: string }
+    if (status.csrfToken) setSession(status.csrfToken)
     authEnabled.value = status.enabled
     authenticated.value = status.authenticated
   } catch (error) {
@@ -35,11 +38,11 @@ async function login(): Promise<void> {
   errorMessage.value = ''
   try {
     const response = await authFetch('/api/auth/login', {
-      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ password: password.value }),
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ password: password.value, remember: remember.value }),
     })
-    if (!response.ok) { errorMessage.value = response.status === 429 ? '尝试次数过多，请稍后重试' : '密码错误'; return }
-    const result = await response.json() as { token: string }
-    setSession(result.token)
+    if (!response.ok) { errorMessage.value = response.status === 429 ? '尝试次数过多，请稍后重试' : response.status === 503 ? '无法保存登录状态，请稍后重试' : '密码错误'; return }
+    const result = await response.json() as { csrfToken: string }
+    setSession(result.csrfToken)
     password.value = ''
     authenticated.value = true
   } catch (error) {
@@ -50,19 +53,10 @@ async function login(): Promise<void> {
   }
 }
 
-async function logout(): Promise<void> {
-  try { await authFetch('/api/auth/logout', { method: 'POST' }) } catch (error) {
-    console.error('退出登录失败', error)
-  } finally {
-    clearSession()
-    authenticated.value = false
-  }
-}
 </script>
 
 <template>
   <template v-if="ready && authenticated">
-    <button v-if="authEnabled" class="logout-button" @click="logout">退出登录</button>
     <router-view />
   </template>
   <main v-else-if="ready" class="login-page">
@@ -70,6 +64,8 @@ async function logout(): Promise<void> {
       <h1>SSEInspector</h1>
       <label for="web-password">管理密码</label>
       <input id="web-password" v-model="password" type="password" autocomplete="current-password" autofocus required>
+      <label class="remember-row"><input v-model="remember" type="checkbox"> 记住登录</label>
+      <p v-if="insecureTransport" class="login-warning">当前连接未加密，密码和登录状态可能在传输途中被窃取。</p>
       <p v-if="errorMessage" class="login-error">{{ errorMessage }}</p>
       <button type="submit" :disabled="busy">登录</button>
     </form>
@@ -115,9 +111,11 @@ body {
 .login-card { width: min(360px, 90vw); display: grid; gap: 14px; padding: 28px; background: var(--bg-card); border-radius: var(--radius); box-shadow: var(--shadow-lg); }
 .login-card h1 { font-size: 1.4rem; }
 .login-card input { width: 100%; padding: 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.login-card .remember-row { display: flex; align-items: center; gap: 6px; }
+.login-card .remember-row input { width: auto; }
+.login-warning { color: #a15c00; }
 .login-card button { padding: 10px; border: 0; border-radius: var(--radius-sm); background: var(--accent); color: white; cursor: pointer; }
 .login-error { color: var(--error); }
-.logout-button { position: fixed; right: 12px; bottom: 12px; z-index: 20; padding: 6px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg-card); cursor: pointer; }
 
 /* ---- Badges ---- */
 

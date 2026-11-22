@@ -219,13 +219,13 @@ async function downloadArchive(name: string): Promise<void> {
         <div class="default-row">
           <input
             v-model="defaultUpstream"
-            placeholder="如 http://10.10.0.51:23620（留空表示不设默认）"
+            placeholder="如 http://127.0.0.1:8317（留空表示不设默认）"
             class="text-input"
             :disabled="cliOverridden"
           />
           <label class="compression-toggle">
             <input v-model="defaultUpstreamCompression" type="checkbox" />
-            请求压缩
+            gzip
           </label>
           <span v-if="cliOverridden" class="override-hint">
             CLI --upstream 已指定 {{ state?.cliUpstream }}，本次运行以此地址为准；压缩设置仍然生效。
@@ -235,12 +235,13 @@ async function downloadArchive(name: string): Promise<void> {
 
       <section class="card">
         <div class="section-label">分流规则</div>
-        <p class="hint">
-          自上而下取第一条启用且前缀命中的规则（按路径段边界匹配，/v1 命中 /v1/... 但不命中 /v1foo）；
-          命中时前缀按挂载点语义剥离后转发（/easytier/v1/models → 上游收到 /v1/models），需要保留前缀时把它写进上游地址的路径；
-          上游为 http(s) 地址，允许携带路径前缀（与剥离后的路径拼接）。修改后需点击「保存」，保存即时生效、无需重启。
-          勾选「请求压缩」后会请求上游使用 gzip，实际是否压缩由上游决定；客户端不支持时代理会解压后转发。
-        </p>
+        <ul class="hint rules-hint">
+          <li>按顺序使用第一条已启用且路径前缀匹配的规则；例如 /v1 匹配 /v1/...，但不匹配 /v1foo。</li>
+          <li>转发时会移除匹配的前缀；例如 /easytier/v1/models 会转发为 /v1/models。需要保留前缀时，可将其写入上游地址。</li>
+          <li>上游地址须使用 HTTP 或 HTTPS，可以包含路径前缀。</li>
+          <li>勾选「gzip」后，如果客户端未指定 Accept-Encoding，代理会请求上游使用 gzip，并在转发前解压；上游仍可能返回未压缩的数据。客户端已指定时，代理会保留原值。</li>
+          <li>修改后点击「保存」，配置立即生效，无需重启。</li>
+        </ul>
         <div v-if="routes.length > 0" class="table-scroll">
         <table class="routes-table">
           <thead>
@@ -250,7 +251,7 @@ async function downloadArchive(name: string): Promise<void> {
               <th>名称</th>
               <th>路径前缀</th>
               <th>上游</th>
-              <th class="col-compression">请求压缩</th>
+              <th class="col-compression">gzip</th>
               <th class="col-op">操作</th>
             </tr>
           </thead>
@@ -266,7 +267,7 @@ async function downloadArchive(name: string): Promise<void> {
               <td><input v-model="route.name" class="text-input" placeholder="可选" /></td>
               <td><input v-model="route.prefix" class="text-input mono" placeholder="/v1/messages" /></td>
               <td><input v-model="route.upstream" class="text-input mono" placeholder="http://host:port" /></td>
-              <td class="col-compression"><input v-model="route.upstreamCompression" type="checkbox" :aria-label="`规则 ${index + 1} 请求压缩`" /></td>
+              <td class="col-compression"><input v-model="route.upstreamCompression" type="checkbox" :aria-label="`规则 ${index + 1} gzip`" /></td>
               <td class="col-op">
                 <button class="mini-btn danger" title="删除" @click="removeRoute(index)">删除</button>
               </td>
@@ -280,7 +281,7 @@ async function downloadArchive(name: string): Promise<void> {
           <input v-model="adding.name" class="text-input" placeholder="名称（可选）" />
           <input v-model="adding.prefix" class="text-input mono" placeholder="路径前缀，如 /beta" />
           <input v-model="adding.upstream" class="text-input mono" placeholder="上游，如 http://10.0.0.1:8000" />
-          <label class="compression-toggle"><input v-model="adding.upstreamCompression" type="checkbox" />请求压缩</label>
+          <label class="compression-toggle"><input v-model="adding.upstreamCompression" type="checkbox" />gzip</label>
           <button class="mini-btn" @click="addRoute">添加</button>
         </div>
         <div v-if="addError" class="error">{{ addError }}</div>
@@ -404,6 +405,8 @@ async function downloadArchive(name: string): Promise<void> {
   margin: 8px 0 12px;
   line-height: 1.6;
 }
+.rules-hint { padding-left: 1.4em; }
+.rules-hint li + li { margin-top: 4px; }
 
 .warn-hint {
   color: var(--warning);

@@ -14,7 +14,7 @@
  */
 
 function parseArgs(argv) {
-  const opts = { upstream: undefined, port: 3000, host: undefined, webPort: undefined, webHost: undefined, webPassword: undefined, dbPath: undefined, dev: false, help: false };
+  const opts = { upstream: undefined, port: 3000, host: undefined, webPort: undefined, webHost: undefined, webPassword: undefined, webTrustProxy: undefined, dbPath: undefined, dev: false, help: false };
   const errors = [];
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -30,7 +30,7 @@ function parseArgs(argv) {
       opts.port = parseInt(argv[++i], 10);
     } else if (a.startsWith('--port=')) {
       opts.port = parseInt(a.slice('--port='.length), 10);
-    } else if (['--host', '--web-host', '--web-port', '--web-password'].includes(a) || /^--(host|web-host|web-port|web-password)=/.test(a)) {
+    } else if (['--host', '--web-host', '--web-port', '--web-password', '--web-trust-proxy'].includes(a) || /^--(host|web-host|web-port|web-password|web-trust-proxy)=/.test(a)) {
       const [name] = a.split('=');
       const value = a.includes('=') ? a.slice(name.length + 1) : argv[++i];
       if (!value || (!a.includes('=') && value.startsWith('--'))) {
@@ -39,6 +39,7 @@ function parseArgs(argv) {
       } else if (name === '--host') opts.host = value;
       else if (name === '--web-host') opts.webHost = value;
       else if (name === '--web-port') opts.webPort = /^\d+$/.test(value) ? Number(value) : NaN;
+      else if (name === '--web-trust-proxy') opts.webTrustProxy = value;
       else opts.webPassword = value;
     } else if (a === '--db-path') {
       opts.dbPath = argv[++i];
@@ -72,6 +73,7 @@ sse-inspector - SSE Inspector & API Proxy
   --web-port <n>       管理端口（必填）
   --web-host <address> 管理监听地址（必填）
   --web-password <密码> 启用管理页面密码登录
+  --web-trust-proxy <IP> 信任指定的 HTTPS 反向代理 IP
   --dev                开发模式：同进程加载 TS 源码，启用前端 HMR（npm start 已内置）
   -h, --help           显示帮助
 

@@ -32,6 +32,8 @@ import type { WsCaptureCloseReason } from './recorder/protocol';
 import { extractSessionId, filterHeaders, flattenHeaders } from './proxy';
 import { getLogger, serializeError } from './logger';
 
+import { removeWebSessionCookie } from './web-auth-cookie';
+
 const logger = getLogger('ws-proxy');
 
 export interface UpgradeHandlerOptions {
@@ -114,6 +116,7 @@ export function createUpgradeHandler(options: UpgradeHandlerOptions) {
       declineUpgrade(options.server, req, socket, head, bridgeCounts);
       return;
     }
+    removeWebSessionCookie(req);
     let pathname = '/';
     let search = '';
     try {

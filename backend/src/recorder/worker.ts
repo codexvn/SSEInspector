@@ -576,6 +576,31 @@ async function handleRpc(correlationId: number, method: RecorderRpcMethod, args:
     const store = require('../store') as typeof import('../store');
     let value: unknown;
     switch (method) {
+      case 'web-auth.configure': {
+        const auth = require('./web-auth-store') as typeof import('./web-auth-store');
+        await auth.configureWebAuth(args[0] as string | null);
+        break;
+      }
+      case 'web-auth.get': {
+        const auth = require('./web-auth-store') as typeof import('./web-auth-store');
+        value = await auth.getWebSession(String(args[0]));
+        break;
+      }
+      case 'web-auth.set': {
+        const auth = require('./web-auth-store') as typeof import('./web-auth-store');
+        await auth.setWebSession(String(args[0]), String(args[1]), Number(args[2]));
+        break;
+      }
+      case 'web-auth.touch': {
+        const auth = require('./web-auth-store') as typeof import('./web-auth-store');
+        await auth.touchWebSession(String(args[0]), Number(args[1]));
+        break;
+      }
+      case 'web-auth.destroy': {
+        const auth = require('./web-auth-store') as typeof import('./web-auth-store');
+        await auth.deleteWebSession(String(args[0]));
+        break;
+      }
       case 'requests.list':
         value = await store.getAll(
           args[0] as number | undefined,

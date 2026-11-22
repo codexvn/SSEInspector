@@ -303,9 +303,9 @@ async function main(): Promise<void> {
   const compressionFile = path.join(compressionDir, 'routing.json')
   initRouting({ cliUpstream: `http://127.0.0.1:${upstreamPort}`, filePath: compressionFile })
   replaceRoutingConfig({ defaultUpstream: null, defaultUpstreamCompression: true, routes: [] })
-  const decoded = await fetchCompression({ 'accept-encoding': 'identity' })
+  const decoded = await fetchCompression()
   assert.equal(compressionHeaders.at(-1), 'gzip')
-  assert.deepEqual(decoded.body, compressedText, '客户端仅支持 identity 时必须解压')
+  assert.deepEqual(decoded.body, compressedText, '客户端未指定编码时必须解压')
   assert.equal(decoded.headers['content-encoding'], undefined)
   assert.equal(decoded.headers['content-length'], undefined)
   assert.equal(decoded.headers.etag, undefined)
@@ -313,24 +313,31 @@ async function main(): Promise<void> {
   const decodedCapture = captureObservation.starts.at(-1)!
   assert.deepEqual(Buffer.concat(captureObservation.responseChunks.filter(item => item.id === decodedCapture.id).map(item => item.chunk)), compressedBody)
   const accepted = await fetchCompression({ 'accept-encoding': 'gzip' })
+  assert.equal(compressionHeaders.at(-1), 'gzip')
   assert.equal(accepted.headers['content-encoding'], 'gzip')
   assert.deepEqual(accepted.body, compressedBody)
-  assert.match(String(accepted.headers.vary), /accept-encoding/i)
   const explicitlyRejected = await fetchCompression({ 'accept-encoding': 'gzip;q=0, identity;q=1' })
-  assert.deepEqual(explicitlyRejected.body, compressedText, '客户端拒绝 gzip 时应转发解压后的内容')
+  assert.equal(compressionHeaders.at(-1), 'gzip;q=0, identity;q=1', '客户端指定的编码必须原样转发')
+  assert.deepEqual(explicitlyRejected.body, compressedText)
+  await fetchCompression({ 'accept-encoding': 'identity' })
+  assert.equal(compressionHeaders.at(-1), 'identity', '客户端指定 identity 时不能要求 gzip')
+  await fetchCompression({ 'accept-encoding': 'br, gzip' })
+  assert.equal(compressionHeaders.at(-1), 'br, gzip', '客户端指定多种编码时应完整保留')
   const acceptsWildcard = await fetchCompression({ 'accept-encoding': '*;q=0.5' })
-  assert.equal(acceptsWildcard.headers['content-encoding'], 'gzip')
-  assert.deepEqual(acceptsWildcard.body, compressedBody)
+  assert.equal(compressionHeaders.at(-1), '*;q=0.5', '通配编码必须原样转发')
+  assert.deepEqual(acceptsWildcard.body, compressedText)
   await fetchCompression({ 'accept-encoding': 'gzip;q=0, identity;q=0' })
   assert.equal(compressionHeaders.at(-1), 'gzip;q=0, identity;q=0', '客户端拒绝 identity 时不得强制转换')
   await fetchCompression({ 'accept-encoding': 'identity', range: 'bytes=0-10' })
   assert.equal(compressionHeaders.at(-1), 'identity', '范围请求不得改变内容协商')
-  const noTransform = await fetchCompression({ 'accept-encoding': 'identity' }, '&no-transform')
+  await fetchCompression({ range: 'bytes=0-10' })
+  assert.equal(compressionHeaders.at(-1), undefined, '未指定编码的范围请求也不得增加编码协商')
+  const noTransform = await fetchCompression({}, '&no-transform')
   assert.equal(noTransform.status, 502, '上游禁止转换时不得擅自解压')
   const streamed = await new Promise<{ firstBeforeEnd: boolean; body: string }>((resolve, reject) => {
     let firstBeforeEnd = false
     let body = ''
-    const req = http.request({ host: '127.0.0.1', port: proxyPort, path: '/v1/responses?mode=compression-stream', method: 'POST', headers: { 'accept-encoding': 'identity' } }, response => {
+    const req = http.request({ host: '127.0.0.1', port: proxyPort, path: '/v1/responses?mode=compression-stream', method: 'POST' }, response => {
       response.on('data', chunk => { firstBeforeEnd ||= !streamUpstreamFinished; body += chunk.toString() })
       response.on('end', () => resolve({ firstBeforeEnd, body }))
       response.on('error', reject)
@@ -341,7 +348,7 @@ async function main(): Promise<void> {
   assert.equal(streamed.firstBeforeEnd, true)
   assert.equal(streamed.body, 'data: first\n\ndata: second\n\n')
   const invalidClosed = await new Promise<boolean>((resolve, reject) => {
-    const req = http.request({ host: '127.0.0.1', port: proxyPort, path: '/v1/responses?mode=compression-invalid', method: 'POST', headers: { 'accept-encoding': 'identity' } }, response => {
+    const req = http.request({ host: '127.0.0.1', port: proxyPort, path: '/v1/responses?mode=compression-invalid', method: 'POST' }, response => {
       response.on('data', () => {})
       response.once('aborted', () => resolve(true))
       response.once('end', () => resolve(false))
@@ -359,7 +366,7 @@ async function main(): Promise<void> {
   assert.ok(!captureObservation.completes.includes(invalidCapture.id), '上游结束不能早于解压管道标记完成')
   // 上游先发完压缩体，客户端在解压转发期间断开，不能记录为完整成功。
   await new Promise<void>((resolve, reject) => {
-    const req = http.request({ host: '127.0.0.1', port: proxyPort, path: '/v1/responses?mode=compression-fast-close', method: 'POST', headers: { 'accept-encoding': 'identity' } }, response => {
+    const req = http.request({ host: '127.0.0.1', port: proxyPort, path: '/v1/responses?mode=compression-fast-close', method: 'POST' }, response => {
       response.once('data', () => { response.destroy(); resolve() })
       response.once('error', reject)
     })
@@ -374,7 +381,7 @@ async function main(): Promise<void> {
   assert.ok(captureObservation.closed.some(item => item.id === fastCloseCapture.id && item.reason === 'downstream_closed'))
   assert.ok(!captureObservation.completes.includes(fastCloseCapture.id), '客户端断开不能记录为完整响应')
   await new Promise<void>((resolve, reject) => {
-    const req = http.request({ host: '127.0.0.1', port: proxyPort, path: '/v1/responses?mode=compression-close', method: 'POST', headers: { 'accept-encoding': 'identity' } }, response => {
+    const req = http.request({ host: '127.0.0.1', port: proxyPort, path: '/v1/responses?mode=compression-close', method: 'POST' }, response => {
       response.once('data', () => { response.destroy(); resolve() })
       response.once('error', reject)
     })
@@ -385,7 +392,7 @@ async function main(): Promise<void> {
   replaceRoutingConfig({ defaultUpstream: null, defaultUpstreamCompression: false, routes: [
     { id: 'compression', name: '', enabled: true, prefix: '/v1/responses', upstream: `http://127.0.0.1:${upstreamPort}`, upstreamCompression: true },
   ] })
-  const routeCompressed = await fetchCompression({ 'accept-encoding': 'identity' })
+  const routeCompressed = await fetchCompression()
   assert.equal(compressionHeaders.at(-1), 'gzip', '规则开启后应立即请求压缩')
   assert.deepEqual(routeCompressed.body, compressedText)
   replaceRoutingConfig({ defaultUpstream: null, defaultUpstreamCompression: true, routes: [

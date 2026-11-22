@@ -333,6 +333,7 @@ async function main(): Promise<void> {
   // ---- 场景 C：完整桥接与录制 ----
   const client = await dial(proxyPort, '/v1/responses?x=1', {
     'sec-websocket-extensions': 'permessage-deflate; client_max_window_bits',
+    cookie: 'first=1; X-Inspector-Session-3001=secret; second=2',
   });
   client.send(clientJsonFrame({ type: 'response.create', stream_id: 't1', model: 'gpt-test' }));
 
@@ -346,11 +347,13 @@ async function main(): Promise<void> {
   assert.ok(upstreamHeaders);
   assert.equal(upstreamUrlSeen, '/v1/responses?x=1');
   assert.equal(upstreamHeaders.authorization, 'Bearer test-token');
+  assert.equal(upstreamHeaders.cookie, 'first=1; second=2');
   assert.ok(!('sec-websocket-extensions' in upstreamHeaders));
 
   // 录制：连接级 ws_open 元数据正确（按路径排除场景 F 的分流连接）
   assert.equal(observation.opens.filter(open => open.path === '/v1/responses').length, 1);
   const open = observation.opens.find(o => o.path === '/v1/responses')!;
+  assert.equal(open.requestHeaders.cookie, 'first=1; second=2');
   assert.equal(open.method, 'WS');
   assert.equal(open.path, '/v1/responses');
   assert.equal(open.apiType, 'openai');

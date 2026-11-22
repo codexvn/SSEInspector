@@ -27,7 +27,12 @@ export type RecorderRpcMethod =
   | 'tools.list'
   | 'tools.pair'
   | 'retention.run'
-  | 'retention.archives';
+  | 'retention.archives'
+  | 'web-auth.configure'
+  | 'web-auth.get'
+  | 'web-auth.set'
+  | 'web-auth.touch'
+  | 'web-auth.destroy';
 
 export interface RecorderRpcArgs {
   'requests.list': [number | undefined, number | undefined, RequestListFilter, string | undefined];
@@ -40,6 +45,11 @@ export interface RecorderRpcArgs {
   'tools.pair': [string, string];
   'retention.run': [];
   'retention.archives': [];
+  'web-auth.configure': [string | null];
+  'web-auth.get': [string];
+  'web-auth.set': [string, string, number];
+  'web-auth.touch': [string, number];
+  'web-auth.destroy': [string];
 }
 
 export interface RecorderUiEvent {

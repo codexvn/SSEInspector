@@ -77,6 +77,9 @@ async function start() {
   if (config.webPort === undefined) {
     throw new Error('必须通过 --web-port 指定管理端口');
   }
+  if (config.port === config.webPort) {
+    throw new Error('代理端口和管理端口不能相同');
+  }
   if (!config.host?.trim() || !config.webHost?.trim()) {
     throw new Error('必须通过 --host 和 --web-host 指定监听地址');
   }
@@ -117,7 +120,8 @@ async function start() {
   }, RETENTION_PROBE_INTERVAL_MS);
   const app = express();
   const proxyApp = express();
-  installWebAuth(app, config.webPassword);
+  if (config.webTrustProxy) app.set('trust proxy', config.webTrustProxy);
+  await installWebAuth(app, config.webPassword);
 
   app.use('/api', compression({
     // SSE 响应不压缩：压缩流会缓冲小块数据，导致 /api/events 推送不及时

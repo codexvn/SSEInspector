@@ -116,7 +116,7 @@ HTTP 流量场景共用同一条 `forward()` 管线，差异只在入口判定�
 
 Worker 按响应的 `Content-Encoding` 增量解压 gzip、deflate、br 和运行时支持的 zstd，按编码相反的顺序处理多层编码。解压结果用于展示和协议解析，线上压缩字节写入独立的 `raw_responses` 表，并与请求记录一起事务提交；轮转归档分块读取并编码这些字节，删除记录时由外键级联删除。解压不设置总量限制，展示和协议解析仍需在内存中保存解压后的内容；压缩数据损坏时保留已收到的原始字节并标记解压错误。
 
-默认上游和各条分流规则分别维护「请求压缩」设置，保存在 `routing.json` 中，默认关闭并在设置页保存后即时生效；CLI 覆盖默认上游地址时，默认上游的压缩设置仍然生效。启用后，代理对符合条件的请求向上游声明支持 gzip；上游可以选择不压缩。当客户端不接受 gzip 时，代理使用流式管道解压，并移除不再适用的内容长度与校验头；录制仍使用上游原始字节。范围请求、条件请求、HEAD 和客户端禁止转换的请求不修改内容协商；上游禁止转换或返回无法解压的编码时，代理返回 502。响应会按 `Accept-Encoding` 区分缓存。
+默认上游和各条分流规则分别维护「gzip」设置，保存在 `routing.json` 中，默认关闭并在设置页保存后即时生效；CLI 覆盖默认上游地址时，默认上游的压缩设置仍然生效。启用后，仅当客户端未指定 `Accept-Encoding` 时，代理对符合条件的请求向上游声明支持 gzip；上游可以选择不压缩。代理在转发前使用流式管道解压，并移除不再适用的内容长度与校验头；录制仍使用上游原始字节。客户端已指定内容协商、范围请求、条件请求、HEAD 和客户端禁止转换的请求不修改内容协商；上游禁止转换或返回无法解压的编码时，代理返回 502。响应会按 `Accept-Encoding` 区分缓存。
 
 ### OpenAI 协议流量
 
@@ -174,7 +174,7 @@ WebSocket 升级请求（`GET /v1/responses` 携带 `Upgrade: websocket` 头）�
 
 ### 主进程：内部 API 与前端托管
 
-`index.ts` 分别装配代理和管理服务。代理端口默认是 `3000`，两个服务的监听地址分别通过 `--host` 和 `--web-host` 指定，管理端口必须通过 `--web-port` 指定。代理服务的所有 HTTP 请求进入代理路由，不经过 JSON body 解析。管理服务提供网页和管理 API；管理 API 使用 compression 和 JSON 解析，SSE 响应跳过压缩。启用密码时，`web-auth.ts` 在内存中维护具有有效期的随机会话，实时更新和流式归档下载使用短期一次性凭证。`/api/events` 通过 `RecorderUiEventBuffer` 处理背压，每 15 秒发送心跳。开发模式经 vite-express 提供 HMR，生产模式服务 `frontend/dist`。
+`index.ts` 分别装配代理和管理服务。代理端口默认是 `3000`，两个服务的监听地址分别通过 `--host` 和 `--web-host` 指定，管理端口必须通过 `--web-port` 指定，两个端口不得相同。代理服务的所有 HTTP 请求进入代理路由，不经过 JSON body 解析。管理服务提供网页和管理 API；管理 API 使用 compression 和 JSON 解析，SSE 响应跳过压缩。启用密码时，`web-auth.ts` 使用 HttpOnly、SameSite=Strict 的 Cookie 标识会话；`web-session-store.ts` 经 Recorder Worker 将会话摘要和有效期保存在 SQLite 中。修改密码或关闭认证时撤销旧会话；修改类请求同时校验来源和会话关联的防跨站请求凭证。浏览器不按端口隔离 Cookie，代理在 HTTP 和 WebSocket 握手转发与录制之前移除 `X-Inspector-Session-` 前缀的 Cookie。`/api/events` 通过 `RecorderUiEventBuffer` 处理背压，每 15 秒发送心跳。开发模式经 vite-express 提供 HMR，生产模式服务 `frontend/dist`。
 
 ### Recorder Worker：观察面
 
@@ -205,8 +205,12 @@ TypeORM 以 `synchronize: true` 同步 schema，不维护 migration；实体不�
 | `backend/src/recorder/ws-frames.ts` | WS 帧解析纯函数（掩码解除、分片重组、控制帧观察） |
 | `backend/src/recorder/ws-capture.ts` | WS lane 管理器：帧 → turn → 合成 capture.* 消息（复用既有管线） |
 | `backend/src/config.ts` | 中央配置容器，CLI 启动时经 `setConfig()` 填充，无环境变量回退 |
-| `backend/src/web-auth.ts` | 管理页面密码校验、内存会话与实时更新和下载凭证 |
-| `frontend/src/auth.ts` | 管理会话凭证与管理请求授权 |
+| `backend/src/web-auth.ts` | 管理页面密码校验、Cookie 会话和请求来源校验 |
+| `backend/src/web-auth-cookie.ts` | 管理会话 Cookie 的命名和代理转发过滤 |
+| `backend/src/web-session-store.ts` | Express 会话存储的 Recorder Worker 适配器 |
+| `backend/src/recorder/web-auth-store.ts` | 管理会话及密码变更状态的持久化 |
+| `backend/src/entity/WebAuthSession.ts`、`backend/src/entity/WebAuthMetadata.ts` | 管理会话及密码变更状态的数据模型 |
+| `frontend/src/auth.ts` | 管理请求和防跨站请求凭证 |
 | `backend/src/endpoints.ts` | AI endpoint 唯一注册表，路由模式与 provider 从此派生 |
 | `backend/src/types.ts` + `record-identity.ts` | `as const` 协议常量与 `resolveRecordIdentity` 记录身份入口 |
 | `backend/src/recorder/client.ts` | Worker 生命周期、RPC 关联、延迟队列投递、重启退避 |
@@ -249,8 +253,7 @@ TypeORM 以 `synchronize: true` 同步 schema，不维护 migration；实体不�
 | `GET /api/retention/archives/:name` | ——（主线程文件 IO） | 下载归档文件（文件名白名单校验防路径穿越） |
 | `GET /api/auth/status` | —— | 查询网页密码是否启用及当前会话是否有效 |
 | `GET /api/server-info` | —— | 查询代理监听端口，供管理页面展示接入提示 |
-| `POST /api/auth/login`、`POST /api/auth/logout` | —— | 创建或注销管理会话 |
-| `POST /api/auth/ticket` | —— | 为实时更新和归档下载签发一次性凭证 |
+| `POST /api/auth/login` | —— | 创建管理会话 |
 
 ## 流式合并维护规则
 
@@ -266,7 +269,7 @@ TypeORM 以 `synchronize: true` 同步 schema，不维护 migration；实体不�
 
 ## 运行方式与打包
 
-开发模式：`npm start -- --upstream http://localhost:8000 --db-path ./data.db --host 0.0.0.0 --web-host 0.0.0.0 --web-port 3001`（同进程 tsx 加载 TS 源码，前端 HMR 由 vite-express 提供）。生产模式：`npm run build:all` 后执行 `node bin/sse-inspector.js`，或直接 `npx` GitHub Release tarball。`--db-path`、`--host`、`--web-host` 和 `--web-port` 为必填参数；其他 CLI 参数包括 `--upstream`、`--port`、`--web-password`、`--dev` 和 `-h/--help`。多上游分流规则与持久化默认上游经设置页维护，保存在数据库同目录的 `routing.json`。运行时要求 Node.js 20.19+ 或 22.12+，不支持 21。
+开发模式：`npm start -- --upstream http://localhost:8000 --db-path ./data.db --host 0.0.0.0 --web-host 0.0.0.0 --web-port 3001`（同进程 tsx 加载 TS 源码，前端 HMR 由 vite-express 提供）。生产模式：`npm run build:all` 后执行 `node bin/sse-inspector.js`，或直接 `npx` GitHub Release tarball。`--db-path`、`--host`、`--web-host` 和 `--web-port` 为必填参数；其他 CLI 参数包括 `--upstream`、`--port`、`--web-password`、`--web-trust-proxy`、`--dev` 和 `-h/--help`。多上游分流规则与持久化默认上游经设置页维护，保存在数据库同目录的 `routing.json`。运行时要求 Node.js 20.19+ 或 22.12+，不支持 21。
 
 日志经 `LOG_FORMAT`（pretty / json，默认 pretty）与 `LOG_LEVEL`（默认 info）控制，非法值在启动阶段失败。打包以 GitHub Release tarball 分发（不发 npm）：push `v*` tag 触发 `.github/workflows/release.yml`，产物含 `bin/`、`dist/`、`frontend/dist/`；`better-sqlite3` 为原生模块，`npx` 时由 npm 下载预编译二进制，小众平台可能触发 node-gyp 编译。
 

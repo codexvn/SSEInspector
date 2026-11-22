@@ -19,6 +19,7 @@
 
 const path = require('path');
 const fs = require('fs');
+const net = require('net');
 const { parseArgs, getHelpText } = require('./parse-args');
 
 const parsed = parseArgs(process.argv.slice(2));
@@ -62,6 +63,12 @@ if (parsed.errors.length > 0) {
   logger.error({ argument: invalidArgument }, 'CLI argument is invalid');
   process.stderr.write(getHelpText());
   process.exitCode = 1;
+} else if (opts.port === opts.webPort) {
+  logger.error({ argument: '--web-port' }, 'proxy and management ports must be different');
+  process.exitCode = 1;
+} else if (opts.webTrustProxy && !net.isIP(opts.webTrustProxy)) {
+  logger.error({ argument: '--web-trust-proxy' }, 'CLI argument is invalid');
+  process.exitCode = 1;
 } else if (!opts.dbPath) {
   logger.error({ argument: '--db-path' }, 'required CLI argument is missing');
   process.stderr.write(getHelpText());
@@ -88,6 +95,7 @@ function start(dbPath) {
     webPort: opts.webPort,
     webHost: opts.webHost,
     webPassword: opts.webPassword,
+    webTrustProxy: opts.webTrustProxy,
     dbPath,
   });
   startBackend();

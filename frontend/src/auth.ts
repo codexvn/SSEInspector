@@ -1,18 +1,31 @@
-/** 管理会话存于当前标签页，并只附加到管理请求。 */
+/** 登录凭证由 HttpOnly Cookie 保存，防跨站请求凭证只保存在页面内存中。 */
 const SESSION_KEY = 'sse-inspector-session'
+let csrfToken: string | null = null
 
 export function setSession(token: string): void {
-  sessionStorage.setItem(SESSION_KEY, token)
+  csrfToken = token
+  localStorage.removeItem(SESSION_KEY)
+  sessionStorage.removeItem(SESSION_KEY)
 }
 
 export function clearSession(): void {
+  csrfToken = null
+  localStorage.removeItem(SESSION_KEY)
+  sessionStorage.removeItem(SESSION_KEY)
+}
+
+if (typeof window !== 'undefined') {
+  localStorage.removeItem(SESSION_KEY)
   sessionStorage.removeItem(SESSION_KEY)
 }
 
 export async function authFetch(input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> {
   const headers = new Headers(init.headers)
-  const token = sessionStorage.getItem(SESSION_KEY)
-  if (token) headers.set('X-Inspector-Session', token)
+  const method = (init.method ?? 'GET').toUpperCase()
+  if (!['GET', 'HEAD', 'OPTIONS'].includes(method)) {
+    headers.set('X-Inspector-Request', '1')
+    if (csrfToken) headers.set('X-Inspector-CSRF', csrfToken)
+  }
   const response = await fetch(input, { ...init, headers })
   if (response.status === 401 && !String(input).endsWith('/auth/login')) {
     clearSession()
@@ -21,13 +34,7 @@ export async function authFetch(input: RequestInfo | URL, init: RequestInit = {}
   return response
 }
 
-/** 为浏览器原生流和下载生成仅可使用一次的短期地址。 */
+/** EventSource 和下载请求由浏览器自动附带同源会话 Cookie。 */
 export async function authorizedUrl(path: string): Promise<string> {
-  if (!sessionStorage.getItem(SESSION_KEY)) return `/api${path}`
-  const response = await authFetch('/api/auth/ticket', {
-    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ path }),
-  })
-  if (!response.ok) throw new Error(`HTTP ${response.status}`)
-  const { ticket } = await response.json() as { ticket: string }
-  return `/api${path}?ticket=${encodeURIComponent(ticket)}`
+  return `/api${path}`
 }

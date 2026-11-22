@@ -19,6 +19,7 @@ import {
   failCapture,
 } from './recorder/client';
 import { ApiEndpoint, ApiType } from './types';
+import { removeWebSessionCookie } from './web-auth-cookie';
 
 interface ProxyContext {
   id: string;
@@ -101,6 +102,7 @@ export async function initializeProxy(): Promise<void> {
 }
 
 async function forward(req: Request, res: Response, endpointDefinition?: EndpointDefinition): Promise<void> {
+  removeWebSessionCookie(req);
   const label = endpointDefinition ? 'proxy' : 'passthrough';
   const id = crypto.randomUUID();
   // 分流解析：规则命中或默认上游二选一；两者皆无时明确拒绝（请求未离开本机，
@@ -163,12 +165,12 @@ async function forward(req: Request, res: Response, endpointDefinition?: Endpoin
     decompressForClient: false,
     forceCompression: false,
   };
-  // 条件请求和范围请求依赖原始表示的校验信息，不更改其内容协商。
+  // 客户端已指定内容编码时保留原值；条件请求和范围请求依赖原始表示的校验信息。
   const forceCompression = resolved.upstreamCompression && req.method !== 'HEAD'
+    && req.headers['accept-encoding'] === undefined
     && !['range', 'if-range', 'if-match', 'if-none-match', 'if-modified-since', 'if-unmodified-since'].some(name => req.headers[name] !== undefined)
-    && !/\bno-transform\b/i.test(firstHeader(req.headers['cache-control']) ?? '')
-    && acceptsEncoding(firstHeader(req.headers['accept-encoding']), 'identity');
-  context.decompressForClient = forceCompression && !acceptsEncoding(firstHeader(req.headers['accept-encoding']), 'gzip');
+    && !/\bno-transform\b/i.test(firstHeader(req.headers['cache-control']) ?? '');
+  context.decompressForClient = forceCompression;
   context.forceCompression = forceCompression;
   proxyContexts.set(req, context);
 
@@ -337,22 +339,6 @@ function finalizeComplete(context: ProxyContext): void {
   context.finalized = true;
   getLogger(context.label).info({ ...contextLogFields(context), reason: 'upstream_complete' }, 'proxy request ended');
   completeCapture(context.id);
-}
-
-/** 根据客户端的 q 值判断可接收的编码，缺省时只选择 identity。 */
-function acceptsEncoding(header: string | undefined, encoding: 'gzip' | 'identity'): boolean {
-  if (!header) return encoding === 'identity';
-  const values = new Map<string, number>();
-  for (const item of header.toLowerCase().split(',')) {
-    const [name, ...parameters] = item.trim().split(';');
-    const quality = parameters.map(value => value.trim()).find(value => value.startsWith('q='));
-    const q = quality === undefined ? 1 : Number(quality.slice(2));
-    if (name) values.set(name, Number.isFinite(q) && q >= 0 && q <= 1 ? q : 0);
-  }
-  const direct = values.get(encoding);
-  if (direct !== undefined) return direct > 0;
-  if (encoding === 'identity') return values.get('*') !== 0;
-  return (values.get('*') ?? 0) > 0;
 }
 
 function finalizeClosed(

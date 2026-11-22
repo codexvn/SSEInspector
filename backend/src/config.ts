@@ -19,6 +19,7 @@ export interface SseInspectorConfig {
   webHost: string | undefined;
   /** 未设置时不启用管理页面登录 */
   webPassword?: string;
+  webTrustProxy?: string;
   /** SQLite 数据库绝对路径，必填，已校验非空 */
   dbPath: string;
   /** 标记是否已完成配置，setConfig 后置为 true */
