@@ -74,6 +74,15 @@ function parseRequestListFilter(value: unknown): RequestListFilter {
 }
 
 async function start() {
+  if (config.webPort === undefined) {
+    throw new Error('必须通过 --web-port 指定管理端口');
+  }
+  if (!config.host?.trim() || !config.webHost?.trim()) {
+    throw new Error('必须通过 --host 和 --web-host 指定监听地址');
+  }
+  const webPort = config.webPort;
+  const host = config.host;
+  const webHost = config.webHost;
   // 分流路由初始化：读取 routing.json 并固化 CLI 默认上游的覆盖关系。
   // 生效默认上游与启用中的规则同时为空视为配置错误（服务起来也无法代理
   // 任何请求）；CLI --upstream 非法时 initRouting 直接抛错，同样终止启动。
@@ -326,7 +335,7 @@ async function start() {
   });
 
   // ---- 启动 ----
-  server = proxyApp.listen(config.port, config.host);
+  server = proxyApp.listen(config.port, host);
   await new Promise<void>((resolve, reject) => {
     server!.once('listening', resolve);
     server!.once('error', reject);
@@ -337,9 +346,9 @@ async function start() {
     // bind 为已创建的服务安装 Vite HMR，保留显式监听地址。
     webServer = createServer(app);
     await ViteExpress.bind(app, webServer);
-    webServer.listen(config.webPort, config.webHost);
+    webServer.listen(webPort, webHost);
   } else {
-    webServer = app.listen(config.webPort, config.webHost);
+    webServer = app.listen(webPort, webHost);
   }
   await new Promise<void>((resolve, reject) => {
     if (webServer!.listening) { resolve(); return; }

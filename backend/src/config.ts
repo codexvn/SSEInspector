@@ -14,9 +14,9 @@ export interface SseInspectorConfig {
   /** 监听端口，默认 3000 */
   port: number;
   /** 代理与管理服务分别监听的地址和端口 */
-  host: string;
-  webPort: number;
-  webHost: string;
+  host: string | undefined;
+  webPort: number | undefined;
+  webHost: string | undefined;
   /** 未设置时不启用管理页面登录 */
   webPassword?: string;
   /** SQLite 数据库绝对路径，必填，已校验非空 */
@@ -28,9 +28,9 @@ export interface SseInspectorConfig {
 const _config: SseInspectorConfig = {
   upstreamUrl: '',
   port: 3000,
-  host: '0.0.0.0',
-  webPort: 3001,
-  webHost: '0.0.0.0',
+  host: undefined,
+  webPort: undefined,
+  webHost: undefined,
   dbPath: '',
   configured: false,
 };

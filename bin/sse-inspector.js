@@ -49,8 +49,17 @@ if (parsed.errors.length > 0) {
   process.exitCode = 1;
 } else if (opts.help) {
   process.stdout.write(getHelpText());
+} else if (opts.webPort === undefined) {
+  logger.error({ argument: '--web-port' }, 'required CLI argument is missing');
+  process.stderr.write(getHelpText());
+  process.exitCode = 1;
+} else if (!opts.host?.trim() || !opts.webHost?.trim()) {
+  logger.error({ argument: !opts.host?.trim() ? '--host' : '--web-host' }, 'required CLI argument is missing');
+  process.stderr.write(getHelpText());
+  process.exitCode = 1;
 } else if (![opts.port, opts.webPort].every(port => Number.isInteger(port) && port > 0 && port <= 65535)) {
-  logger.error({ argument: '--port' }, 'CLI argument is invalid');
+  const invalidArgument = Number.isInteger(opts.port) && opts.port > 0 && opts.port <= 65535 ? '--web-port' : '--port';
+  logger.error({ argument: invalidArgument }, 'CLI argument is invalid');
   process.stderr.write(getHelpText());
   process.exitCode = 1;
 } else if (!opts.dbPath) {

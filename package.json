@@ -20,7 +20,7 @@
   ],
   "scripts": {
     "start": "node bin/sse-inspector.js --dev",
-    "dev": "npm start -- --upstream http://localhost:8000 --db-path ./data.db",
+    "dev": "npm start -- --upstream http://localhost:8000 --db-path ./data.db --host 0.0.0.0 --web-host 0.0.0.0 --web-port 3001",
     "build": "tsc",
     "build:frontend": "npm --prefix frontend run build",
     "build:all": "npm run build && npm run build:frontend",

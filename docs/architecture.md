@@ -148,7 +148,7 @@ WebSocket 升级请求（`GET /v1/responses` 携带 `Upgrade: websocket` 头）�
 
 ### 数据轮转
 
-录制数据按数据量轮转：记录总数超过「触发阈值」时，把最老的记录删除到只剩「保留量」，删除前先把这部分记录（原始列全字段）与关联 tool_calls 导出为数据库同目录 `retention-archive/` 下的 `archive-<时间戳>.json.gz` gzip 压缩归档文件（请求响应体以文本为主，压缩后体积显著缩小），设置页可下载（文件名白名单校验以防路径穿越，仅接受 `.json.gz`）。单次轮转最多处理 500 条——大批量首次清理由后续探查分批消化，归档经流式 gzip 逐行写出避免单串内存峰值；两个阈值设有上界（100 万）作为误配防线；tool_calls 依赖数据库外键级联随主记录删除。主线程每 60 秒经 Worker RPC 探查一次记录总数是否超过触发阈值（未启用时每次仅一次 count 查询），设置页也可手动立即执行；导出与删除等全部数据操作在 Recorder Worker 的 `retention.run` RPC 内完成，Worker 串行消息链保证删除与录制互斥。配置存于数据库同目录的 `retention.json`（与 routing.json 同模式：校验 → 原子写 → 内存快照），主线程负责保存，Worker 每次执行前强制重读文件，保证两端一致；未启用时不执行清理（设置页以黄条提示该状态），启用时触发阈值与保留量必填，且保留量必须小于触发阈值；设置页首次启用且未填写时预填默认阈值 5000/4000（按实测每条记录请求+响应体约 1.76 MiB、目标库体积 10 GiB 评估）。归档文件的自动清理与 VACUUM 磁盘回收为后续版本的非目标。
+录制数据按数据量轮转：记录总数超过「触发阈值」时，分批归档并删除最老的记录，删除前先把这部分记录（原始列全字段）与关联 tool_calls 导出为数据库同目录 `retention-archive/` 下的 `archive-<时间戳>.json.gz` gzip 压缩归档文件（请求响应体以文本为主，压缩后体积显著缩小），设置页可下载（文件名白名单校验以防路径穿越，仅接受 `.json.gz`）。单次轮转最多处理 500 条，后续探查会重新判断触发阈值，因此记录总数降到触发阈值以下后可能仍高于保留量，归档经流式 gzip 逐行写出避免单串内存峰值；两个阈值设有上界（100 万）作为误配防线；tool_calls 依赖数据库外键级联随主记录删除。主线程每 60 秒经 Worker RPC 探查一次记录总数是否超过触发阈值（未启用时每次仅一次 count 查询），设置页也可手动立即执行；导出与删除等全部数据操作在 Recorder Worker 的 `retention.run` RPC 内完成，Worker 串行消息链保证删除与录制互斥。配置存于数据库同目录的 `retention.json`（与 routing.json 同模式：校验 → 原子写 → 内存快照），主线程负责保存，Worker 每次执行前强制重读文件，保证两端一致；未启用时不执行清理（设置页以黄条提示该状态），启用时触发阈值与保留量必填，且保留量必须小于触发阈值；设置页首次启用且未填写时预填触发阈值 10000 和保留量 5000（按本机历史数据库平均每条约 1 MiB 估算，分别对应约 10 GiB 和 5 GiB）。归档文件的自动清理与 VACUUM 磁盘回收为后续版本的非目标。
 
 ### 压缩请求体
 
@@ -168,7 +168,7 @@ WebSocket 升级请求（`GET /v1/responses` 携带 `Upgrade: websocket` 头）�
 
 ### 主进程：内部 API 与前端托管
 
-`index.ts` 分别装配代理和管理服务。代理服务默认监听 `0.0.0.0:3000`，所有 HTTP 请求进入代理路由，不经过 JSON body 解析。管理服务默认监听 `0.0.0.0:3001`，提供网页和管理 API；管理 API 使用 compression 和 JSON 解析，SSE 响应跳过压缩。可通过 CLI 设置两个监听地址、端口和可选的网页密码。启用密码时，`web-auth.ts` 在内存中维护具有有效期的随机会话，实时更新和流式归档下载使用短期一次性凭证。`/api/events` 通过 `RecorderUiEventBuffer` 处理背压，每 15 秒发送心跳。开发模式经 vite-express 提供 HMR，生产模式服务 `frontend/dist`。
+`index.ts` 分别装配代理和管理服务。代理端口默认是 `3000`，两个服务的监听地址分别通过 `--host` 和 `--web-host` 指定，管理端口必须通过 `--web-port` 指定。代理服务的所有 HTTP 请求进入代理路由，不经过 JSON body 解析。管理服务提供网页和管理 API；管理 API 使用 compression 和 JSON 解析，SSE 响应跳过压缩。启用密码时，`web-auth.ts` 在内存中维护具有有效期的随机会话，实时更新和流式归档下载使用短期一次性凭证。`/api/events` 通过 `RecorderUiEventBuffer` 处理背压，每 15 秒发送心跳。开发模式经 vite-express 提供 HMR，生产模式服务 `frontend/dist`。
 
 ### Recorder Worker：观察面
 
@@ -258,7 +258,7 @@ TypeORM 以 `synchronize: true` 同步 schema，不维护 migration；实体不�
 
 ## 运行方式与打包
 
-开发模式：`npm start -- --upstream http://localhost:8000 --db-path ./data.db`（同进程 tsx 加载 TS 源码，前端 HMR 由 vite-express 提供）。生产模式：`npm run build:all` 后执行 `node bin/sse-inspector.js`，或直接 `npx` GitHub Release tarball。CLI 参数包括 `--upstream`、`--db-path`、`--host`、`--port`、`--web-host`、`--web-port`、`--web-password`、`--dev` 和 `-h/--help`。多上游分流规则与持久化默认上游经设置页维护，保存在数据库同目录的 `routing.json`。运行时要求 Node.js 20.19+ 或 22.12+，不支持 21。
+开发模式：`npm start -- --upstream http://localhost:8000 --db-path ./data.db --host 0.0.0.0 --web-host 0.0.0.0 --web-port 3001`（同进程 tsx 加载 TS 源码，前端 HMR 由 vite-express 提供）。生产模式：`npm run build:all` 后执行 `node bin/sse-inspector.js`，或直接 `npx` GitHub Release tarball。`--db-path`、`--host`、`--web-host` 和 `--web-port` 为必填参数；其他 CLI 参数包括 `--upstream`、`--port`、`--web-password`、`--dev` 和 `-h/--help`。多上游分流规则与持久化默认上游经设置页维护，保存在数据库同目录的 `routing.json`。运行时要求 Node.js 20.19+ 或 22.12+，不支持 21。
 
 日志经 `LOG_FORMAT`（pretty / json，默认 pretty）与 `LOG_LEVEL`（默认 info）控制，非法值在启动阶段失败。打包以 GitHub Release tarball 分发（不发 npm）：push `v*` tag 触发 `.github/workflows/release.yml`，产物含 `bin/`、`dist/`、`frontend/dist/`；`better-sqlite3` 为原生模块，`npx` 时由 npm 下载预编译二进制，小众平台可能触发 node-gyp 编译。
 

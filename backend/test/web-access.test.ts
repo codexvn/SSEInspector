@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import http from 'node:http';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
@@ -29,6 +29,14 @@ async function main(): Promise<void> {
   let webPort = await reserve();
   while (webPort === proxyPort) webPort = await reserve();
   const directory = await mkdtemp(path.join(os.tmpdir(), 'sse-inspector-web-'));
+  const collisionPort = await reserve();
+  const collision = spawnSync(process.execPath, [
+    'bin/sse-inspector.js', '--dev', '--upstream', `http://127.0.0.1:${upstreamPort}`,
+    '--db-path', path.join(directory, 'collision.db'), '--host', '127.0.0.1', '--port', String(collisionPort),
+    '--web-host', '127.0.0.1', '--web-port', String(collisionPort),
+  ], { cwd: process.cwd(), encoding: 'utf8', timeout: 15000, env: { ...process.env, LOG_FORMAT: 'json' } });
+  assert.equal(collision.status, 1);
+  assert.match(collision.stdout + collision.stderr, /EADDRINUSE/);
   const noPassword = process.argv.includes('--no-password');
   const args = ['bin/sse-inspector.js', '--upstream', `http://127.0.0.1:${upstreamPort}`, '--db-path', path.join(directory, 'data.db'), '--host', '127.0.0.1', '--port', String(proxyPort), '--web-host', '127.0.0.1', '--web-port', String(webPort)];
   if (!noPassword) args.push('--web-password', 'test-password');

@@ -5,7 +5,7 @@ SSEInspector 是 OpenAI / Anthropic API 的透明代理检查器：请求响应�
 ## 常用命令
 
 ```bash
-npm start -- --upstream http://localhost:8000 --db-path ./data.db   # 开发模式（tsx + HMR）
+npm start -- --upstream http://localhost:8000 --db-path ./data.db --host 0.0.0.0 --web-host 0.0.0.0 --web-port 3001   # 开发模式（tsx + HMR）
 npm run build                                                       # 后端构建
 npm run build:frontend                                              # 前端构建
 npm run build:all                                                   # 后端 + 前端全量构建

@@ -14,7 +14,7 @@
  */
 
 function parseArgs(argv) {
-  const opts = { upstream: undefined, port: 3000, host: '0.0.0.0', webPort: 3001, webHost: '0.0.0.0', webPassword: undefined, dbPath: undefined, dev: false, help: false };
+  const opts = { upstream: undefined, port: 3000, host: undefined, webPort: undefined, webHost: undefined, webPassword: undefined, dbPath: undefined, dev: false, help: false };
   const errors = [];
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -59,18 +59,18 @@ function getHelpText() {
 sse-inspector - SSE Inspector & API Proxy
 
 用法:
-  sse-inspector --db-path <path> [options]
-  npx https://github.com/codexvn/SSEInspector/releases/download/v1.0.0/sse-inspector-v1.0.0.tgz --upstream http://localhost:8000 --db-path ./data.db
-  npm start -- --upstream http://localhost:8000 --db-path ./data.db   # 开发模式
+  sse-inspector --db-path <path> --host <address> --web-host <address> --web-port <n> [options]
+  npx https://github.com/codexvn/SSEInspector/releases/download/v1.0.0/sse-inspector-v1.0.0.tgz --upstream http://localhost:8000 --db-path ./data.db --host 0.0.0.0 --web-host 0.0.0.0 --web-port 3001
+  npm start -- --upstream http://localhost:8000 --db-path ./data.db --host 0.0.0.0 --web-host 0.0.0.0 --web-port 3001   # 开发模式
 
 参数:
   --upstream <url>     默认上游地址（可选），如 http://localhost:8000；
                        显式传入时覆盖设置页保存的默认上游（仅本次运行生效）
   --db-path <path>     SQLite 数据库路径（必填，无默认值），如 ./data.db
   --port <n>           代理端口（默认 3000）
-  --host <address>     代理监听地址（默认 0.0.0.0）
-  --web-port <n>       管理端口（默认 3001）
-  --web-host <address> 管理监听地址（默认 0.0.0.0）
+  --host <address>     代理监听地址（必填）
+  --web-port <n>       管理端口（必填）
+  --web-host <address> 管理监听地址（必填）
   --web-password <密码> 启用管理页面密码登录
   --dev                开发模式：同进程加载 TS 源码，启用前端 HMR（npm start 已内置）
   -h, --help           显示帮助

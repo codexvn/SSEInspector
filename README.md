@@ -38,13 +38,13 @@ npm run build:all
 ### 生产模式（CLI 参数）
 
 ```bash
-node bin/sse-inspector.js --upstream http://your-upstream:8000 --db-path ./data.db
+node bin/sse-inspector.js --upstream http://your-upstream:8000 --db-path ./data.db --host 0.0.0.0 --web-host 0.0.0.0 --web-port 3001
 ```
 
 ### 开发模式（HMR）
 
 ```bash
-npm start -- --upstream http://your-upstream:8000 --db-path ./data.db
+npm start -- --upstream http://your-upstream:8000 --db-path ./data.db --host 0.0.0.0 --web-host 0.0.0.0 --web-port 3001
 ```
 
 `npm start` 等价于 `node bin/sse-inspector.js --dev`，同进程用 tsx 加载 TS 源码，前端 HMR 由 vite-express 提供。
@@ -56,9 +56,9 @@ npm start -- --upstream http://your-upstream:8000 --db-path ./data.db
 | `--upstream <url>` | 否 | — | 默认上游地址（未命中分流规则时使用）；显式传入时覆盖设置页保存的默认上游，仅本次运行生效 |
 | `--db-path <path>` | 是 | — | SQLite 数据库路径 |
 | `--port <n>` | 否 | `3000` | 代理端口 |
-| `--host <address>` | 否 | `0.0.0.0` | 代理监听地址 |
-| `--web-port <n>` | 否 | `3001` | 管理网页端口 |
-| `--web-host <address>` | 否 | `0.0.0.0` | 管理网页监听地址 |
+| `--host <address>` | 是 | — | 代理监听地址 |
+| `--web-port <n>` | 是 | — | 管理网页端口 |
+| `--web-host <address>` | 是 | — | 管理网页监听地址 |
 | `--web-password <password>` | 否 | — | 设置管理网页密码，缺省时无需登录 |
 | `--dev` | 否 | — | 开发模式（同进程 tsx + HMR，`npm start` 已内置） |
 | `-h, --help` | — | — | 显示帮助 |
@@ -78,7 +78,7 @@ npm start -- --upstream http://your-upstream:8000 --db-path ./data.db
 
 ## 使用
 
-1. 启动后浏览器打开 `http://localhost:3001`
+1. 按上述示例启动后，浏览器打开 `http://localhost:3001`
 2. 将你的 API 客户端地址指向 `http://localhost:3000`
 3. 发送请求即可在页面上实时看到记录
 
@@ -106,7 +106,7 @@ curl http://localhost:3000/v1/chat/completions \
 
 请求头（`Authorization`、`x-api-key` 等）和响应头均原样透传，客户端感知不到代理存在。
 
-管理端口与代理端口独立。管理端口默认监听所有网卡，未设置密码时，能连接该端口的用户可以访问记录和设置。密码及会话经 HTTP 明文传输时，需要通过 HTTPS 反向代理或 SSH 隧道保护传输；命令行密码可能被具有进程查看权限的用户读取。
+管理端口与代理端口独立。上述示例监听所有网卡，未设置密码时，能连接管理端口的用户可以访问记录和设置。密码及会话经 HTTP 明文传输时，需要通过 HTTPS 反向代理或 SSH 隧道保护传输；命令行密码可能被具有进程查看权限的用户读取。
 
 ## 技术栈
 
