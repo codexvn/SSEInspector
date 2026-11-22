@@ -24,7 +24,7 @@ flowchart TB
 
         CLI --> INDEX
         INDEX -->|"POST /chat/completions · /responses · /messages<br/>（endpoints.ts 注册表）"| PROXY
-        INDEX -->|"catch-all 其余路径（透传，排除 /api/*、/ 与静态 GET）"| PROXY
+        INDEX -->|"代理端口的其余 HTTP 路径（透传）"| PROXY
         INDEX -->|"server.on('upgrade')：GET /responses 升级<br/>（未注册路径 dev 让位 / prod 销毁）"| WSPROXY
         INDEX -->|"GET/PUT /api/routing（设置页）"| ROUTING
         PROXY -->|"resolveUpstream 选定目标上游"| ROUTING
@@ -126,7 +126,7 @@ WebSocket 升级请求（`GET /v1/responses` 携带 `Upgrade: websocket` 头）�
 
 帧解析与 lane 记录全部在 Recorder Worker 内（lane 指同一 WS 连接内以 `stream_id` 区分的并发会话维度）：`ws-frames.ts` 纯函数解析器切分双向字节流（掩码解除、分片重组），`ws-capture.ts` 把每个 `response.create` 生命周期（一个 turn）翻译成合成的 capture.* 消息，经同一消息链复用全部既有管线——server 信封解开后内层事件序列化为 `data:` 行进入 responseText（live 推送、合并、终态判断三条路径直接复用），原始信封以 NDJSON 行存入 `response_body`。记录的 method 为 `WS`，新增可空 `stream_id` 列承载 lane 维度（隐式默认 lane 落库为 null），同一 `stream_id` 顺序多个 turn 产生多条记录，上一 turn 未结束时同 lane 收到新 `response.create` 则旧 turn 按错误收尾。请求级 `error` 信封终结对应 turn 且不关闭连接；连接断开（FIN 与 RST 均视为该侧离开）时，下游离开把未完成 turn 转译为 `capture.closed`（已有 terminal 事件则记为完成，否则部分保存），上游离开或出错转译为 `capture.failed`；坏 JSON 文本帧与终态后迟到的信封被跳过且原文不落任何记录（与 `response.steer` 同属当前版本的已知限制，后者仅透传不单独记录）。
 
-升级处理器的分流判定先于路径注册表：只有 `Upgrade` 令牌为 `websocket` 且携带 `Sec-WebSocket-Key` 的请求才视为 WebSocket 升级。未命中注册表的 WebSocket 升级路径：开发模式让位（不碰 socket，供 Vite HMR 等监听者处理），生产模式显式销毁——挂了任意 upgrade 监听后 Node 不再自动销毁连接。带升级语义但不是 WebSocket 的请求（典型如 JDK HttpClient 在默认 HTTP/2 版本下对明文 `http://` 地址每个新连接先发的 h2c 升级尝试，即 `Connection: Upgrade` + `Upgrade: h2c` + `HTTP2-Settings`）按 RFC 语义优雅拒绝升级：处理器删除 `Upgrade` 与 `HTTP2-Settings` 头、从 `Connection` 头剥除对应令牌后，用 `req.rawHeaders` 重建请求字节塞回 socket，经 `server.emit('connection')` 重新走普通 HTTP/1.1 请求管线，客户端收到普通响应并在原连接上继续使用 HTTP/1.1——若直接销毁，这类客户端的每个请求都会收到零字节重置。被剥离的都是逐跳头（`filterHeaders` 转发上游时本就会剥除），上游收到的请求不变，仅记录中的请求头展示与线上原始字节存在此差异。桥接带防重入护栏（WeakSet 标记，重复进入即销毁）：若剥离失效导致重建字节再次触发 upgrade 事件，会形成解析循环耗尽内存。
+升级处理器的分流判定先于路径注册表：只有 `Upgrade` 令牌为 `websocket` 且携带 `Sec-WebSocket-Key` 的请求才视为 WebSocket 升级。代理端口上未命中注册表的 WebSocket 升级连接会被销毁；开发模式的 Vite HMR 使用独立的管理端口。带升级语义但不是 WebSocket 的请求按 RFC 语义拒绝升级：处理器删除 `Upgrade` 与 `HTTP2-Settings` 头，从 `Connection` 头剥除对应令牌，再用 `req.rawHeaders` 重建请求字节，经 `server.emit('connection')` 进入普通 HTTP/1.1 请求管线。被剥离的都是逐跳头，上游收到的请求不变，仅记录中的请求头展示与线上原始字节存在此差异。桥接限制每个 socket 的拒绝次数，避免异常升级请求形成循环。
 
 ### 请求与等待首包阶段
 
@@ -134,7 +134,7 @@ WebSocket 升级请求（`GET /v1/responses` 携带 `Upgrade: websocket` 头）�
 
 ### 透传流量
 
-未命中注册表且未被排除的路径进入 catch-all `handlePassthrough`（排除规则：`/api/*` 前缀、根路径 `/`、带扩展名的 GET 静态请求），与 AI 流量共用 `forward()`：同样生成 UUID、tee 字节、落库，身份固定为 `passthrough`。Worker 对透传短路全部协议逻辑（细则见「分层职责」的 Recorder Worker 一节），详情页走 raw inspector（headers + 正文多查看器，见「分层职责」的前端一节），列表以灰色「透传」徽章区分。
+代理端口上未命中注册表的 HTTP 路径进入 catch-all `handlePassthrough`，与 AI 流量共用 `forward()`：同样生成 UUID、tee 字节、落库，身份固定为 `passthrough`。Worker 对透传短路全部协议逻辑，详情页走 raw inspector，列表以灰色「透传」徽章区分。
 
 ### 多上游分流
 
@@ -168,7 +168,7 @@ WebSocket 升级请求（`GET /v1/responses` 携带 `Upgrade: websocket` 头）�
 
 ### 主进程：内部 API 与前端托管
 
-`index.ts` 装配全部路由：`/api/*` 挂 compression 与 JSON body 解析（SSE 响应显式跳过压缩）；代理路由不经过任何 body 消费型中间件——压缩请求体（gzip / deflate / br / zstd）必须保持原始字节，body-parser 也会对不支持的编码抛错。`/api/events` 为每个连接维护一个 `RecorderUiEventBuffer`：写回压时事件进缓冲，`drain` 后补发，每 15 秒发一次注释心跳。前端托管双模式：开发模式经 vite-express 在 `frontend/` 源码目录启动 Vite dev server 提供 HMR，生产模式直接服务 `frontend/dist`（hash 路由，无需 SPA fallback）。
+`index.ts` 分别装配代理和管理服务。代理服务默认监听 `0.0.0.0:3000`，所有 HTTP 请求进入代理路由，不经过 JSON body 解析。管理服务默认监听 `0.0.0.0:3001`，提供网页和管理 API；管理 API 使用 compression 和 JSON 解析，SSE 响应跳过压缩。可通过 CLI 设置两个监听地址、端口和可选的网页密码。启用密码时，`web-auth.ts` 在内存中维护具有有效期的随机会话，实时更新和流式归档下载使用短期一次性凭证。`/api/events` 通过 `RecorderUiEventBuffer` 处理背压，每 15 秒发送心跳。开发模式经 vite-express 提供 HMR，生产模式服务 `frontend/dist`。
 
 ### Recorder Worker：观察面
 
@@ -199,6 +199,8 @@ TypeORM 以 `synchronize: true` 同步 schema，不维护 migration；实体不�
 | `backend/src/recorder/ws-frames.ts` | WS 帧解析纯函数（掩码解除、分片重组、控制帧观察） |
 | `backend/src/recorder/ws-capture.ts` | WS lane 管理器：帧 → turn → 合成 capture.* 消息（复用既有管线） |
 | `backend/src/config.ts` | 中央配置容器，CLI 启动时经 `setConfig()` 填充，无环境变量回退 |
+| `backend/src/web-auth.ts` | 管理页面密码校验、内存会话与实时更新和下载凭证 |
+| `frontend/src/auth.ts` | 管理会话凭证与管理请求授权 |
 | `backend/src/endpoints.ts` | AI endpoint 唯一注册表，路由模式与 provider 从此派生 |
 | `backend/src/types.ts` + `record-identity.ts` | `as const` 协议常量与 `resolveRecordIdentity` 记录身份入口 |
 | `backend/src/recorder/client.ts` | Worker 生命周期、RPC 关联、延迟队列投递、重启退避 |
@@ -237,6 +239,10 @@ TypeORM 以 `synchronize: true` 同步 schema，不维护 migration；实体不�
 | `PUT /api/retention` | ——（主线程 `retention.ts`） | 保存轮转配置（retention.json 原子写）；启用时触发阈值与保留量必填，Worker 每次执行前强制重读文件 |
 | `POST /api/retention/run` | `retention.run` | 手动立即轮转：超限时先导出归档再删除最老记录 |
 | `GET /api/retention/archives/:name` | ——（主线程文件 IO） | 下载归档文件（文件名白名单校验防路径穿越） |
+| `GET /api/auth/status` | —— | 查询网页密码是否启用及当前会话是否有效 |
+| `GET /api/server-info` | —— | 查询代理监听端口，供管理页面展示接入提示 |
+| `POST /api/auth/login`、`POST /api/auth/logout` | —— | 创建或注销管理会话 |
+| `POST /api/auth/ticket` | —— | 为实时更新和归档下载签发一次性凭证 |
 
 ## 流式合并维护规则
 
@@ -252,7 +258,7 @@ TypeORM 以 `synchronize: true` 同步 schema，不维护 migration；实体不�
 
 ## 运行方式与打包
 
-开发模式：`npm start -- --upstream http://localhost:8000 --db-path ./data.db`（同进程 tsx 加载 TS 源码，前端 HMR 由 vite-express 提供）。生产模式：`npm run build:all` 后执行 `node bin/sse-inspector.js`，或直接 `npx` GitHub Release tarball。CLI 参数为 `--upstream`（可选；显式传入时覆盖设置页保存的默认上游，仅本次运行生效）、`--port`（默认 3000）、`--db-path`（必填）、`--dev`、`-h/--help`；多上游分流规则与持久化默认上游经设置页维护（存于数据库同目录 `routing.json`）。运行时要求 Node.js 20.19+ 或 22.12+，不支持 21。
+开发模式：`npm start -- --upstream http://localhost:8000 --db-path ./data.db`（同进程 tsx 加载 TS 源码，前端 HMR 由 vite-express 提供）。生产模式：`npm run build:all` 后执行 `node bin/sse-inspector.js`，或直接 `npx` GitHub Release tarball。CLI 参数包括 `--upstream`、`--db-path`、`--host`、`--port`、`--web-host`、`--web-port`、`--web-password`、`--dev` 和 `-h/--help`。多上游分流规则与持久化默认上游经设置页维护，保存在数据库同目录的 `routing.json`。运行时要求 Node.js 20.19+ 或 22.12+，不支持 21。
 
 日志经 `LOG_FORMAT`（pretty / json，默认 pretty）与 `LOG_LEVEL`（默认 info）控制，非法值在启动阶段失败。打包以 GitHub Release tarball 分发（不发 npm）：push `v*` tag 触发 `.github/workflows/release.yml`，产物含 `bin/`、`dist/`、`frontend/dist/`；`better-sqlite3` 为原生模块，`npx` 时由 npm 下载预编译二进制，小众平台可能触发 node-gyp 编译。
 

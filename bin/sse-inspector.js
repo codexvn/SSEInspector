@@ -43,13 +43,13 @@ const logger = getLogger('cli');
 
 if (parsed.errors.length > 0) {
   for (const error of parsed.errors) {
-    logger.error({ code: error.code, argument: error.argument }, 'unknown CLI argument');
+    logger.error({ code: error.code, argument: error.argument }, error.code === 'unknown_argument' ? 'unknown CLI argument' : 'CLI argument is invalid');
   }
   process.stderr.write(getHelpText());
   process.exitCode = 1;
 } else if (opts.help) {
   process.stdout.write(getHelpText());
-} else if (Number.isNaN(opts.port)) {
+} else if (![opts.port, opts.webPort].every(port => Number.isInteger(port) && port > 0 && port <= 65535)) {
   logger.error({ argument: '--port' }, 'CLI argument is invalid');
   process.stderr.write(getHelpText());
   process.exitCode = 1;
@@ -75,6 +75,10 @@ function start(dbPath) {
   setConfig({
     upstreamUrl: opts.upstream ? opts.upstream.replace(/\/$/, '') : '',
     port: opts.port,
+    host: opts.host,
+    webPort: opts.webPort,
+    webHost: opts.webHost,
+    webPassword: opts.webPassword,
     dbPath,
   });
   startBackend();

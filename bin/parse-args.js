@@ -14,7 +14,7 @@
  */
 
 function parseArgs(argv) {
-  const opts = { upstream: undefined, port: 3000, dbPath: undefined, dev: false, help: false };
+  const opts = { upstream: undefined, port: 3000, host: '0.0.0.0', webPort: 3001, webHost: '0.0.0.0', webPassword: undefined, dbPath: undefined, dev: false, help: false };
   const errors = [];
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -30,6 +30,16 @@ function parseArgs(argv) {
       opts.port = parseInt(argv[++i], 10);
     } else if (a.startsWith('--port=')) {
       opts.port = parseInt(a.slice('--port='.length), 10);
+    } else if (['--host', '--web-host', '--web-port', '--web-password'].includes(a) || /^--(host|web-host|web-port|web-password)=/.test(a)) {
+      const [name] = a.split('=');
+      const value = a.includes('=') ? a.slice(name.length + 1) : argv[++i];
+      if (!value || (!a.includes('=') && value.startsWith('--'))) {
+        errors.push({ code: 'invalid_argument', argument: name });
+        if (value?.startsWith('--')) i--;
+      } else if (name === '--host') opts.host = value;
+      else if (name === '--web-host') opts.webHost = value;
+      else if (name === '--web-port') opts.webPort = /^\d+$/.test(value) ? Number(value) : NaN;
+      else opts.webPassword = value;
     } else if (a === '--db-path') {
       opts.dbPath = argv[++i];
     } else if (a.startsWith('--db-path=')) {
@@ -57,7 +67,11 @@ sse-inspector - SSE Inspector & API Proxy
   --upstream <url>     默认上游地址（可选），如 http://localhost:8000；
                        显式传入时覆盖设置页保存的默认上游（仅本次运行生效）
   --db-path <path>     SQLite 数据库路径（必填，无默认值），如 ./data.db
-  --port <n>           监听端口（默认 3000）
+  --port <n>           代理端口（默认 3000）
+  --host <address>     代理监听地址（默认 0.0.0.0）
+  --web-port <n>       管理端口（默认 3001）
+  --web-host <address> 管理监听地址（默认 0.0.0.0）
+  --web-password <密码> 启用管理页面密码登录
   --dev                开发模式：同进程加载 TS 源码，启用前端 HMR（npm start 已内置）
   -h, --help           显示帮助
 

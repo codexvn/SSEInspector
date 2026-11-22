@@ -181,6 +181,17 @@ async function onRunRetention(): Promise<void> {
 function formatArchiveTime(iso: string): string {
   return new Date(iso).toLocaleString('zh-CN', { hour12: false })
 }
+
+async function downloadArchive(name: string): Promise<void> {
+  try {
+    const link = document.createElement('a')
+    link.href = await retentionArchiveUrl(name)
+    link.download = name
+    link.click()
+  } catch (error) {
+    retentionErrors.value = [`下载失败: ${formatErrorChain(error)}`]
+  }
+}
 </script>
 
 <template>
@@ -304,7 +315,7 @@ function formatArchiveTime(iso: string): string {
               <td class="mono">{{ entry.name }}</td>
               <td>{{ formatBytes(entry.size) }}</td>
               <td>{{ formatArchiveTime(entry.modifiedAt) }}</td>
-              <td class="col-op"><a class="mini-btn download-link" :href="retentionArchiveUrl(entry.name)" :download="entry.name">下载</a></td>
+              <td class="col-op"><button class="mini-btn download-link" @click="downloadArchive(entry.name)">下载</button></td>
             </tr>
           </tbody>
         </table>

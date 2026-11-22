@@ -6,10 +6,13 @@ import type { RecordSummary } from '../types'
 import Pagination from '../components/Pagination.vue'
 import TokenSpeed from '../components/TokenSpeed.vue'
 import { transportTag } from '../format'
+import { fetchServerInfo } from '../api'
+import { formatErrorChain } from '../error'
 
 const store = useRequestsStore()
 const router = useRouter()
 const searchQuery = ref('')
+const proxyPort = ref<number | null>(null)
 
 /** 展开的透传连续分组 id（默认折叠） */
 const expandedPassthroughGroups = ref(new Set<string>())
@@ -141,6 +144,9 @@ function clearSessionFilter() {
 
 onMounted(() => {
   store.loadPage(1)
+  void fetchServerInfo().then(info => { proxyPort.value = info.proxyPort }).catch(error => {
+    console.warn(`获取代理接入端口失败: ${formatErrorChain(error)}`)
+  })
   // 列表每次 SSE 推送后重查统计，保证顶部计数实时准确
   store.onListUpdate = () => store.loadStats()
 })
@@ -186,6 +192,8 @@ function formatCacheHit(cache: number, total: number): string {
         <button class="settings-btn" @click="router.push({ name: 'settings' })" title="多上游分流设置">设置</button>
       </div>
     </div>
+
+    <p v-if="proxyPort !== null" class="proxy-hint">模型客户端接入端口 <strong>{{ proxyPort }}</strong>，请使用运行 SSEInspector 的主机地址和此端口。</p>
 
     <!-- 表格 -->
     <div class="list-view">
@@ -339,6 +347,9 @@ function formatCacheHit(cache: number, total: number): string {
   font-size: 0.84rem; background: var(--bg-card); color: var(--text-primary);  cursor: pointer; transition: border-color .15s, color .15s; white-space: nowrap;
 }
 .settings-btn:hover { border-color: var(--accent); color: var(--accent); }
+
+.proxy-hint { margin: 0 0 12px; color: var(--text-secondary); font-size: 0.84rem; }
+.proxy-hint strong { color: var(--text-primary); font-family: var(--font-mono); }
 
 .list-view {
   background: var(--bg-card); border-radius: var(--radius); box-shadow: var(--shadow); overflow: hidden;

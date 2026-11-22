@@ -1,7 +1,19 @@
 import type { ApiEndpoint, ApiType, RecordSummary, RecordedRequest, ListResult, StatsResult, GlobalNeighbors, ToolCallEntry, SSEEvent, RequestListFilter, RoutingState, RoutingSavePayload, UpstreamRoute, RetentionConfig, RetentionStatus, RetentionRunResult } from '../types'
 import { formatErrorChain } from '../error'
+import { authFetch as fetch, authorizedUrl } from '../auth'
 
 const BASE = '/api'
+
+/** 查询模型客户端需要连接的代理端口。 */
+export async function fetchServerInfo(): Promise<{ proxyPort: number }> {
+  const res = await fetch(`${BASE}/server-info`)
+  if (!res.ok) throw new Error(`HTTP ${res.status}`)
+  const data = await res.json() as { proxyPort?: unknown }
+  if (typeof data.proxyPort !== 'number' || !Number.isInteger(data.proxyPort) || data.proxyPort < 1 || data.proxyPort > 65535) {
+    throw new Error('服务端返回的代理端口非法')
+  }
+  return { proxyPort: data.proxyPort }
+}
 
 export async function fetchList(page: number, pageSize: number, filter: RequestListFilter, sessionId?: string): Promise<ListResult> {
   const params = new URLSearchParams({
@@ -137,8 +149,8 @@ export async function runRetention(): Promise<RetentionRunResult> {
 }
 
 /** 归档文件的下载地址（浏览器原生下载） */
-export function retentionArchiveUrl(name: string): string {
-  return `${BASE}/retention/archives/${encodeURIComponent(name)}`
+export function retentionArchiveUrl(name: string): Promise<string> {
+  return authorizedUrl(`/retention/archives/${encodeURIComponent(name)}`)
 }
 
 function assertRoutingRoute(value: { id?: unknown; name?: unknown; enabled?: unknown; prefix?: unknown; upstream?: unknown }, label: string): asserts value is UpstreamRoute {
@@ -153,14 +165,24 @@ export function connectSSE(
   onUpdate: (r: RecordSummary) => void,
   handlers?: { onReconnect?: () => void },
 ): () => void {
-  const es = new EventSource(`${BASE}/events`)
+  let es: EventSource | undefined
+  let stopped = false
+  let reconnectTimer: ReturnType<typeof setTimeout> | undefined
   let everConnected = false
-
-  es.addEventListener('open', () => {
+  const connect = async () => {
+    try {
+      const url = await authorizedUrl('/events')
+      if (stopped) return
+      es = new EventSource(url)
+      es.addEventListener('error', () => {
+        es?.close()
+        if (!stopped) reconnectTimer = setTimeout(() => { void connect() }, 1000)
+      })
+      es.addEventListener('open', () => {
     if (everConnected) handlers?.onReconnect?.()
     everConnected = true
   })
-  es.addEventListener('message', (e) => {
+      es.addEventListener('message', (e) => {
     try {
       const msg: SSEEvent = JSON.parse(e.data)
       if (msg.type === 'update' && msg.record) {
@@ -171,8 +193,13 @@ export function connectSSE(
       console.warn(`[api] SSE 消息解析失败: ${formatErrorChain(err)}`)
     }
   })
-
-  return () => es.close()
+    } catch (error) {
+      console.warn(`[api] SSE 连接失败: ${formatErrorChain(error)}`)
+      if (!stopped) reconnectTimer = setTimeout(() => { void connect() }, 1000)
+    }
+  }
+  void connect()
+  return () => { stopped = true; clearTimeout(reconnectTimer); es?.close() }
 }
 
 const ENDPOINT_PROVIDERS: Readonly<Record<ApiEndpoint, ApiType>> = {

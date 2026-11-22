@@ -2,7 +2,7 @@ import 'reflect-metadata';
 import express from 'express';
 import compression from 'compression';
 import path from 'path';
-import type { Server } from 'http';
+import { createServer, type Server } from 'http';
 import { handleProxy, handlePassthrough, initializeProxy } from './proxy';
 import { createUpgradeHandler } from './ws-proxy';
 import { config } from './config';
@@ -32,6 +32,7 @@ import {
 import { RecorderUiEventBuffer } from './recorder/ui-event-buffer';
 import { RecorderUiEvent } from './recorder/protocol';
 import { getLogger, serializeError } from './logger';
+import { installWebAuth } from './web-auth';
 
 const serverLogger = getLogger('server');
 const apiLogger = getLogger('api');
@@ -47,10 +48,9 @@ const shutdownLogger = getLogger('shutdown');
  */
 const isDev = process.env.NODE_ENV !== 'production';
 
-/** 端口：由 CLI 入口 setConfig 填充（bin/sse-inspector.js --port） */
-const PORT = config.port;
 const SHUTDOWN_TIMEOUT_MS = 5000;
 let server: Server | null = null;
+let webServer: Server | null = null;
 let shutdownStarted = false;
 
 /** 包装 async handler：任意 reject 自动 → 500 + 打印日志 */
@@ -107,6 +107,8 @@ async function start() {
       });
   }, RETENTION_PROBE_INTERVAL_MS);
   const app = express();
+  const proxyApp = express();
+  installWebAuth(app, config.webPassword);
 
   app.use('/api', compression({
     // SSE 响应不压缩：压缩流会缓冲小块数据，导致 /api/events 推送不及时
@@ -117,13 +119,15 @@ async function start() {
     },
   }));
 
-  // 仅 /api 路由需要解析 JSON body。
-  // 代理路由（/chat/completions、/responses、/messages）与 catch-all 透传必须保持原始请求体，
-  // 不得经过任何 body 消费型中间件——否则压缩请求体（gzip/deflate/br/zstd）会被消费破坏透明性，
-  // body-parser 也会对不支持的编码（如 zstd）抛 UnsupportedMediaTypeError；代理请求流由 proxy.ts 直接转发。
+  // JSON 解析只挂载在管理服务，代理服务保留原始请求字节。
   app.use('/api', express.json({ limit: '10mb' }));
 
   // ---- API 路由 ----
+
+  // 返回实际配置的代理端口，供管理页面提示模型客户端接入。
+  app.get('/api/server-info', (_req, res) => {
+    res.json({ proxyPort: config.port });
+  });
 
   app.get('/api/requests', route(async (req, res) => {
     const page = parseInt(req.query.page as string) || undefined;
@@ -170,6 +174,7 @@ async function start() {
       'Connection': 'keep-alive',
       'X-Accel-Buffering': 'no',
     });
+    res.flushHeaders();
 
     let blocked = false;
     const pendingEvents = new RecorderUiEventBuffer();
@@ -274,7 +279,7 @@ async function start() {
   // ---- Proxy 路由 ----
 
   for (const definition of ENDPOINT_DEFINITIONS) {
-    app.post(definition.routePattern, route((req, res) => handleProxy(req, res, definition)));
+    proxyApp.post(definition.routePattern, route((req, res) => handleProxy(req, res, definition)));
   }
 
   // ---- 前端静态资源 ----
@@ -286,7 +291,10 @@ async function start() {
     const ve = require('vite-express');
     const ViteExpress = ve.default ?? ve;
     const frontRoot = path.resolve(__dirname, '..', '..', 'frontend');
-    ViteExpress.config({ inlineViteConfig: { root: frontRoot } });
+    ViteExpress.config({
+      inlineViteConfig: { root: frontRoot },
+      ignorePaths: (pathname: string) => pathname !== '/' && pathname !== '/index.html',
+    });
     app.use(ViteExpress.static());
   } else {
     // 生产模式：直接服务 frontend/dist 静态产物（前端用 hash 路由，无需 SPA fallback）
@@ -305,11 +313,8 @@ async function start() {
   }
 
   // ---- Catch-all：透传未匹配请求到上游 ----
-  // 透明代理核心语义：除 /api、根路径和静态文件外，其余一律原样转发上游。
-  // 前端用 hash 路由（createWebHashHistory），路由切换不发请求，故无需 SPA fallback。
-  app.use((req, res, next) => {
-    if (req.path.startsWith('/api/') || req.path === '/') return next();
-    if (req.method === 'GET' && req.path.includes('.')) return next();
+  // 管理服务与代理服务独立，因此所有未注册的代理路径均可透传。
+  proxyApp.use((req, res, next) => {
     void handlePassthrough(req, res).catch(error => {
       passthroughLogger.error({
         method: req.method,
@@ -321,21 +326,29 @@ async function start() {
   });
 
   // ---- 启动 ----
-  const onStart = () => {
-    serverLogger.info(
-      { host: '0.0.0.0', port: PORT, upstream: getRoutingState().effectiveDefault },
-      'SSEInspector started',
-    );
-  };
+  server = proxyApp.listen(config.port, config.host);
+  await new Promise<void>((resolve, reject) => {
+    server!.once('listening', resolve);
+    server!.once('error', reject);
+  });
   if (isDev) {
     const ve = require('vite-express');
     const ViteExpress = ve.default ?? ve;
-    server = ViteExpress.listen(app, PORT, onStart);
+    // bind 为已创建的服务安装 Vite HMR，保留显式监听地址。
+    webServer = createServer(app);
+    await ViteExpress.bind(app, webServer);
+    webServer.listen(config.webPort, config.webHost);
   } else {
-    server = app.listen(PORT, onStart);
+    webServer = app.listen(config.webPort, config.webHost);
   }
+  await new Promise<void>((resolve, reject) => {
+    if (webServer!.listening) { resolve(); return; }
+    webServer!.once('listening', resolve);
+    webServer!.once('error', reject);
+  });
+  serverLogger.info({ host: config.host, port: config.port, webHost: config.webHost, webPort: config.webPort }, 'SSEInspector started');
   // WebSocket 升级接管：升级请求不经过 Express 中间件栈（Node 以 'upgrade' 事件分发）。
-  // 开发模式下 Vite HMR 也在同一 server 上监听 upgrade，未命中注册表的路径必须让位。
+  // 开发模式的 Vite HMR 使用独立的管理服务。
   // 带 Connection: Upgrade 但非 WebSocket 的请求（如 JDK HttpClient 的 h2c 升级尝试）
   // 由处理器拒绝升级并桥接回普通请求管线，因此需要把 server 实例传入。
   // 模块级 let 的控制流空值收窄在此不延续，两种 listen 分支都已赋值后显式断言非空。
@@ -353,7 +366,7 @@ async function start() {
     if (socket.writable) socket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
   });
 
-  activeServer.on('upgrade', createUpgradeHandler({ isDev, server: activeServer }));
+  activeServer.on('upgrade', createUpgradeHandler({ isDev: false, server: activeServer }));
 }
 
 async function shutdown(signal: string): Promise<void> {
@@ -365,6 +378,10 @@ async function shutdown(signal: string): Promise<void> {
     if (error) shutdownLogger.error({ err: serializeError(error) }, 'HTTP server shutdown failed');
   });
   server?.closeIdleConnections?.();
+  webServer?.close(error => {
+    if (error) shutdownLogger.error({ err: serializeError(error) }, 'HTTP web server shutdown failed');
+  });
+  webServer?.closeIdleConnections?.();
 
   const hardExit = setTimeout(() => {
     shutdownLogger.warn({ timeoutMs: SHUTDOWN_TIMEOUT_MS }, 'shutdown deadline reached');

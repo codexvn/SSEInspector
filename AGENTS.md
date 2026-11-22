@@ -19,6 +19,7 @@ npm run test:proxy                                                  # 代理数�
 npm run test:worker                                                 # Recorder Worker dev/prod 测试
 npm run test:logger                                                 # 日志测试
 npm run test:cli-logging                                            # CLI 输出测试
+npm run test:web-access                                             # 管理鉴权与双端口端到端测试
 npm run test:all                                                    # 全量测试
 ```
 

@@ -1,8 +1,80 @@
 <script setup lang="ts">
+import { onMounted, onUnmounted, ref } from 'vue'
+import { authFetch, clearSession, setSession } from './auth'
+
+const ready = ref(false)
+const authenticated = ref(false)
+const authEnabled = ref(false)
+const password = ref('')
+const errorMessage = ref('')
+const busy = ref(false)
+
+function sessionExpired(): void {
+  authenticated.value = false
+}
+
+onMounted(async () => {
+  window.addEventListener('inspector-session-expired', sessionExpired)
+  try {
+    const response = await authFetch('/api/auth/status')
+    if (!response.ok) throw new Error(`HTTP ${response.status}`)
+    const status = await response.json() as { enabled: boolean; authenticated: boolean }
+    authEnabled.value = status.enabled
+    authenticated.value = status.authenticated
+  } catch (error) {
+    console.error('读取登录状态失败', error)
+    errorMessage.value = '无法连接管理服务，请刷新页面重试'
+  } finally {
+    ready.value = true
+  }
+})
+onUnmounted(() => window.removeEventListener('inspector-session-expired', sessionExpired))
+
+async function login(): Promise<void> {
+  busy.value = true
+  errorMessage.value = ''
+  try {
+    const response = await authFetch('/api/auth/login', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ password: password.value }),
+    })
+    if (!response.ok) { errorMessage.value = response.status === 429 ? '尝试次数过多，请稍后重试' : '密码错误'; return }
+    const result = await response.json() as { token: string }
+    setSession(result.token)
+    password.value = ''
+    authenticated.value = true
+  } catch (error) {
+    console.error('登录请求失败', error)
+    errorMessage.value = '无法连接管理服务，请重试'
+  } finally {
+    busy.value = false
+  }
+}
+
+async function logout(): Promise<void> {
+  try { await authFetch('/api/auth/logout', { method: 'POST' }) } catch (error) {
+    console.error('退出登录失败', error)
+  } finally {
+    clearSession()
+    authenticated.value = false
+  }
+}
 </script>
 
 <template>
-  <router-view />
+  <template v-if="ready && authenticated">
+    <button v-if="authEnabled" class="logout-button" @click="logout">退出登录</button>
+    <router-view />
+  </template>
+  <main v-else-if="ready" class="login-page">
+    <form v-if="authEnabled" class="login-card" @submit.prevent="login">
+      <h1>SSEInspector</h1>
+      <label for="web-password">管理密码</label>
+      <input id="web-password" v-model="password" type="password" autocomplete="current-password" autofocus required>
+      <p v-if="errorMessage" class="login-error">{{ errorMessage }}</p>
+      <button type="submit" :disabled="busy">登录</button>
+    </form>
+    <p v-else>{{ errorMessage }}</p>
+  </main>
 </template>
 
 <style>
@@ -38,6 +110,14 @@ body {
   line-height: 1.5;
   min-height: 100vh;
 }
+
+.login-page { min-height: 100vh; display: grid; place-items: center; }
+.login-card { width: min(360px, 90vw); display: grid; gap: 14px; padding: 28px; background: var(--bg-card); border-radius: var(--radius); box-shadow: var(--shadow-lg); }
+.login-card h1 { font-size: 1.4rem; }
+.login-card input { width: 100%; padding: 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.login-card button { padding: 10px; border: 0; border-radius: var(--radius-sm); background: var(--accent); color: white; cursor: pointer; }
+.login-error { color: var(--error); }
+.logout-button { position: fixed; right: 12px; bottom: 12px; z-index: 20; padding: 6px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg-card); cursor: pointer; }
 
 /* ---- Badges ---- */
 
