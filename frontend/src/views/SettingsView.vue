@@ -727,14 +727,14 @@ async function downloadArchive(name: string): Promise<void> {
 }
 .placeholder.error { color: var(--error); }
 
-.settings-page { width: min(100% - 64px, 1440px); max-width: none; padding: 34px 0 60px; gap: 26px; }
+.settings-page { width: min(100% - 80px, 1200px); max-width: none; padding: 28px 0; gap: 16px; }
 .settings-header { align-items: flex-end; justify-content: space-between; }
-.settings-header h1 { font-size: 27px; line-height: 1.3; letter-spacing: 0; margin: 7px 0 5px; }
+.settings-header h1 { font-size: 22px; line-height: 1.3; letter-spacing: 0; margin: 4px 0 2px; }
 .settings-header p { font-size: 13px; color: var(--text-secondary); }
 .eyebrow { color: var(--text-muted); font-size: 12px; font-weight: 600; }
 .eyebrow span { padding: 0 6px; color: #d1d5db; }
 .header-actions { display: flex; align-items: center; gap: 16px; }
-.settings-layout { display: grid; grid-template-columns: 200px minmax(0, 1fr); gap: 28px; align-items: start; }
+.settings-layout { display: grid; grid-template-columns: 180px minmax(0, 1fr); gap: 20px; align-items: start; }
 .settings-nav { position: sticky; top: 24px; display: flex; flex-direction: column; gap: 4px; }
 .nav-caption { padding: 10px 12px; color: var(--text-muted); font-size: 11px; font-weight: 700; letter-spacing: .05em; }
 .settings-nav button { display: flex; align-items: center; justify-content: space-between; width: 100%; padding: 11px 12px; border: 0; border-radius: 8px; color: var(--text-secondary); background: transparent; text-align: left; font-size: 13px; font-weight: 600; cursor: pointer; }
@@ -742,7 +742,7 @@ async function downloadArchive(name: string): Promise<void> {
 .settings-nav button.active { background: #e0e7ff; color: var(--accent); }
 .settings-nav i { width: 7px; height: 7px; border-radius: 50%; background: #dc9a3a; }
 .settings-content { min-width: 0; display: flex; flex-direction: column; gap: 16px; }
-.card { padding: 24px; border: 1px solid var(--border); box-shadow: 0 4px 18px #1f293708; }
+.card { padding: 20px; border: 1px solid var(--border); box-shadow: 0 4px 18px #1f293708; }
 .card .section-label { padding: 0; margin-bottom: 6px; font-size: 16px; letter-spacing: 0; text-transform: none; color: var(--text-primary); }
 .card .hint { line-height: 1.65; }
 .save-btn { margin-left: 0; background: var(--accent); font-size: 13px; font-weight: 650; }

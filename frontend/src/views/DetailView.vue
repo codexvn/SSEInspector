@@ -98,8 +98,7 @@ function requestEncodingLabel(): string | null {
   if (!current || current.method === 'WS') return null
   const incoming = getHeaderValue(current.requestHeaders, 'content-encoding')?.trim() || 'identity'
   const outgoing = current.upstreamRequestEncoding
-  if (!outgoing) return `客户端：${displayEncoding(incoming)} | 代理转发：未知`
-  return `${incoming.toLowerCase() === outgoing.toLowerCase() ? '透传' : '压缩'} | ${displayEncoding(outgoing)}`
+  return `客户端 → 代理：${displayEncoding(incoming)} | 代理 → 上游：${outgoing ? displayEncoding(outgoing) : '未知'}`
 }
 
 function responseEncodingLabel(): string | null {
@@ -721,9 +720,9 @@ function createRequestAnalysisWorker(): Worker {
 </template>
 
 <style scoped>
-.detail-page { width: min(100% - 64px, 1440px); max-width: none; margin: 0 auto; padding: 34px 0 60px; }
-.detail-heading { display: flex; justify-content: space-between; align-items: flex-end; gap: 20px; margin-bottom: 24px; }
-.detail-heading h1 { font-size: 27px; line-height: 1.3; letter-spacing: 0; margin: 7px 0 5px; }
+.detail-page { width: min(100% - 80px, 1280px); max-width: none; margin: 0 auto; padding: 28px 0; }
+.detail-heading { display: flex; justify-content: space-between; align-items: flex-end; gap: 20px; margin-bottom: 16px; }
+.detail-heading h1 { font-size: 22px; line-height: 1.3; letter-spacing: 0; margin: 4px 0 2px; }
 .detail-heading p { color: var(--text-secondary); font-size: 13px; }
 .eyebrow { color: var(--text-muted); font-size: 12px; font-weight: 600; }
 .eyebrow span { padding: 0 6px; color: #d1d5db; }

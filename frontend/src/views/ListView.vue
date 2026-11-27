@@ -558,9 +558,9 @@ tbody tr:last-child td { border-bottom: none; }
   .cell-model { max-width: 80px; }
 }
 
-.list-page { width: min(100% - 64px, 1600px); padding: 34px 0 48px; }
-.page-heading { display: flex; align-items: flex-end; justify-content: space-between; gap: 20px; margin-bottom: 28px; }
-.page-heading h1 { font-size: 27px; line-height: 1.3; letter-spacing: 0; margin: 7px 0 5px; }
+.list-page { width: min(100% - 80px, 1280px); padding: 28px 0; }
+.page-heading { display: flex; align-items: flex-end; justify-content: space-between; gap: 20px; margin-bottom: 16px; }
+.page-heading h1 { font-size: 22px; line-height: 1.3; letter-spacing: 0; margin: 4px 0 2px; }
 .page-heading p { color: var(--text-secondary); font-size: 13px; }
 .eyebrow { color: var(--text-muted); font-size: 12px; font-weight: 600; }
 .eyebrow span { padding: 0 6px; color: #d1d5db; }
@@ -578,14 +578,14 @@ tbody tr:last-child td { border-bottom: none; }
 .credential-menu { border-radius: 10px; box-shadow: 0 16px 35px #11182720; }
 .credential-option { border-radius: 7px; padding: 10px; }
 .list-view { border: 1px solid var(--border); box-shadow: 0 4px 18px #1f293708; }
-.table-heading { display: flex; justify-content: space-between; align-items: center; padding: 19px 22px; }
+.table-heading { display: flex; justify-content: space-between; align-items: center; padding: 14px 16px; }
 .table-heading strong { font-size: 14px; }
 .table-heading div { display: flex; align-items: center; gap: 12px; }
 .table-heading div span, .table-count { color: var(--text-muted); font-size: 12px; }
 .table-scroll { overflow-x: auto; }
 table { min-width: 1060px; }
-th { text-align: left; font-size: 11px; letter-spacing: .025em; padding: 11px 14px; }
-td { padding: 14px; }
+th { text-align: left; font-size: 11px; letter-spacing: .025em; padding: 11px 10px; }
+td { padding: 12px 10px; }
 tbody tr:hover { background: #f5f6ff; }
 tbody tr:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .cell-time, .cell-model, .cell-api, .cell-status, .cell-session { text-align: left; }

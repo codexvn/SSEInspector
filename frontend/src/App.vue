@@ -131,7 +131,7 @@ body {
 button, input, select { font: inherit; }
 button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .app-header { background: #fff; border-bottom: 1px solid var(--border); }
-.app-header-inner { width: min(100% - 64px, 1600px); min-height: 66px; margin: auto; display: flex; align-items: center; gap: 44px; }
+.app-header-inner { width: min(100% - 64px, 1280px); min-height: 56px; margin: auto; display: flex; align-items: center; gap: 36px; }
 .brand { display: inline-flex; align-items: center; gap: 11px; color: #111827; text-decoration: none; font-size: 17px; font-weight: 700; letter-spacing: 0; white-space: nowrap; }
 .brand-light { font-weight: 500; }
 .brand-mark { width: 29px; height: 29px; border-radius: 9px; background: #3730a3; display: flex; align-items: center; justify-content: center; gap: 3px; }
