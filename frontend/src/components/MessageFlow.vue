@@ -599,7 +599,7 @@ function arrayOfRecords(value: unknown): Record<string, unknown>[] {
 .msg-flow-current {
   color: var(--text-secondary);
   font-family: var(--font-mono);
-  font-size: 0.74rem;
+  font-size: 11px;
   white-space: nowrap;
 }
 
@@ -613,7 +613,7 @@ function arrayOfRecords(value: unknown): Record<string, unknown>[] {
   background: var(--bg-card);
   color: var(--text-secondary);
   cursor: pointer;
-  font-size: 0.74rem;
+  font-size: 11px;
   font-weight: 700;
   min-height: 28px;
   padding: 4px 10px;
@@ -636,7 +636,7 @@ function arrayOfRecords(value: unknown): Record<string, unknown>[] {
   border-radius: var(--radius-sm);
   background: #d1fae5;
   color: #065f46;
-  font-size: 0.74rem;
+  font-size: 11px;
   font-weight: 700;
 }
 
@@ -661,7 +661,7 @@ function arrayOfRecords(value: unknown): Record<string, unknown>[] {
   color: var(--text-muted);
   cursor: pointer;
   font-family: var(--font-mono);
-  font-size: 0.68rem;
+  font-size: 11px;
   font-weight: 700;
   line-height: 1;
 }
@@ -711,7 +711,7 @@ function arrayOfRecords(value: unknown): Record<string, unknown>[] {
   gap: 8px;
   min-width: 0;
   font-family: var(--font-mono);
-  font-size: 0.78rem;
+  font-size: 11px;
   font-weight: 700;
   color: var(--text-primary);
 }
@@ -725,7 +725,7 @@ function arrayOfRecords(value: unknown): Record<string, unknown>[] {
   background: var(--bg-card);
   color: var(--accent);
   border: 1px solid var(--border);
-  font-size: 0.68rem;
+  font-size: 11px;
   font-weight: 700;
 }
 
@@ -744,7 +744,7 @@ function arrayOfRecords(value: unknown): Record<string, unknown>[] {
   min-height: 20px;
   padding: 2px 7px;
   border-radius: var(--radius-sm);
-  font-size: 0.68rem;
+  font-size: 11px;
   font-weight: 700;
   line-height: 1.2;
 }
@@ -768,7 +768,7 @@ function arrayOfRecords(value: unknown): Record<string, unknown>[] {
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--text-muted);
-  font-size: 0.74rem;
+  font-size: 11px;
 }
 
 .msg-flow-group-body {

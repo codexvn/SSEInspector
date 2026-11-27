@@ -88,21 +88,21 @@ function fmtArgs(args?: string): string {
 .tool-header {
   padding: 10px 16px; background: #eef2ff; border-bottom: 1px solid var(--border);
   font-weight: 600; color: #4338ca; font-family: var(--font-mono);
-  font-size: 0.83rem; position: relative; display: flex; align-items: center; gap: 8px;
+  font-size: 12px; position: relative; display: flex; align-items: center; gap: 8px;
 }
 .tool-header .tool-id {
-  color: var(--text-muted); font-size: 0.73rem; margin-left: 8px; font-weight: normal;
+  color: var(--text-muted); font-size: 11px; margin-left: 8px; font-weight: normal;
 }
 .tool-header:hover .tool-tip-popup,
 .tool-tip-popup:hover { display: block; }
 
 .tool-name {
   background: #e0e7ff; color: #3730a3; padding: 3px 8px; border-radius: 5px;
-  font-weight: 700; font-size: 0.85rem; border: 1px solid #c7d2fe;
+  font-weight: 700; font-size: 12px; border: 1px solid #c7d2fe;
 }
 
 .args-pre {
-  padding: 14px 16px; font-family: var(--font-mono); font-size: 0.8rem;
+  padding: 14px 16px; font-family: var(--font-mono); font-size: 12px;
   line-height: 1.55; overflow-x: auto; max-height: 300px; overflow-y: auto;
   color: var(--text-primary);
 }
@@ -115,9 +115,9 @@ function fmtArgs(args?: string): string {
 }
 .tool-tip-popup :deep(.monaco-box) { min-width: 300px; min-height: 60px; max-height: 300px; }
 .tool-tip-name {
-  display: inline-block; font-family: var(--font-mono); font-size: 0.78rem;
+  display: inline-block; font-family: var(--font-mono); font-size: 11px;
   font-weight: 700; color: #4338ca; background: #eef2ff; padding: 4px 10px;
   border-radius: 5px; border: 1px solid #c7d2fe; margin-bottom: 8px;
 }
-.tool-tip-none { font-size: 0.75rem; color: var(--text-muted); font-style: italic; }
+.tool-tip-none { font-size: 11px; color: var(--text-muted); font-style: italic; }
 </style>

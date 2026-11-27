@@ -34,7 +34,7 @@ defineProps<{
   margin-bottom: 12px;
   border-left: 4px solid #ff9800;
   font-family: var(--font-mono);
-  font-size: 0.78rem;
+  font-size: 11px;
   color: var(--text-secondary);
 }
 </style>

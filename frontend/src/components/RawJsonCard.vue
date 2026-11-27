@@ -44,7 +44,7 @@ function format(value: unknown): string {
   padding: 10px 16px;
   background: var(--bg-inset);
   border-bottom: 1px solid var(--border);
-  font-size: 0.75rem;
+  font-size: 11px;
   font-weight: 700;
   color: #546e7a;
   text-transform: uppercase;

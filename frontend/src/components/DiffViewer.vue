@@ -166,7 +166,7 @@ defineExpose({ jumpToChange })
 .diff-editor-pending { visibility: hidden; }
 .diff-status {
   padding: 12px 16px;
-  font-size: 0.82rem;
+  font-size: 12px;
   color: var(--text-muted);
 }
 </style>

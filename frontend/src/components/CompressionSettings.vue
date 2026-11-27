@@ -88,7 +88,7 @@ function setNegotiation(enabled: boolean): void {
 .compression-algorithms legend { margin-bottom: 8px; color: var(--text-secondary); font-size: 12px; font-weight: 600; float: left; width: 100%; }
 .compression-algorithms:disabled { opacity: 0.5; }
 .compression-algorithms label { display: inline-flex; align-items: center; gap: 5px; padding: 6px 10px; border: 1px solid var(--border); border-radius: 7px; background: #fff; color: var(--text-secondary); font-family: var(--font-mono); font-size: 11px; font-weight: 500; cursor: pointer; }
-.compression-algorithms label.selected { border-color: #a8dcca; background: #eef9f4; color: #087f6a; }
+.compression-algorithms label.selected { border-color: #c7d2fe; background: #eef2ff; color: #3730a3; }
 .compression-behavior { display: grid; gap: 10px; padding-top: 12px; border-top: 1px solid var(--border); }
 .compression-behavior .behavior-label { color: var(--text-secondary); font-size: 12px; font-weight: 600; }
 .compression-behavior small, .compression-note { color: var(--text-muted); font-size: 11px; line-height: 1.6; }

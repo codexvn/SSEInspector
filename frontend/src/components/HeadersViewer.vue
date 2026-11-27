@@ -22,7 +22,7 @@ function fmt(v: Record<string, string>): string {
   padding: 0;
 }
 .headers-box summary {
-  cursor: pointer; padding: 12px 18px; font-size: 0.82rem;
+  cursor: pointer; padding: 12px 18px; font-size: 12px;
   font-weight: 600; color: var(--text-secondary); user-select: none;
   position: relative;
 }

@@ -47,17 +47,17 @@ const visibleParts = computed(() => props.analysis.parts.filter(part => part.byt
 <style scoped>
 .context-card { background: var(--bg-card); border-radius: var(--radius); padding: 16px 18px; margin-bottom: 12px; box-shadow: var(--shadow-sm); }
 .context-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
-.context-title { font-size: .82rem; font-weight: 650; color: var(--text-primary); }
+.context-title { font-size: 12px; font-weight: 650; color: var(--text-primary); }
 .context-total { font: .76rem var(--font-mono); color: var(--text-secondary); }
 .context-bar { display: flex; height: 10px; overflow: hidden; border-radius: 6px; background: var(--border); }
 /* 进度条与消息正文同宽上限，避免被满宽拉伸（正文阅读宽度见 BaseTextCard） */
 .context-bar, .context-legend, .context-note { max-width: 880px; }
 .context-segment { min-width: 2px; height: 100%; }
 .context-legend { display: flex; flex-wrap: wrap; gap: 8px 18px; margin-top: 12px; }
-.context-item { display: flex; align-items: center; gap: 6px; font-size: .76rem; color: var(--text-secondary); }
+.context-item { display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--text-secondary); }
 .context-item code { color: var(--text-muted); }
 .context-dot { width: 8px; height: 8px; border-radius: 50%; }
-.context-note { margin-top: 10px; font-size: .7rem; color: var(--text-muted); }
+.context-note { margin-top: 10px; font-size: 11px; color: var(--text-muted); }
 .segment-instructions { background: #8b5cf6; }
 .segment-user { background: #3b82f6; }
 .segment-assistant { background: #10b981; }

@@ -53,7 +53,7 @@ function toolDescription(tool: unknown): string {
   background: #fce4ec;
   border-bottom: 1px solid var(--border);
   color: #c62828;
-  font-size: 0.75rem;
+  font-size: 11px;
   font-weight: 700;
 }
 
@@ -97,7 +97,7 @@ function toolDescription(tool: unknown): string {
 .tool-toggle {
   margin-left: auto;
   color: var(--accent);
-  font-size: 0.72rem;
+  font-size: 11px;
   flex-shrink: 0;
 }
 </style>

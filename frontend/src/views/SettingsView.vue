@@ -529,7 +529,7 @@ async function downloadArchive(name: string): Promise<void> {
   gap: 12px;
 }
 .settings-header h1 {
-  font-size: 1.2rem;
+  font-size: 16px;
   font-weight: 600;
   color: var(--text-primary);
   margin: 0;
@@ -541,14 +541,14 @@ async function downloadArchive(name: string): Promise<void> {
   border-radius: var(--radius-sm);
   background: var(--bg-card);
   color: var(--text-primary);
-  font-size: 0.84rem;
+  font-size: 12px;
   cursor: pointer;
 }
 .back-btn:hover { border-color: var(--accent); color: var(--accent); }
 
 .dirty-hint {
   color: var(--text-muted);
-  font-size: 0.82rem;
+  font-size: 12px;
 }
 
 .save-btn {
@@ -558,7 +558,7 @@ async function downloadArchive(name: string): Promise<void> {
   border-radius: var(--radius-sm);
   background: var(--accent);
   color: #fff;
-  font-size: 0.86rem;
+  font-size: 12px;
   cursor: pointer;
 }
 .save-btn:disabled { opacity: 0.45; cursor: default; }
@@ -572,7 +572,7 @@ async function downloadArchive(name: string): Promise<void> {
 
 .hint {
   color: var(--text-muted);
-  font-size: 0.82rem;
+  font-size: 12px;
   margin: 8px 0 12px;
   line-height: 1.6;
 }
@@ -581,7 +581,7 @@ async function downloadArchive(name: string): Promise<void> {
 
 .warn-hint {
   color: var(--warning);
-  font-size: 0.82rem;
+  font-size: 12px;
   margin: 0 0 8px;
 }
 
@@ -593,23 +593,25 @@ async function downloadArchive(name: string): Promise<void> {
   margin-bottom: 8px;
 }
 .retention-row label {
-  font-size: 0.85rem;
+  font-size: 12px;
   color: var(--text-primary);
   display: flex;
   align-items: center;
   gap: 6px;
+  /* 空间不足时整个标签换行，标签文字不在输入框前折断 */
+  white-space: nowrap;
 }
 .retention-toggle { cursor: pointer; }
 .num { width: 130px; }
 
 .run-result {
-  font-size: 0.84rem;
+  font-size: 12px;
   color: var(--accent);
   margin: 8px 0;
 }
 .run-result-error { color: var(--error); }
 
-.archives-table td { font-size: 0.84rem; }
+.archives-table td { font-size: 12px; }
 .download-link {
   text-decoration: none;
   display: inline-block;
@@ -622,11 +624,11 @@ async function downloadArchive(name: string): Promise<void> {
   flex-wrap: wrap;
 }
 .default-row .text-input { flex: 1 1 300px; min-width: 0; }
-.compression-toggle { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; font-size: 0.82rem; }
+.compression-toggle { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; font-size: 12px; }
 
 .override-hint {
   color: var(--warning);
-  font-size: 0.8rem;
+  font-size: 12px;
   flex: 1 1 100%;
 }
 
@@ -634,7 +636,7 @@ async function downloadArchive(name: string): Promise<void> {
   padding: 8px 12px;
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
-  font-size: 0.84rem;
+  font-size: 12px;
   color: var(--text-primary);
   background: var(--bg);
   outline: none;
@@ -654,7 +656,7 @@ async function downloadArchive(name: string): Promise<void> {
 .table-scroll .routes-table { min-width: 720px; }
 .routes-table th {
   text-align: left;
-  font-size: 0.78rem;
+  font-size: 11px;
   font-weight: 600;
   color: var(--text-muted);
   padding: 6px 8px;
@@ -676,18 +678,18 @@ async function downloadArchive(name: string): Promise<void> {
   border-radius: var(--radius-sm);
   background: var(--bg);
   color: var(--text-primary);
-  font-size: 0.8rem;
+  font-size: 12px;
   cursor: pointer;
 }
 .mini-btn:disabled { opacity: 0.4; cursor: default; }
 .mini-btn.danger:hover { border-color: var(--error); color: var(--error); }
 .archive-search { max-width: 300px; margin: 12px 0; }
-.archive-pagination { display: flex; align-items: center; justify-content: center; gap: 12px; color: var(--text-muted); font-size: 0.82rem; }
+.archive-pagination { display: flex; align-items: center; justify-content: center; gap: 12px; color: var(--text-muted); font-size: 12px; }
 .archives-table .col-op .mini-btn + .mini-btn { margin-left: 6px; }
 
 .empty-rules {
   color: var(--text-muted);
-  font-size: 0.84rem;
+  font-size: 12px;
   padding: 12px 0;
 }
 
@@ -702,7 +704,7 @@ async function downloadArchive(name: string): Promise<void> {
 
 .error {
   color: var(--error);
-  font-size: 0.82rem;
+  font-size: 12px;
   margin-top: 8px;
 }
 
@@ -712,7 +714,7 @@ async function downloadArchive(name: string): Promise<void> {
   border-radius: var(--radius);
   padding: 12px 16px;
   color: var(--error);
-  font-size: 0.84rem;
+  font-size: 12px;
   line-height: 1.6;
 }
 
@@ -727,26 +729,26 @@ async function downloadArchive(name: string): Promise<void> {
 
 .settings-page { width: min(100% - 64px, 1440px); max-width: none; padding: 34px 0 60px; gap: 26px; }
 .settings-header { align-items: flex-end; justify-content: space-between; }
-.settings-header h1 { font-size: 27px; letter-spacing: -.035em; margin: 7px 0 5px; }
+.settings-header h1 { font-size: 27px; line-height: 1.3; letter-spacing: 0; margin: 7px 0 5px; }
 .settings-header p { font-size: 13px; color: var(--text-secondary); }
 .eyebrow { color: var(--text-muted); font-size: 12px; font-weight: 600; }
-.eyebrow span { padding: 0 6px; color: #b7c2c6; }
+.eyebrow span { padding: 0 6px; color: #d1d5db; }
 .header-actions { display: flex; align-items: center; gap: 16px; }
 .settings-layout { display: grid; grid-template-columns: 200px minmax(0, 1fr); gap: 28px; align-items: start; }
 .settings-nav { position: sticky; top: 24px; display: flex; flex-direction: column; gap: 4px; }
 .nav-caption { padding: 10px 12px; color: var(--text-muted); font-size: 11px; font-weight: 700; letter-spacing: .05em; }
 .settings-nav button { display: flex; align-items: center; justify-content: space-between; width: 100%; padding: 11px 12px; border: 0; border-radius: 8px; color: var(--text-secondary); background: transparent; text-align: left; font-size: 13px; font-weight: 600; cursor: pointer; }
-.settings-nav button:hover { background: #e9efed; }
-.settings-nav button.active { background: #e3f3ed; color: var(--accent); }
+.settings-nav button:hover { background: #f3f4f6; }
+.settings-nav button.active { background: #e0e7ff; color: var(--accent); }
 .settings-nav i { width: 7px; height: 7px; border-radius: 50%; background: #dc9a3a; }
 .settings-content { min-width: 0; display: flex; flex-direction: column; gap: 16px; }
-.card { padding: 24px; border: 1px solid var(--border); box-shadow: 0 4px 18px #1c383208; }
+.card { padding: 24px; border: 1px solid var(--border); box-shadow: 0 4px 18px #1f293708; }
 .card .section-label { padding: 0; margin-bottom: 6px; font-size: 16px; letter-spacing: 0; text-transform: none; color: var(--text-primary); }
 .card .hint { line-height: 1.65; }
 .save-btn { margin-left: 0; background: var(--accent); font-size: 13px; font-weight: 650; }
 .save-btn:not(:disabled):hover { background: var(--accent-hover); }
 .text-input { background: #fff; }
-.text-input:focus { box-shadow: 0 0 0 3px #dff1ea; }
+.text-input:focus { box-shadow: 0 0 0 3px #e0e7ff; }
 .card-heading { display: flex; justify-content: space-between; gap: 20px; align-items: flex-start; }
 .count-pill { border-radius: 20px; padding: 5px 10px; background: #f1f5f4; color: var(--text-secondary); font-size: 12px; white-space: nowrap; }
 .routing-help { margin: 14px 0 18px; color: var(--text-secondary); font-size: 12px; }
@@ -759,9 +761,9 @@ async function downloadArchive(name: string): Promise<void> {
 .route-card-header { justify-content: space-between; flex-wrap: wrap; }
 .route-heading { min-width: 0; }
 .route-heading strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
-.route-number { color: #8fa09d; font: 600 11px var(--font-mono); }
-.route-state { color: #77868a; background: #e9eeee; border-radius: 20px; padding: 3px 8px; font-size: 11px; white-space: nowrap; }
-.route-state.enabled { color: #087f6a; background: #dff3ea; }
+.route-number { color: #9ca3af; font: 600 11px var(--font-mono); }
+.route-state { color: #6b7280; background: #f3f4f6; border-radius: 20px; padding: 3px 8px; font-size: 11px; white-space: nowrap; }
+.route-state.enabled { color: #3730a3; background: #e0e7ff; }
 .route-actions { margin-left: auto; }
 .route-enabled { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--text-secondary); }
 .route-fields { display: grid; grid-template-columns: minmax(110px, .8fr) minmax(140px, 1fr) minmax(220px, 2fr); gap: 12px; margin-top: 16px; }

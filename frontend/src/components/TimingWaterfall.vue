@@ -363,9 +363,9 @@ const hoverInfo = computed(() => {
   cursor: pointer; user-select: none;
 }
 .tw-header:hover .tw-title { color: var(--accent); }
-.tw-chevron { font-size: 0.7rem; color: var(--text-muted); width: 1em; }
-.tw-title { font-size: 0.78rem; font-weight: 650; color: var(--text-primary); }
-.tw-live { font-size: 0.72rem; color: var(--accent); font-weight: 600; }
+.tw-chevron { font-size: 11px; color: var(--text-muted); width: 1em; }
+.tw-title { font-size: 11px; font-weight: 650; color: var(--text-primary); }
+.tw-live { font-size: 11px; color: var(--accent); font-weight: 600; }
 .tw-total { margin-left: auto; font: 0.76rem var(--font-mono); color: var(--text-secondary); }
 .tw-bar-wrap { position: relative; }
 .tw-bar {
@@ -381,7 +381,7 @@ const hoverInfo = computed(() => {
 }
 .tw-seg-click:hover { outline-color: rgba(255, 255, 255, 0.8); background: rgba(255, 255, 255, 0.15); }
 .tw-legend { display: flex; flex-direction: column; gap: 6px; }
-.tw-row { display: flex; align-items: center; gap: 8px; font-size: 0.78rem; }
+.tw-row { display: flex; align-items: center; gap: 8px; font-size: 11px; }
 .tw-dot { width: 8px; height: 8px; border-radius: 2px; flex-shrink: 0; }
 /* 等待首字行：呼吸动画的空点表示进行中 */
 .tw-dot-pending {
@@ -412,12 +412,12 @@ const hoverInfo = computed(() => {
 .tw-modal-head {
   display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; margin-bottom: 14px;
 }
-.tw-modal-title { font-size: 0.9rem; font-weight: 650; color: var(--text-primary); }
+.tw-modal-title { font-size: 14px; font-weight: 650; color: var(--text-primary); }
 /* 副标题独占整行，超宽自动换行，不与标题/关闭按钮挤在一行 */
-.tw-modal-sub { flex-basis: 100%; font-size: 0.74rem; color: var(--text-muted); line-height: 1.5; }
+.tw-modal-sub { flex-basis: 100%; font-size: 11px; color: var(--text-muted); line-height: 1.5; }
 .tw-modal-close {
   margin-left: auto; border: none; background: transparent; color: var(--text-muted);
-  font-size: 1.1rem; line-height: 1; cursor: pointer; padding: 2px 4px;
+  font-size: 15px; line-height: 1; cursor: pointer; padding: 2px 4px;
 }
 .tw-modal-close:hover { color: var(--text-primary); }
 .tw-timeline { position: relative; height: 56px; }
@@ -457,6 +457,6 @@ const hoverInfo = computed(() => {
 }
 .tw-hover-empty {
   flex: 1; display: flex; align-items: center; justify-content: center;
-  font-size: 0.76rem; color: var(--text-muted);
+  font-size: 11px; color: var(--text-muted);
 }
 </style>

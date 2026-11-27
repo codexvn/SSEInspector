@@ -91,25 +91,27 @@ async function login(): Promise<void> {
 
 <style>
 :root {
-  --bg: #f4f6f8;
+  --bg: #f0f2f5;
   --bg-card: #ffffff;
-  --bg-inset: #f7f9fa;
-  --text-primary: #172431;
-  --text-secondary: #5c6d7c;
-  --text-muted: #82909b;
-  --accent: #087f6a;
-  --accent-hover: #066b59;
-  --success: #078466;
+  --bg-inset: #f8f9fb;
+  --text-primary: #1f2937;
+  --text-secondary: #6b7280;
+  --text-muted: #9ca3af;
+  --accent: #6366f1;
+  --accent-hover: #4f46e5;
+  --success: #10b981;
   --warning: #f59e0b;
   --error: #ef4444;
-  --border: #e1e8eb;
+  --border: #e5e7eb;
   --shadow-sm: 0 1px 2px rgba(0,0,0,.05);
   --shadow: 0 1px 3px rgba(0,0,0,.08), 0 1px 2px rgba(0,0,0,.06);
   --shadow-lg: 0 4px 6px rgba(0,0,0,.05), 0 2px 4px rgba(0,0,0,.04);
   --radius: 12px;
   --radius-sm: 8px;
-  --font-mono: 'JetBrains Mono', 'Fira Code', 'Cascadia Code', 'Consolas', monospace;
-  --font-sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
+  /* 等宽字体用于 ID、哈希、时间和代码。JetBrains Mono 以 OFL-1.1 授权，随构建产物分发。 */
+  --font-mono: 'JetBrains Mono Variable', 'Cascadia Code', 'Consolas', 'Noto Sans SC Variable', monospace;
+  /* 正文使用思源黑体（Noto Sans SC，OFL-1.1），中西文共用一套字形，混排时重心一致。系统字体只在字体加载前临时回退。 */
+  --font-sans: 'Noto Sans SC Variable', 'Segoe UI', 'Microsoft YaHei UI', 'Microsoft YaHei', 'PingFang SC', system-ui, sans-serif;
 }
 
 * { margin: 0; padding: 0; box-sizing: border-box; }
@@ -121,16 +123,19 @@ body {
   font-size: 14px;
   line-height: 1.5;
   min-height: 100vh;
+  /* 小字号下按灰度抗锯齿，避免中文笔画在 1.25 缩放时发虚。 */
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
 }
 
 button, input, select { font: inherit; }
 button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .app-header { background: #fff; border-bottom: 1px solid var(--border); }
 .app-header-inner { width: min(100% - 64px, 1600px); min-height: 66px; margin: auto; display: flex; align-items: center; gap: 44px; }
-.brand { display: inline-flex; align-items: center; gap: 11px; color: #142d2b; text-decoration: none; font-size: 17px; font-weight: 750; letter-spacing: -.035em; white-space: nowrap; }
+.brand { display: inline-flex; align-items: center; gap: 11px; color: #111827; text-decoration: none; font-size: 17px; font-weight: 700; letter-spacing: 0; white-space: nowrap; }
 .brand-light { font-weight: 500; }
-.brand-mark { width: 29px; height: 29px; border-radius: 9px; background: #087f6a; display: flex; align-items: center; justify-content: center; gap: 3px; }
-.brand-mark i { display: block; width: 3px; border-radius: 2px; background: #c9f5e8; height: 9px; }
+.brand-mark { width: 29px; height: 29px; border-radius: 9px; background: #3730a3; display: flex; align-items: center; justify-content: center; gap: 3px; }
+.brand-mark i { display: block; width: 3px; border-radius: 2px; background: #c7d2fe; height: 9px; }
 .brand-mark i:nth-child(2) { height: 17px; }
 .brand-mark i:nth-child(3) { height: 12px; }
 .app-nav { display: flex; align-self: stretch; gap: 30px; }
@@ -140,9 +145,9 @@ button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-v
 @media (max-width: 640px) { .app-header-inner { width: calc(100% - 32px); gap: 24px; } .app-nav { gap: 16px; } .app-product-label { display: none; } }
 
 .login-page { min-height: 100vh; display: grid; place-items: center; padding: 24px; }
-.login-card { width: min(400px, 100%); display: grid; gap: 16px; padding: 32px; background: var(--bg-card); border: 1px solid var(--border); border-radius: 14px; box-shadow: 0 18px 55px #1c38320c; }
-.login-brand { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; font-weight: 750; color: #142d2b; }
-.login-card h1 { font-size: 1.35rem; letter-spacing: -.03em; }
+.login-card { width: min(400px, 100%); display: grid; gap: 16px; padding: 32px; background: var(--bg-card); border: 1px solid var(--border); border-radius: 14px; box-shadow: 0 18px 55px #1f29370c; }
+.login-brand { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; font-weight: 750; color: #111827; }
+.login-card h1 { font-size: 18px; line-height: 1.3; letter-spacing: 0; }
 .login-description { margin-top: 6px; color: var(--text-secondary); font-size: 13px; }
 .login-card input { width: 100%; padding: 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
 .login-card .remember-row { display: flex; align-items: center; gap: 6px; }
@@ -157,14 +162,14 @@ button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-v
   display: inline-block;
   padding: 3px 10px;
   border-radius: 12px;
-  font-size: 0.73rem;
+  font-size: 11px;
   font-weight: 600;
   letter-spacing: 0.02em;
 }
 .badge-ok { background: #d1fae5; color: #065f46; }
 .badge-err { background: #fee2e2; color: #991b1b; }
 .badge-warn { background: #fef3c7; color: #92400e; }
-.badge-streaming { background: #e1f4ee; color: #087f6a; animation: pulse 1.5s ease-in-out infinite; }
+.badge-streaming { background: #e0e7ff; color: #3730a3; animation: pulse 1.5s ease-in-out infinite; }
 .badge-openai { background: #e8f5e9; color: #2e7d32; }
 .badge-anthropic { background: #fce4ec; color: #c62828; }
 .badge-passthrough {
@@ -185,10 +190,10 @@ button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-v
   padding: 2px 8px;
   border-radius: 5px;
   font-weight: 600;
-  font-size: 0.82rem;
+  font-size: 12px;
   font-family: var(--font-mono);
 }
-.kv-model { background: #e1f4ee; color: #087f6a; border: 1px solid #bde6d8; }
+.kv-model { background: #e0e7ff; color: #3730a3; border: 1px solid #c7d2fe; }
 .kv-finish { background: #d1fae5; color: #065f46; border: 1px solid #a7f3d0; }
 .kv-finish-stop { background: #d1fae5; color: #065f46; border-color: #a7f3d0; }
 .kv-finish-length { background: #fee2e2; color: #991b1b; border-color: #fecaca; }
@@ -205,7 +210,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-v
 
 .section-label {
   display: inline-block;
-  font-size: 0.7rem;
+  font-size: 11px;
   text-transform: uppercase;
   letter-spacing: 0.07em;
   padding: 4px 10px;

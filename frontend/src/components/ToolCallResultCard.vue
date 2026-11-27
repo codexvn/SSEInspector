@@ -83,7 +83,7 @@ function onLeave() {
 
 .tool-result-title,
 .tool-name {
-  font-size: 0.75rem;
+  font-size: 11px;
   font-weight: 700;
   color: #7b1fa2;
 }
@@ -95,13 +95,13 @@ function onLeave() {
 .tool-id {
   font-family: var(--font-mono);
   color: var(--text-muted);
-  font-size: 0.72rem;
+  font-size: 11px;
 }
 
 .empty-result {
   padding: 10px 16px;
   color: var(--text-muted);
-  font-size: 0.78rem;
+  font-size: 11px;
   font-style: italic;
   background: var(--bg-inset);
 }
@@ -129,7 +129,7 @@ function onLeave() {
 .tool-tip-name {
   display: inline-block;
   font-family: var(--font-mono);
-  font-size: 0.78rem;
+  font-size: 11px;
   font-weight: 700;
   color: #4338ca;
   background: #eef2ff;

@@ -129,7 +129,7 @@ function viewerLabel(viewer: CardViewer): string {
   background: var(--bg-inset);
 }
 .text-card-title {
-  font-size: 0.75rem;
+  font-size: 11px;
   font-weight: 700;
   text-transform: uppercase;
   letter-spacing: 0.05em;
@@ -145,7 +145,7 @@ function viewerLabel(viewer: CardViewer): string {
   border-radius: var(--radius-sm);
   padding: 3px 8px;
   cursor: pointer;
-  font-size: 0.72rem;
+  font-size: 11px;
 }
 .text-card-toggle:hover {
   border-color: var(--accent);
@@ -165,7 +165,7 @@ function viewerLabel(viewer: CardViewer): string {
   white-space: pre-wrap;
   word-break: break-word;
   font-family: var(--font-mono);
-  font-size: 0.9rem;
+  font-size: 14px;
   line-height: 1.7;
   color: var(--text-primary);
 }

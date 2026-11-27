@@ -18,10 +18,10 @@ const store = useRequestsStore()
   display: flex; gap: 16px; justify-content: center; align-items: center;
   padding: 6px 0;
 }
-.page-info { font-size: 0.85rem; color: var(--text-secondary); }
+.page-info { font-size: 12px; color: var(--text-secondary); }
 .page-btn {
   background: var(--bg-card); border: 1px solid #d0d5dd; border-radius: 4px;
-  padding: 4px 12px; font-size: 0.8rem; cursor: pointer; color: var(--text-primary);
+  padding: 4px 12px; font-size: 12px; cursor: pointer; color: var(--text-primary);
 }
 .page-btn:hover:not(:disabled) { background: #e8ecf1; }
 .page-btn:disabled { opacity: 0.4; cursor: default; }

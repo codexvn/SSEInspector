@@ -79,7 +79,7 @@ watch(() => props.text, renderMermaidBlocks, { immediate: true })
   padding: 16px 18px;
   /* 与 BaseTextCard 正文同宽的阅读上限，保证渲染态与原文态行宽一致 */
   max-width: 880px;
-  font-size: 0.9rem;
+  font-size: 14px;
   line-height: 1.7;
   color: var(--text-primary);
   min-width: 0;
@@ -98,7 +98,7 @@ watch(() => props.text, renderMermaidBlocks, { immediate: true })
   background: var(--bg-inset);
   border-radius: var(--radius-sm);
   font-family: var(--font-mono);
-  font-size: 0.82rem;
+  font-size: 12px;
 }
 .markdown-render :deep(code) {
   font-family: var(--font-mono);

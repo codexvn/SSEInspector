@@ -18,7 +18,7 @@ const speedText = computed(() => formatTokenSpeed(props.state, props.outputToken
 
 <style scoped>
 .token-speed {
-  font-family: var(--font-mono); font-size: 0.78rem; color: var(--accent);
+  font-family: var(--font-mono); font-size: 11px; color: var(--accent);
   white-space: nowrap;
 }
 </style>

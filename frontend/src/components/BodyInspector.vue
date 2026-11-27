@@ -211,7 +211,7 @@ const visible = computed(() => {
 .body-inspector summary {
   cursor: pointer;
   padding: 12px 18px;
-  font-size: 0.82rem;
+  font-size: 12px;
   font-weight: 600;
   color: var(--text-secondary);
   user-select: none;
@@ -227,7 +227,7 @@ const visible = computed(() => {
 }
 .bi-title { color: var(--text-secondary); }
 .bi-kind {
-  font-size: 0.68rem;
+  font-size: 11px;
   font-weight: 600;
   padding: 2px 7px;
   border-radius: 999px;
@@ -240,7 +240,7 @@ const visible = computed(() => {
 .bi-summary {
   font-weight: 400;
   color: var(--text-muted);
-  font-size: 0.76rem;
+  font-size: 11px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -255,14 +255,14 @@ const visible = computed(() => {
 .bi-note {
   margin: 0;
   padding: 0 18px 10px;
-  font-size: 0.76rem;
+  font-size: 11px;
   color: var(--text-muted);
   line-height: 1.45;
 }
 .bi-empty {
   margin: 0;
   padding: 8px 18px 14px;
-  font-size: 0.82rem;
+  font-size: 12px;
   color: var(--text-muted);
 }
 .rb-tabs {
@@ -275,7 +275,7 @@ const visible = computed(() => {
   border: 1px solid transparent;
   background: transparent;
   color: var(--text-muted);
-  font-size: 0.76rem;
+  font-size: 11px;
   font-weight: 500;
   padding: 4px 10px;
   border-radius: var(--radius-sm);
@@ -291,14 +291,14 @@ const visible = computed(() => {
 .bi-form-table {
   width: 100%;
   border-collapse: collapse;
-  font-size: 0.8rem;
+  font-size: 12px;
 }
 .bi-form-table th {
   text-align: left;
   padding: 6px 10px;
   background: var(--bg-inset);
   color: var(--text-muted);
-  font-size: 0.72rem;
+  font-size: 11px;
   font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.04em;
