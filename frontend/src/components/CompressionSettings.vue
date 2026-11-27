@@ -143,8 +143,8 @@ const clientCases = computed(() => {
 .row-label { color: var(--text-secondary); font-size: 11px; font-weight: 600; }
 .flow-track { display: grid; align-items: stretch; }
 /* 请求行只有「代理 → 上游」一个控件，空间向右倾斜；响应行两段都有控件，平分空间。 */
-.flow-track.request-track { grid-template-columns: auto minmax(60px, .5fr) auto minmax(220px, 1.5fr) auto; }
-.flow-track.response-track { grid-template-columns: auto minmax(180px, 1.25fr) auto minmax(180px, 1.25fr) auto; }
+.flow-track.request-track { grid-template-columns: auto minmax(60px, .5fr) auto minmax(220px, 1.5fr) auto; column-gap: 10px; }
+.flow-track.response-track { grid-template-columns: auto minmax(180px, 1.25fr) auto minmax(180px, 1.25fr) auto; column-gap: 10px; }
 .node { display: grid; place-items: center; min-width: 64px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; background: #fff; color: var(--text-primary); font-size: 12px; font-weight: 600; white-space: nowrap; }
 .node.proxy { border-color: #c7d2fe; background: #eef2ff; color: #3730a3; }
 
@@ -167,6 +167,14 @@ const clientCases = computed(() => {
 .algorithm.selected, .mode.selected { border-color: #c7d2fe; background: #eef2ff; color: #3730a3; }
 .algorithm.off { opacity: 0.45; }
 .algorithm input, .mode input { accent-color: var(--accent); }
+/* 箭头标出数据流向：两行都由左向右，箭头画在连线靠目标节点的一端。 */
+.wire::after {
+  content: ''; position: absolute; top: 50%; right: -10px; transform: translateY(-50%);
+  border-left: 7px solid var(--wire-arrow, #cbd5e1);
+  border-top: 5px solid transparent; border-bottom: 5px solid transparent;
+}
+.wire.passthrough { --wire-arrow: #a5b4fc; }
+.wire.active { --wire-arrow: #818cf8; }
 .wire-hint { color: var(--text-muted); font-size: 11px; line-height: 1.5; }
 .canvas-note { margin: 0; color: var(--text-muted); font-size: 11px; line-height: 1.6; }
 .delivery { display: grid; gap: 10px; padding: 14px 16px; border: 1px solid var(--border); border-radius: 10px; background: #fff; }
@@ -196,5 +204,14 @@ const clientCases = computed(() => {
   .flow-track.request-track,
   .flow-track.response-track { grid-template-columns: 1fr; gap: 10px; justify-items: start; }
   .wire.passthrough { display: none; }
+  /* 纵向排列时数据由上向下流动：箭头改为向下，画在连线靠下一节点的一端，水平居中。 */
+  .wire::after {
+    top: auto; right: auto; left: 50%; bottom: -10px;
+    transform: translateX(-50%);
+    border-left: 5px solid transparent;
+    border-right: 5px solid transparent;
+    border-top: 7px solid var(--wire-arrow, #cbd5e1);
+    border-bottom: 0;
+  }
 }
 </style>
