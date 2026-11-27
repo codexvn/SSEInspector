@@ -727,7 +727,7 @@ async function downloadArchive(name: string): Promise<void> {
 }
 .placeholder.error { color: var(--error); }
 
-.settings-page { width: min(100% - 80px, 1200px); max-width: none; padding: 28px 0; gap: 16px; }
+.settings-page { width: min(100% - 80px, 1440px); max-width: none; padding: 28px 0; gap: 16px; }
 .settings-header { align-items: flex-end; justify-content: space-between; }
 .settings-header h1 { font-size: 22px; line-height: 1.3; letter-spacing: 0; margin: 4px 0 2px; }
 .settings-header p { font-size: 13px; color: var(--text-secondary); }

@@ -558,7 +558,7 @@ tbody tr:last-child td { border-bottom: none; }
   .cell-model { max-width: 80px; }
 }
 
-.list-page { width: min(100% - 80px, 1280px); padding: 28px 0; }
+.list-page { width: min(100% - 80px, 1600px); padding: 28px 0; }
 .page-heading { display: flex; align-items: flex-end; justify-content: space-between; gap: 20px; margin-bottom: 16px; }
 .page-heading h1 { font-size: 22px; line-height: 1.3; letter-spacing: 0; margin: 4px 0 2px; }
 .page-heading p { color: var(--text-secondary); font-size: 13px; }

@@ -720,7 +720,7 @@ function createRequestAnalysisWorker(): Worker {
 </template>
 
 <style scoped>
-.detail-page { width: min(100% - 80px, 1280px); max-width: none; margin: 0 auto; padding: 28px 0; }
+.detail-page { width: min(100% - 80px, 1600px); max-width: none; margin: 0 auto; padding: 28px 0; }
 .detail-heading { display: flex; justify-content: space-between; align-items: flex-end; gap: 20px; margin-bottom: 16px; }
 .detail-heading h1 { font-size: 22px; line-height: 1.3; letter-spacing: 0; margin: 4px 0 2px; }
 .detail-heading p { color: var(--text-secondary); font-size: 13px; }
