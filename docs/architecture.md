@@ -206,6 +206,8 @@ TypeORM 以 `synchronize: true` 同步 schema，不维护 migration；实体不�
 
 列表页（`ListView`）承担筛选与统计，统计栏依次为 `全部 · OpenAI · Anthropic · 透传 · 进行中 · 错误`，点击任一项即按该类别筛选（「进行中」= 等待响应与传输中两态之和）。搜索框只筛选当前页的 ID、路径、模型、预览和会话，不搜索完整的请求体与响应体；凭据筛选支持密钥简写、哈希和别名。全局导航（`App.vue`）在列表、详情与设置之间切换。列表的速度列不做实时估算：进行中的记录显示状态文案，终态记录以 usage 返回的输出 token 为主计算 `tok/s`，usage 缺失时以响应字符数（`responseChars`）兜底显示 `字/s`，两种单位明确区分，不做 token 数的换算猜测。详情页在元信息下方提供 F12 Network「时间」面板风格的「耗时分解」（`TimingWaterfall`）：分段彩条与图例展示 发送请求（含请求字节）→ 响应头到达 → 等待首字（TTFB）→ 内容下载（含响应字节、吞吐、chunk 数与压缩比）四段；出现停顿时追加红色「流式停顿」行（次数与最长间隔）。传输中的记录实时刷新；旧记录无打点时整卡隐藏，等待首字阶段显示进行态。详情页（`DetailView`）按记录身份分叉：AI 记录走协议合并视图（`MessageFlow` 消息卡片流、工具配对、上下文组成分析），透传记录走 raw inspector（headers + 正文多查看器）。正文块（`BodyInspector`）提供「原始 + 按内容格式预览」的查看器切换：JSON 提供格式化视图、XML/HTML 提供缩进视图（`formatPrettyXml` 尽力而为，不校验标签配对）、文本类提供 Markdown 渲染（默认选中，与消息卡片共用 `MarkdownRender` 渲染管线）、form 提供字段表；AI 响应体的 JSON 查看器展示协议合并结果。消息卡片（`BaseTextCard`）对消息文本做同款识别：内容本身是对象/数组形态的 JSON 或 XML 字符串（如模型输出的结构化标注）时默认展示对应格式化视图，否则保持 Markdown 渲染与原文两态。可用查看器按 Content-Type 优先、内容嗅探兜底给出；内容过大时 JSON / XML / Markdown 查看器默认退回原始，仍可手动切换，格式化在首次切换时懒生成。前端不从 path 推断协议，一律使用 API 返回的 `apiEndpoint`。大体积内容按需挂载：请求体和响应体的 Monaco 编辑器只在对应折叠区打开时创建，上下文组成分析在独立的 `request-analysis.worker.ts` 中解析，主线程不同步解析大型请求体。
 
+消息卡片流与响应卡片的构建逻辑抽离为纯函数模块（`message-flow.ts`、`response-flow.ts`），测试与离线校验可直接调用这些函数。多模态块由 `MediaBlockCard` 预览：Anthropic 的 `image` 与 `document`、OpenAI Chat 的 `image_url`、`file`、`input_audio`，以及 OpenAI Responses 的 `input_image` 与 `image_generation_call` 都渲染为图片、播放器或文档入口。加密类块（`reasoning`、`compaction`、`redacted_thinking`）则只展示结构信息与密文长度，不输出密文本身。
+
 用户打开会话差异对比后，`diff-input.worker.ts` 将两侧数据格式化为可比较的文本，请求体无法解析为 JSON 时使用原文。Monaco 的编辑器 Worker 计算完整差异，编辑器按可视区域渲染结果。用户可以展开未变更的行，并在单栏和双栏之间切换。
 
 消息流只渲染已展开分组的正文。用户跳转到指定分组时，弹窗会展开该组，并滚动到该组的位置。
@@ -251,10 +253,10 @@ TypeORM 以 `synchronize: true` 同步 schema，不维护 migration；实体不�
 | `backend/src/protocol-content.ts` + `tool-calls.ts` | 协议内容提取与工具调用 / 结果配对 |
 | `backend/src/logger.ts` + `db/slow-query-logger.ts` | Pino 统一日志入口与慢 SQL 日志 |
 | `frontend/src/views/` | `ListView`（列表筛选统计）、`DetailView`（详情分叉视图）与 `SettingsView`（多上游分流设置） |
-| `frontend/src/components/` | 消息卡片族（user / assistant / thinking / tool call 等）、`MessageFlow`、`BodyInspector`（正文多查看器）、`MarkdownRender`（共享 Markdown/图表渲染）、`StreamLive`、`TokenSpeed`、`TimingWaterfall`（F12 风格耗时分解）、`HeadersViewer`、`DiffViewer` 等 |
+| `frontend/src/components/` | 消息卡片族（user / assistant / thinking / tool call / 多模态块（`MediaBlockCard`）等）、`MessageFlow`、`BodyInspector`（正文多查看器）、`MarkdownRender`（共享 Markdown/图表渲染）、`StreamLive`、`TokenSpeed`、`TimingWaterfall`（F12 风格耗时分解）、`HeadersViewer`、`DiffViewer` 等 |
 | `frontend/src/stores/requests.ts` + `api/index.ts` | Pinia 状态与 `/api` 客户端（含 EventSource 实时更新） |
 | `frontend/src/components/CompressionSettings.vue` | 默认上游与分流规则共用的压缩设置 |
-| `frontend/src/response-flow.ts` 等 | 前端纯函数：响应卡片 descriptor、body 展示、token 速度、耗时分解（`format-timing.ts`）、上下文组成 |
+| `frontend/src/response-flow.ts`、`message-flow.ts` 等 | 前端纯函数：响应卡片与消息卡片的描述对象（descriptor）、多模态块识别（`media-block.ts`）、body 展示、token 速度、耗时分解（`format-timing.ts`）、上下文组成 |
 | `frontend/src/workers/request-analysis.worker.ts` | 请求体上下文组成分析（避免主线程解析大 body） |
 | `frontend/src/workers/diff-input.worker.ts` | 格式化会话差异对比的两侧文本，保留无法解析为 JSON 的原文 |
 

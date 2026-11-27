@@ -4,11 +4,15 @@ import { fetchToolCallPair } from '../api'
 import JsonViewer from './JsonViewer.vue'
 import { formatErrorChain } from '../error'
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   toolCallId: string
   toolName: string
   toolArgs?: string
-}>()
+  /** 服务端工具没有对应的工具结果记录，关闭悬停配对查询 */
+  pairing?: boolean
+}>(), {
+  pairing: true,
+})
 
 const hoverData = ref<string | null>(null)
 const hoverVisible = ref(false)
@@ -28,6 +32,7 @@ watch(
 )
 
 async function onEnter() {
+  if (!props.pairing) return
   hoverVisible.value = true
   if (hoverLoaded.value || loading.value) return
   const generation = loadGeneration

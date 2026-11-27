@@ -12,6 +12,8 @@ import { buildResponseCards } from '../response-flow'
 import HeadersViewer from '../components/HeadersViewer.vue'
 import BodyInspector from '../components/BodyInspector.vue'
 import ToolCallCard from '../components/ToolCallCard.vue'
+import ToolCallResultCard from '../components/ToolCallResultCard.vue'
+import MediaBlockCard from '../components/MediaBlockCard.vue'
 import { getHeaderValue } from '../body-presentation'
 import StreamLive from '../components/StreamLive.vue'
 import TokenSpeed from '../components/TokenSpeed.vue'
@@ -693,7 +695,16 @@ function createRequestAnalysisWorker(): Worker {
               :tool-call-id="card.callId"
               :tool-name="card.name"
               :tool-args="card.arguments"
+              :pairing="card.pairing !== false"
             />
+            <ToolCallResultCard
+              v-else-if="card.type === 'tool_result'"
+              :tool-call-id="card.callId"
+              :tool-name="card.name"
+              :result="card.result"
+              :pairing="card.pairing !== false"
+            />
+            <MediaBlockCard v-else-if="card.type === 'media_block'" v-bind="card.props" />
             <RawJsonCard v-else-if="card.type === 'raw_item'" :title="card.title" :value="card.value" />
             <div v-else-if="card.type === 'finish_reason'" class="finish-reason">
               结束原因: <span :class="`kv kv-finish kv-finish-${card.value}`">{{ card.value }}</span>
