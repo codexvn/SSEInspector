@@ -1,4 +1,4 @@
-import type { ApiEndpoint, ApiType, RecordSummary, RecordedRequest, ListResult, StatsResult, GlobalNeighbors, ToolCallEntry, SSEEvent, RequestListFilter, RoutingState, RoutingSavePayload, UpstreamRoute, RetentionConfig, RetentionStatus, RetentionRunResult } from '../types'
+import type { ApiEndpoint, ApiType, RecordSummary, RecordedRequest, ListResult, StatsResult, GlobalNeighbors, ToolCallEntry, SSEEvent, RequestListFilter, RoutingState, RoutingSavePayload, UpstreamRoute, RetentionConfig, RetentionStatus, RetentionRunResult, RetentionTaskStatus, CredentialOption } from '../types'
 import { formatErrorChain } from '../error'
 import { authFetch as fetch, authorizedUrl } from '../auth'
 
@@ -15,13 +15,14 @@ export async function fetchServerInfo(): Promise<{ proxyPort: number }> {
   return { proxyPort: data.proxyPort }
 }
 
-export async function fetchList(page: number, pageSize: number, filter: RequestListFilter, sessionId?: string): Promise<ListResult> {
+export async function fetchList(page: number, pageSize: number, filter: RequestListFilter, sessionId?: string, credentialHash?: string): Promise<ListResult> {
   const params = new URLSearchParams({
     page: String(page),
     pageSize: String(pageSize),
     filter,
   })
   if (sessionId) params.set('sessionId', sessionId)
+  if (credentialHash) params.set('credentialHash', credentialHash)
   const res = await fetch(`${BASE}/requests?${params.toString()}`)
   if (!res.ok) throw new Error(`HTTP ${res.status}`)
   const data = await res.json() as Partial<ListResult>
@@ -33,6 +34,25 @@ export async function fetchList(page: number, pageSize: number, filter: RequestL
   }
   data.items.forEach((item, index) => assertApiRecord(item, `列表第 ${index + 1} 条记录`))
   return data as ListResult
+}
+
+/** 获取凭据筛选项；接口不会返回完整密钥。 */
+export async function fetchCredentials(): Promise<CredentialOption[]> {
+  const res = await fetch(`${BASE}/credentials`)
+  if (!res.ok) throw new Error(`HTTP ${res.status}`)
+  const data: unknown = await res.json()
+  if (!Array.isArray(data) || !data.every(item => item && typeof item.hash === 'string' && typeof item.hint === 'string' && typeof item.alias === 'string')) {
+    throw new Error('凭据列表响应结构非法')
+  }
+  return data as CredentialOption[]
+}
+
+/** 保存凭据别名，空值表示删除别名。 */
+export async function saveCredentialAlias(hash: string, alias: string): Promise<void> {
+  const res = await fetch(`${BASE}/credentials/${encodeURIComponent(hash)}`, {
+    method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ alias }),
+  })
+  if (!res.ok) throw new Error(`HTTP ${res.status}`)
 }
 
 export async function fetchDetail(id: string): Promise<RecordedRequest> {
@@ -114,12 +134,14 @@ function parseRoutingState(value: unknown, label: string): RoutingState {
   return state as RoutingState
 }
 
-export async function fetchRetention(): Promise<RetentionStatus> {
-  const res = await fetch(`${BASE}/retention`)
+export async function fetchRetention(page = 1, pageSize = 20, search = ''): Promise<RetentionStatus> {
+  const params = new URLSearchParams({ page: String(page), pageSize: String(pageSize), search })
+  const res = await fetch(`${BASE}/retention?${params}`)
   if (!res.ok) throw new Error(`HTTP ${res.status}`)
   const data = await res.json()
   if (typeof data !== 'object' || data === null
     || typeof data.total !== 'number'
+    || typeof data.archivesTotal !== 'number' || typeof data.archivesPage !== 'number'
     || !Array.isArray(data.archives)
     || typeof data.config?.enabled !== 'boolean') {
     throw new Error('轮转状态响应结构非法')
@@ -144,7 +166,13 @@ export async function saveRetention(config: RetentionConfig): Promise<RetentionC
 
 /** 手动立即执行一次轮转 */
 export async function runRetention(): Promise<RetentionRunResult> {
-  const res = await fetch(`${BASE}/retention/run`, { method: 'POST' })
+  const res = await fetch(`${BASE}/retention/start`, { method: 'POST' })
+  if (!res.ok) throw new Error(`HTTP ${res.status}`)
+  return res.json()
+}
+
+export async function fetchRetentionTask(): Promise<RetentionTaskStatus> {
+  const res = await fetch(`${BASE}/retention/status`)
   if (!res.ok) throw new Error(`HTTP ${res.status}`)
   return res.json()
 }
@@ -152,6 +180,12 @@ export async function runRetention(): Promise<RetentionRunResult> {
 /** 归档文件的下载地址（浏览器原生下载） */
 export function retentionArchiveUrl(name: string): Promise<string> {
   return authorizedUrl(`/retention/archives/${encodeURIComponent(name)}`)
+}
+
+/** 删除已发布的归档文件。 */
+export async function deleteRetentionArchive(name: string): Promise<void> {
+  const res = await fetch(`${BASE}/retention/archives/${encodeURIComponent(name)}`, { method: 'DELETE' })
+  if (!res.ok) throw new Error(`HTTP ${res.status}`)
 }
 
 function assertRoutingRoute(value: { id?: unknown; name?: unknown; enabled?: unknown; prefix?: unknown; upstream?: unknown; upstreamCompression?: unknown }, label: string): asserts value is UpstreamRoute {

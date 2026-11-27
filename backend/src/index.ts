@@ -107,7 +107,10 @@ async function start() {
   // 数据轮转：固定间隔探查，超限时在 Worker 内分批归档+删除（配置见 retention.json，
   // 未启用时每次探查仅一次 count 查询）
   const RETENTION_PROBE_INTERVAL_MS = 60_000;
+  let retentionProbeRunning = false;
   retentionProbeTimer = setInterval(() => {
+    if (retentionProbeRunning) return;
+    retentionProbeRunning = true;
     void recorderRpc('retention.run')
       .then(result => {
         if ((result as { rotated?: boolean }).rotated) {
@@ -116,7 +119,7 @@ async function start() {
       })
       .catch(error => {
         serverLogger.warn({ err: serializeError(error) }, 'retention probe failed');
-      });
+      }).finally(() => { retentionProbeRunning = false; });
   }, RETENTION_PROBE_INTERVAL_MS);
   const app = express();
   const proxyApp = express();
@@ -149,7 +152,27 @@ async function start() {
     // 可选会话维度过滤，与类别 filter 正交组合
     const sessionIdRaw = typeof req.query.sessionId === 'string' ? req.query.sessionId.trim() : '';
     const sessionId = sessionIdRaw || undefined;
-    res.json(await recorderRpc('requests.list', page, pageSize, filter, sessionId));
+    const credentialHash = typeof req.query.credentialHash === 'string' ? req.query.credentialHash : undefined;
+    if (credentialHash && !/^[a-f0-9]{64}$/.test(credentialHash)) {
+      res.status(400).json({ error: '凭据哈希格式非法' });
+      return;
+    }
+    res.json(await recorderRpc('requests.list', page, pageSize, filter, sessionId, credentialHash));
+  }));
+
+  // 别名只关联哈希，原始凭据不会通过此接口返回。
+  app.get('/api/credentials', route(async (_req, res) => {
+    res.json(await recorderRpc('credentials.list'));
+  }));
+  app.put('/api/credentials/:hash', route(async (req, res) => {
+    const hash = req.params.hash;
+    const alias = typeof req.body?.alias === 'string' ? req.body.alias.trim() : null;
+    if (!/^[a-f0-9]{64}$/.test(hash) || alias === null || alias.length > 100) {
+      res.status(400).json({ error: '凭据哈希或别名格式非法' });
+      return;
+    }
+    await recorderRpc('credentials.setAlias', hash, alias);
+    res.json({ hash, alias });
   }));
 
   app.get('/api/requests/:id', route(async (req, res) => {
@@ -252,15 +275,27 @@ async function start() {
 
   // ---- 数据轮转 ----
 
-  app.get('/api/retention', route(async (_req, res) => {
+  app.get('/api/retention', route(async (req, res) => {
+    const pageText = req.query.page === undefined ? '1' : req.query.page;
+    const sizeText = req.query.pageSize === undefined ? '20' : req.query.pageSize;
+    const search = req.query.search === undefined ? '' : req.query.search;
+    if (typeof pageText !== 'string' || !/^[1-9]\d{0,8}$/.test(pageText)
+      || typeof sizeText !== 'string' || !/^[1-9]\d{0,2}$/.test(sizeText)
+      || Number(sizeText) > 100 || typeof search !== 'string' || search.length > 200) {
+      res.status(400).json({ error: '归档分页或搜索参数非法' });
+      return;
+    }
     const [stats, archives] = await Promise.all([
       recorderRpc('requests.stats'),
-      recorderRpc('retention.archives'),
+      recorderRpc('retention.archives', Number(pageText), Number(sizeText), search.trim()),
     ]);
+    const listing = archives as { archives: unknown[]; total: number; page: number };
     res.json({
       config: getRetentionConfig(),
       total: (stats as { total: number }).total,
-      archives,
+      archives: listing.archives,
+      archivesTotal: listing.total,
+      archivesPage: listing.page,
     });
   }));
 
@@ -279,6 +314,14 @@ async function start() {
     res.json(await recorderRpc('retention.run'));
   }));
 
+  app.post('/api/retention/start', route(async (_req, res) => {
+    res.json(await recorderRpc('retention.start'));
+  }));
+
+  app.get('/api/retention/status', route(async (_req, res) => {
+    res.json(await recorderRpc('retention.status'));
+  }));
+
   // 归档下载：文件名白名单校验防路径穿越（模式与 Worker 归档侧共用同一来源）；文件 IO 不经 Worker（数据库红线只限数据访问）
   app.get('/api/retention/archives/:name', route(async (req, res) => {
     const name = req.params.name;
@@ -287,6 +330,20 @@ async function start() {
       return;
     }
     res.download(path.join(retentionArchiveDir(), name));
+  }));
+
+  // 删除仅接受已发布归档的文件名，不处理临时文件和目录。
+  app.delete('/api/retention/archives/:name', route(async (req, res) => {
+    const name = req.params.name;
+    if (!ARCHIVE_FILE_PATTERN.test(name)) {
+      res.status(400).json({ error: '非法归档文件名' });
+      return;
+    }
+    if (!(await recorderRpc('retention.delete', name))) {
+      res.status(404).json({ error: '归档文件不存在' });
+      return;
+    }
+    res.status(204).end();
   }));
 
   // ---- Proxy 路由 ----

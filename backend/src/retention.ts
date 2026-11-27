@@ -2,8 +2,8 @@
  * 数据轮转：retention.json 配置读写校验、轮转判定与 gzip 归档写出。
  *
  * 语义：仅按数据量轮转——记录总数超过「触发阈值 triggerCount」时，把最老
- * 的记录删除到只剩「保留量 keepCount」（删除动作与归档导出在 Recorder
- * Worker 的 retention.run RPC 内完成）。未启用则不清理；启用时两个阈值
+ * 的记录删除到只剩「保留量 keepCount」（Recorder Worker 负责数据读取和删除，
+ * 归档 Worker 负责写入与校验）。未启用则不清理；启用时两个阈值
  * 必填且 keepCount < triggerCount。配置文件与 routing.json 同目录，读写
  * 沿用同一模式：校验 → 临时文件原子替换 → 内存快照整体交换。
  */
@@ -16,13 +16,13 @@ import { getLogger, serializeError } from './logger';
 const logger = getLogger('retention');
 
 /** 单次轮转最多处理的记录条数：超出部分留给下一轮探查分批消化（避免大批量导出长时间阻塞 Worker） */
-export const RETENTION_ROTATE_BATCH_LIMIT = 500;
+export const RETENTION_ROTATE_BATCH_LIMIT = 5000;
 
 /** 阈值上界：第二道防线，防止误配天文数字导致的误删规模失控 */
 const THRESHOLD_MAX = 1_000_000;
 
 /** 归档目录与文件名的单一来源：Worker 归档、Worker 列表、主线程下载白名单三处共用 */
-export const ARCHIVE_FILE_PATTERN = /^archive-\d{8}-\d{6}\.json\.gz$/;
+export const ARCHIVE_FILE_PATTERN = /^archive-\d{8}-\d{6}(?:\.json\.gz|-[a-f0-9]{32}\.parquet)$/;
 
 export function retentionArchiveDir(): string {
   return path.join(path.dirname(config.dbPath || '.'), 'retention-archive');
@@ -31,6 +31,12 @@ export function retentionArchiveDir(): string {
 export function buildArchiveFileName(date: Date): string {
   const pad = (n: number) => String(n).padStart(2, '0');
   return `archive-${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}-${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}.json.gz`;
+}
+
+/** 随机后缀避免同一秒内的轮转覆盖现有归档。 */
+export function buildParquetArchiveFileName(date: Date, id: string): string {
+  if (!/^[a-f0-9]{32}$/.test(id)) throw new Error('归档标识格式非法');
+  return `${buildArchiveFileName(date).slice(0, -'.json.gz'.length)}-${id}.parquet`;
 }
 
 /**
@@ -120,6 +126,11 @@ let runtime: RetentionRuntime | null = null;
 /** 配置文件的固定位置：与数据库同目录，随数据卷一起备份/迁移 */
 export function retentionFilePath(): string {
   return path.join(path.dirname(config.dbPath || '.'), 'retention.json');
+}
+
+/** 标识尚未达到保留量的轮转任务，进程重启后继续分批执行。 */
+export function retentionProgressFilePath(): string {
+  return path.join(path.dirname(config.dbPath || '.'), 'retention-progress.json');
 }
 
 function loadConfig(filePath: string): RetentionConfig {

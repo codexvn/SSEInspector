@@ -29,7 +29,7 @@ import { findWsEndpointDefinition, type EndpointDefinition } from './endpoints';
 import { resolveUpstream } from './routing';
 import { beginWsCapture, endWsCapture, wsCaptureChunk } from './recorder/client';
 import type { WsCaptureCloseReason } from './recorder/protocol';
-import { extractSessionId, filterHeaders, flattenHeaders } from './proxy';
+import { extractSessionId, filterHeaders, flattenHeaders } from './proxy-headers';
 import { getLogger, serializeError } from './logger';
 
 import { removeWebSessionCookie } from './web-auth-cookie';

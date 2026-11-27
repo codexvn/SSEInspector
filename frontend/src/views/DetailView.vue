@@ -88,12 +88,26 @@ const requestContentType = computed(() =>
 const responseContentType = computed(() =>
   getHeaderValue(record.value?.responseHeaders, 'content-type'),
 )
-/** 显示 HTTP 原始内容编码；WebSocket 和尚未收到响应头的记录不推断压缩状态。 */
-function contentEncodingLabel(headers: Record<string, string> | undefined): string | null {
-  if (!headers || record.value?.method === 'WS') return null
-  const encoding = getHeaderValue(headers, 'content-encoding')?.trim()
-  if (!encoding || encoding.toLowerCase() === 'identity') return '未压缩'
-  return `压缩：${encoding}`
+/** 编码缺失表示历史记录没有保存实际转发状态，不能从当前配置推断。 */
+function displayEncoding(encoding: string | undefined): string {
+  return !encoding || encoding.toLowerCase() === 'identity' ? '未压缩' : encoding
+}
+
+function requestEncodingLabel(): string | null {
+  const current = record.value
+  if (!current || current.method === 'WS') return null
+  const incoming = getHeaderValue(current.requestHeaders, 'content-encoding')?.trim() || 'identity'
+  const outgoing = current.upstreamRequestEncoding
+  if (!outgoing) return `客户端：${displayEncoding(incoming)} | 代理转发：未知`
+  return `${incoming.toLowerCase() === outgoing.toLowerCase() ? '透传' : '压缩'} | ${displayEncoding(outgoing)}`
+}
+
+function responseEncodingLabel(): string | null {
+  const current = record.value
+  if (!current?.responseHeaders || current.method === 'WS') return null
+  const upstream = getHeaderValue(current.responseHeaders, 'content-encoding')?.trim() || 'identity'
+  const outgoing = current.clientResponseEncoding
+  return `上游 → 代理：${displayEncoding(upstream)} | 代理 → 客户端：${outgoing ? displayEncoding(outgoing) : '未知'}`
 }
 
 // ---- 会话导航 & diff ----
@@ -454,16 +468,19 @@ function createRequestAnalysisWorker(): Worker {
 
 <template>
   <div class="detail-page">
+    <div class="detail-heading">
+      <div><div class="eyebrow">流量观察 <span>/</span> 请求详情</div><h1>请求详情</h1><p>查看请求、响应与会话上下文。</p></div>
+      <button v-if="record" class="btn-export" title="把该请求的基本信息、请求头、请求体和响应导出为 Markdown 文件" @click="doExport">导出为 Markdown</button>
+    </div>
     <!-- 导航栏 -->
     <div class="nav-bar">
       <button class="btn-back" @click="router.push({ name: 'list' })">&larr; 返回列表</button>
-      <button v-if="record" class="btn-export" @click="doExport">导出</button>
 
       <span class="nav-sep"></span>
 
       <!-- 全局导航 -->
       <div class="nav-group">
-        <span class="nav-group-label">全局</span>
+        <span class="nav-group-label" title="在全部请求中按时间切换，不受会话限制">全部请求</span>
         <button class="btn-nav" :disabled="!globalNeighbors?.prevId" @click="globalPrev">&#9650;</button>
         <span class="nav-pos">{{ globalNeighbors ? globalNeighbors.index : "-" }} / {{ globalNeighbors?.total ?? store.total }}</span>
         <button class="btn-nav" :disabled="!globalNeighbors?.nextId" @click="globalNext">&#9660;</button>
@@ -473,9 +490,9 @@ function createRequestAnalysisWorker(): Worker {
 
       <!-- 会话导航 -->
       <div class="nav-group">
-        <span class="nav-group-label">会话</span>
+        <span class="nav-group-label" title="只在当前请求所属的会话内切换">会话内</span>
         <button class="btn-nav" :disabled="!hasPrev" @click="goToPrev" title="会话内上一条">&#9664;</button>
-        <span class="nav-pos" :title="record?.sessionId || undefined">{{ sessionNavPos }}</span>
+        <span class="nav-pos" :title="record?.sessionId ? `会话 ${record.sessionId}，括号内为本会话可对比的相邻请求数` : '该请求没有会话标识，只能在全部请求中切换'">{{ sessionNavPos }}</span>
         <button class="btn-nav" :disabled="!hasNext" @click="goToNext" title="会话内下一条">&#9654;</button>
       </div>
 
@@ -483,9 +500,9 @@ function createRequestAnalysisWorker(): Worker {
 
       <!-- Diff -->
       <div class="nav-group">
-        <span class="nav-group-label">diff</span>
-        <button class="btn-nav btn-diff" :disabled="diffLoading || !hasPrev" @click="openDiff('prev')" title="上一个 diff">&#9664;</button>
-        <button class="btn-nav btn-diff" :disabled="diffLoading || !hasNext" @click="openDiff('next')" title="下一个 diff">&#9654;</button>
+        <span class="nav-group-label" title="把当前请求与同一会话中的相邻请求做对比">对比</span>
+        <button class="btn-nav btn-diff" :disabled="diffLoading || !hasPrev" @click="openDiff('prev')" title="与同一会话中的上一条请求对比">&#9664;</button>
+        <button class="btn-nav btn-diff" :disabled="diffLoading || !hasNext" @click="openDiff('next')" title="与同一会话中的下一条请求对比">&#9654;</button>
       </div>
     </div>
 
@@ -495,19 +512,19 @@ function createRequestAnalysisWorker(): Worker {
     <template v-if="record">
       <!-- Meta -->
       <div class="detail-meta">
-        <span>ID: {{ record.id }}</span>
-        <span>时间: {{ new Date(record.timestamp).toLocaleString('zh-CN') }}</span>
-        <span>API:
+        <span><small>请求 ID</small>{{ record.id }}</span>
+        <span><small>时间</small>{{ new Date(record.timestamp).toLocaleString('zh-CN') }}</span>
+        <span><small>API</small>
           <span v-if="isPassthrough" class="badge badge-passthrough">透传</span>
           <span v-else-if="isOpenAI" class="badge badge-openai">OpenAI</span>
           <span v-else class="badge badge-anthropic">Anthropic</span>
         </span>
-        <span v-if="isPassthrough">路径: {{ record.method }} {{ record.path }}</span>
-        <span>流式: {{ record.streaming ? '是' : '否' }}</span>
-        <span>耗时: {{ isStreaming ? '…' : record.durationMs + 'ms' }}</span>
-        <span>状态: <span :class="`badge ${record.responseStatus < 300 ? 'badge-ok' : record.responseStatus < 500 ? 'badge-warn' : 'badge-err'}`">{{ record.responseStatus }}</span></span>
-        <span v-if="!isPassthrough">速度: <TokenSpeed :state="record.state" :output-tokens="record.outputTokens" :duration-ms="record.durationMs" :response-chars="record.responseChars" /></span>
-        <span v-else>速度: -</span>
+        <span v-if="isPassthrough"><small>路径</small>{{ record.method }} {{ record.path }}</span>
+        <span><small>流式</small>{{ record.streaming ? '是' : '否' }}</span>
+        <span><small>耗时</small>{{ isStreaming ? '…' : record.durationMs + 'ms' }}</span>
+        <span><small>状态</small><span :class="`badge ${record.responseStatus < 300 ? 'badge-ok' : record.responseStatus < 500 ? 'badge-warn' : 'badge-err'}`">{{ record.responseStatus }}</span></span>
+        <span v-if="!isPassthrough"><small>速度</small><TokenSpeed :state="record.state" :output-tokens="record.outputTokens" :duration-ms="record.durationMs" :response-chars="record.responseChars" /></span>
+        <span v-else><small>速度</small>-</span>
         <span v-if="record.error" style="color:var(--error);font-weight:600;">错误: {{ record.error }}</span>
         <span v-if="isStreaming" style="color:var(--accent);font-weight:600;">● 传输中…</span>
       </div>
@@ -577,11 +594,11 @@ function createRequestAnalysisWorker(): Worker {
         <div class="url-row">
           <code>{{ record.method }} {{ record.path }}</code>
           <span class="endpoint-tag">{{ endpointLabel }}</span>
-          <button class="curl-btn" @click="copyText(buildCurl(record.path))">curl</button>
+          <button class="curl-btn" title="复制客户端请求地址对应的 curl 命令，不含 Accept-Encoding 请求头" @click="copyText(buildCurl(record.path))">curl</button>
         </div>
         <div class="url-row" style="margin-top:10px">
           <code>{{ record.method }} {{ record.upstreamUrl }}</code>
-          <button class="curl-btn" @click="copyText(buildCurl(record.upstreamUrl))">curl</button>
+          <button class="curl-btn" title="复制上游请求地址对应的 curl 命令，不含 Accept-Encoding 请求头" @click="copyText(buildCurl(record.upstreamUrl))">curl</button>
         </div>
       </div>
 
@@ -593,7 +610,7 @@ function createRequestAnalysisWorker(): Worker {
           title="请求体"
           :body="record.requestBody"
           :content-type="requestContentType"
-          :content-encoding-label="contentEncodingLabel(record.requestHeaders)"
+          :content-encoding-label="requestEncodingLabel()"
           v-model:open="requestBodyOpen"
         />
 
@@ -608,7 +625,7 @@ function createRequestAnalysisWorker(): Worker {
           title="响应体"
           :body="record.responseBody"
           :content-type="responseContentType"
-          :content-encoding-label="contentEncodingLabel(record.responseHeaders)"
+          :content-encoding-label="responseEncodingLabel()"
           v-model:open="responseBodyOpen"
         />
       </template>
@@ -623,7 +640,7 @@ function createRequestAnalysisWorker(): Worker {
           title="请求体"
           :body="record.requestBody"
           :content-type="requestContentType"
-          :content-encoding-label="contentEncodingLabel(record.requestHeaders)"
+          :content-encoding-label="requestEncodingLabel()"
           :summary="requestBodySummary"
           v-model:open="requestBodyOpen"
         >
@@ -692,7 +709,7 @@ function createRequestAnalysisWorker(): Worker {
           title="响应体"
           :body="record.responseBody"
           :content-type="responseContentType"
-          :content-encoding-label="contentEncodingLabel(record.responseHeaders)"
+          :content-encoding-label="responseEncodingLabel()"
           :merged-text="mergedContentText"
           enable-merged
           v-model:open="responseBodyOpen"
@@ -704,7 +721,12 @@ function createRequestAnalysisWorker(): Worker {
 </template>
 
 <style scoped>
-.detail-page { max-width: 1280px; margin: 0 auto; padding: 28px 24px; }
+.detail-page { width: min(100% - 64px, 1440px); max-width: none; margin: 0 auto; padding: 34px 0 60px; }
+.detail-heading { display: flex; justify-content: space-between; align-items: flex-end; gap: 20px; margin-bottom: 24px; }
+.detail-heading h1 { font-size: 27px; line-height: 1.25; letter-spacing: -.035em; margin: 7px 0 5px; }
+.detail-heading p { color: var(--text-secondary); font-size: 13px; }
+.eyebrow { color: var(--text-muted); font-size: 12px; font-weight: 600; }
+.eyebrow span { padding: 0 6px; color: #b7c2c6; }
 
 /* Nav */
 .nav-bar {
@@ -768,11 +790,18 @@ function createRequestAnalysisWorker(): Worker {
   box-shadow: var(--shadow-sm); overflow-x: auto;
 }
 .detail-meta span { font-family: var(--font-mono); font-size: 0.78rem; }
+.detail-meta { align-items: stretch; gap: 0; padding: 16px 4px; border: 1px solid var(--border); box-shadow: 0 4px 18px #1c383208; }
+.detail-meta > span { display: flex; flex-direction: column; align-items: flex-start; justify-content: center; gap: 6px; padding: 0 16px; border-right: 1px solid var(--border); white-space: nowrap; color: var(--text-primary); }
+.detail-meta > span:last-child { border-right: 0; }
+.detail-meta small { color: var(--text-muted); font-family: var(--font-sans); font-size: 11px; font-weight: 600; }
+.nav-bar { gap: 10px; border: 1px solid var(--border); box-shadow: none; }
+.nav-group { gap: 5px; }
+.nav-group-label { margin-right: 5px; font-size: 11px; letter-spacing: 0; }
 
 /* Cards */
 .card {
   background: var(--bg-card); border-radius: var(--radius); padding: 18px 20px;
-  margin-bottom: 12px; box-shadow: var(--shadow-sm);
+  margin-bottom: 12px; border: 1px solid var(--border); box-shadow: 0 4px 18px #1c383208;
 }
 .card + .card { margin-top: 0; }
 .card-title {
@@ -805,7 +834,7 @@ function createRequestAnalysisWorker(): Worker {
 .flow-error { color: var(--error); font-size: 0.78rem; margin-left: 8px; }
 
 /* Section labels */
-.label-streaming { background: #e0e7ff; color: #3730a3; animation: pulse 1.5s ease-in-out infinite; }
+.label-streaming { background: #e1f4ee; color: #087f6a; animation: pulse 1.5s ease-in-out infinite; }
 
 /* Finish reason */
 .finish-reason { font-size: 0.8rem; color: var(--text-secondary); margin-top: 8px; }
@@ -814,7 +843,9 @@ function createRequestAnalysisWorker(): Worker {
 .error-msg { color: var(--error); }
 
 @media (max-width: 768px) {
+  .detail-page { width: calc(100% - 32px); padding-top: 25px; }
   .detail-meta { flex-wrap: wrap; }
+  .detail-meta > span { padding: 8px 14px; }
 }
 
 /* ---- Diff 弹窗 ---- */

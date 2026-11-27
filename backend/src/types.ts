@@ -168,6 +168,9 @@ export interface RecordedRequest {
   path: string;
   upstreamUrl: string;
   requestHeaders: Record<string, string>;
+  credentialHash?: string;
+  upstreamRequestEncoding?: string;
+  clientResponseEncoding?: string;
   responseHeaders?: Record<string, string>;
   requestBody: unknown;
   responseStatus: number;
@@ -215,6 +218,7 @@ export interface RecordedRequest {
 
 export interface RecordSummary {
   id: string;
+  credentialHash?: string;
   timestamp: string;
   method: string;
   model: string;

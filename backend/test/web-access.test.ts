@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import http from 'node:http';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { gzipSync } from 'node:zlib';
@@ -98,6 +98,91 @@ async function main(): Promise<void> {
     const mutationHeaders = { ...headers, Origin: web, 'X-Inspector-CSRF': csrfToken };
     assert.deepEqual(await (await fetch(`${web}/api/server-info`, { headers })).json(), { proxyPort });
     assert.equal((await fetch(`${web}/api/requests`, { headers })).status, 200);
+    assert.equal((await fetch(`${web}/api/credentials`)).status, 401);
+    await fetch(`${proxy}/credential-test`, { headers: { Authorization: 'Bearer dummy-credential-123456' } });
+    let credential: { hash: string; hint: string; alias: string } | undefined;
+    for (let i = 0; i < 50; i++) {
+      const entries = await (await fetch(`${web}/api/credentials`, { headers })).json() as Array<{ hash: string; hint: string; alias: string }>;
+      credential = entries.find(entry => entry.hint === 'dumm…3456');
+      if (credential) break;
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    assert.ok(credential);
+    assert.equal((await fetch(`${web}/api/credentials/${credential.hash}`, { method: 'PUT', headers: { ...headers, Origin: web, 'content-type': 'application/json' }, body: JSON.stringify({ alias: '示例' }) })).status, 403);
+    assert.equal((await fetch(`${web}/api/credentials/${credential.hash}`, { method: 'PUT', headers: { ...mutationHeaders, 'content-type': 'application/json' }, body: JSON.stringify({ alias: '示例' }) })).status, 200);
+    const filtered = await (await fetch(`${web}/api/requests?page=1&pageSize=50&credentialHash=${credential.hash}`, { headers })).json() as { total: number; items: Array<{ credentialHash: string }> };
+    assert.equal(filtered.total, 1);
+    assert.equal(filtered.items[0].credentialHash, credential.hash);
+    const retentionHeaders = { ...mutationHeaders, 'content-type': 'application/json' };
+    const retentionConfig = { enabled: true, triggerCount: 2, keepCount: 1 };
+    assert.equal((await fetch(`${web}/api/retention`, { method: 'PUT', headers: retentionHeaders, body: JSON.stringify(retentionConfig) })).status, 200);
+    const seed = new Database(path.join(directory, 'data.db'));
+    const selected = seed.prepare('SELECT id FROM requests ORDER BY timestamp, id LIMIT 1').get() as { id: string };
+    seed.prepare('INSERT INTO tool_calls (request_id, tool_call_id, tool_name, created_at) VALUES (?, ?, ?, ?)')
+      .run(selected.id, 'archive-test-call', 'example', new Date().toISOString());
+    seed.close();
+    const waitForArchive = async () => {
+      for (let i = 0; i < 100; i++) {
+        const state = await (await fetch(`${web}/api/retention/status`, { headers })).json() as { state: string };
+        if (state.state === 'running') return;
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      throw new Error('后台归档未进入运行状态');
+    };
+    // 后台归档启动后，管理查询和新录制必须在归档结束前完成。
+    const interruptedRotation = fetch(`${web}/api/retention/run`, { method: 'POST', headers: retentionHeaders });
+    await waitForArchive();
+    const startAgain = await (await fetch(`${web}/api/retention/start`, { method: 'POST', headers: retentionHeaders })).json() as { started: boolean };
+    assert.equal(startAgain.started, true, '已有任务运行时应立即返回运行状态');
+    const concurrent = await fetch(`${web}/api/requests?page=1&pageSize=10`, { headers });
+    assert.equal(concurrent.status, 200, '后台归档期间应能查询记录');
+    await fetch(`${proxy}/v1/chat/completions`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ messages: [{ role: 'tool', tool_call_id: 'archive-test-call', content: 'backfilled' }] }),
+    });
+    const interrupted = await interruptedRotation;
+    assert.equal(interrupted.status, 500, '工具结果回填时必须拒绝删除');
+    const afterBackfill = new Database(path.join(directory, 'data.db'), { readonly: true });
+    const backfilled = afterBackfill.prepare('SELECT result FROM tool_calls WHERE tool_call_id = ?').get('archive-test-call') as { result: string };
+    afterBackfill.close();
+    assert.equal(backfilled.result, 'backfilled', '归档期间回填的工具结果必须保留');
+
+    const changedRotation = fetch(`${web}/api/retention/run`, { method: 'POST', headers: retentionHeaders });
+    await waitForArchive();
+    // 模拟其他连接更改数据库，归档必须拒绝删除已变化的源数据。
+    const writer = new Database(path.join(directory, 'data.db'));
+    writer.prepare("UPDATE requests SET path = path || '-updated' WHERE id = ?").run(selected.id);
+    writer.close();
+    const changed = await changedRotation;
+    assert.equal(changed.status, 500, '源数据库变化时必须拒绝删除');
+    const check = new Database(path.join(directory, 'data.db'), { readonly: true });
+    const preserved = check.prepare('SELECT path FROM requests WHERE id = ?').get(selected.id) as { path: string } | undefined;
+    check.close();
+    assert.ok(preserved?.path.endsWith('-updated'), '变化后的记录必须保留');
+    const rotationResponse = await fetch(`${web}/api/retention/run`, { method: 'POST', headers: retentionHeaders });
+    assert.equal(rotationResponse.status, 200);
+    const rotation = await rotationResponse.json() as { rotated: boolean; deleted: number; archivedFile: string };
+    assert.equal(rotation.rotated, true);
+    assert.ok(rotation.deleted > 0);
+    assert.match(rotation.archivedFile, /^archive-\d{8}-\d{6}-[a-f0-9]{32}\.parquet$/);
+    const parquet = await fetch(`${web}/api/retention/archives/${rotation.archivedFile}`, { headers });
+    assert.equal(parquet.status, 200);
+    assert.equal(Buffer.from(await parquet.arrayBuffer()).subarray(0, 4).toString(), 'PAR1');
+    assert.equal((await fetch(`${web}/api/retention`, { method: 'PUT', headers: retentionHeaders, body: JSON.stringify({ enabled: true, triggerCount: 100, keepCount: 1 }) })).status, 200);
+    await fetch(`${proxy}/retention-progress-1`);
+    await fetch(`${proxy}/retention-progress-2`);
+    for (let i = 0; i < 50; i++) {
+      const stats = await (await fetch(`${web}/api/stats`, { headers })).json() as { total: number };
+      if (stats.total >= 3) break;
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    const progressPath = path.join(directory, 'retention-progress.json');
+    await writeFile(progressPath, '{"version":1}\n');
+    await restart();
+    const resumed = await (await fetch(`${web}/api/retention/run`, { method: 'POST', headers: retentionHeaders })).json() as { rotated: boolean; total: number };
+    assert.equal(resumed.rotated, true, '重启后应继续此前未完成的轮转');
+    assert.equal(resumed.total, 1);
+    await assert.rejects(access(progressPath), '达到保留量后应清理轮转进度');
     assert.equal((await fetch(`${web}/api/routing`, { method: 'PUT', headers: { ...headers, Origin: web } })).status, 403);
     assert.equal((await fetch(`${web}/api/routing`, { method: 'PUT', headers: { ...mutationHeaders, Origin: proxy, 'Sec-Fetch-Site': 'same-site' } })).status, 403);
     assert.equal((await fetch(`${web}/api/routing`, { method: 'PUT', headers: { ...mutationHeaders, 'content-type': 'application/json' }, body: '{}' })).status, 400);
@@ -107,7 +192,7 @@ async function main(): Promise<void> {
     const events = await fetch(`${web}/api/events`, { headers });
     assert.equal(events.status, 200);
     assert.equal((await fetch(`${web}/api/events`)).status, 401);
-    await mkdir(path.join(directory, 'retention-archive'));
+    await mkdir(path.join(directory, 'retention-archive'), { recursive: true });
     const archiveName = 'archive-20261122-000000.json.gz';
     await writeFile(path.join(directory, 'retention-archive', archiveName), body);
     const archivePath = `/retention/archives/${archiveName}`;
@@ -115,6 +200,35 @@ async function main(): Promise<void> {
     assert.equal(archive.status, 200);
     assert.deepEqual(Buffer.from(await archive.arrayBuffer()), body);
     assert.equal((await fetch(`${web}/api${archivePath}`)).status, 401);
+    for (let i = 0; i < 25; i++) {
+      await writeFile(path.join(directory, 'retention-archive', `archive-20261120-0000${String(i).padStart(2, '0')}.json.gz`), body);
+    }
+    const query = 'page=2&pageSize=10&search=archive-20261120';
+    const archiveList = await (await fetch(`${web}/api/retention?${query}`, { headers })).json() as {
+      archives: Array<{ name: string }>; archivesTotal: number; archivesPage: number;
+    };
+    assert.equal(archiveList.archivesTotal, 25);
+    assert.equal(archiveList.archivesPage, 2);
+    assert.equal(archiveList.archives.length, 10);
+    assert.equal(archiveList.archives[0].name, 'archive-20261120-000014.json.gz');
+    assert.equal((await fetch(`${web}/api/retention?page=0`, { headers })).status, 400);
+    assert.equal((await fetch(`${web}/api/retention?pageSize=101`, { headers })).status, 400);
+    const last = await (await fetch(`${web}/api/retention?page=3&pageSize=10&search=archive-20261120`, { headers })).json() as typeof archiveList;
+    assert.equal(last.archives.length, 5);
+    const deletePath = `${web}/api/retention/archives/${last.archives[0].name}`;
+    assert.equal((await fetch(deletePath, { method: 'DELETE', headers: { Origin: web } })).status, 401);
+    assert.equal((await fetch(deletePath, { method: 'DELETE', headers: { ...headers, Origin: web } })).status, 403);
+    assert.equal((await fetch(`${web}/api/retention/archives/invalid.txt`, { method: 'DELETE', headers: mutationHeaders })).status, 400);
+    assert.equal((await fetch(`${web}/api/retention/archives/${rotation.archivedFile}.pending`, { method: 'DELETE', headers: mutationHeaders })).status, 400);
+    for (const entry of last.archives) {
+      assert.equal((await fetch(`${web}/api/retention/archives/${entry.name}`, { method: 'DELETE', headers: mutationHeaders })).status, 204);
+    }
+    assert.equal((await fetch(deletePath, { method: 'DELETE', headers: mutationHeaders })).status, 404);
+    const remaining = await (await fetch(`${web}/api/retention?page=3&pageSize=10&search=archive-20261120`, { headers })).json() as typeof archiveList;
+    assert.equal(remaining.archivesTotal, 20);
+    assert.equal(remaining.archivesPage, 2, '删除最后一页的全部文件后应返回上一页');
+    assert.equal((await fetch(`${web}/api/retention/archives/${rotation.archivedFile}`, { method: 'DELETE', headers: mutationHeaders })).status, 204);
+    assert.equal((await fetch(`${web}/api/retention/archives/${rotation.archivedFile}`, { headers })).status, 404);
     await events.body?.cancel();
     // 会话在服务重启后继续有效。
     await restart();

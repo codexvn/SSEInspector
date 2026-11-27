@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import Database from 'better-sqlite3';
 import { setConfig } from '../src/config';
 import { ApiEndpoint, ApiType, type RecordedRequest } from '../src/types';
 
@@ -55,7 +56,7 @@ async function main(): Promise<void> {
   const dbPath = join(tempDir, 'test.db');
   setConfig({ upstreamUrl: 'http://upstream.test', port: 0, dbPath });
 
-  const [{ AppDataSource, initDb }, { getAll, getById, getStats, upsertRecord }] = await Promise.all([
+  const [{ AppDataSource, initDb }, { getAll, getById, getStats, upsertRecord, listCredentials, setCredentialAlias }] = await Promise.all([
     import('../src/db'),
     import('../src/store'),
   ]);
@@ -112,6 +113,34 @@ async function main(): Promise<void> {
     }));
     const emptyBody = await getById('pt-empty-str');
     assert.equal(emptyBody?.requestBody, '""');
+
+    // 迁移旧库后仍能按凭据筛选，且关联的压缩原文保持完整。
+    await upsertRecord(passthroughRecord({ id: 'with-key', requestHeaders: { authorization: 'Bearer sample-test-key-123456' }, responseRawBody: Buffer.from([1, 2, 3]), upstreamRequestEncoding: 'zstd', clientResponseEncoding: 'identity' }));
+    await AppDataSource.destroy();
+    const oldDb = new Database(dbPath);
+    oldDb.exec('DROP INDEX idx_requests_credential_ts');
+    oldDb.exec('ALTER TABLE requests DROP COLUMN credential_hash');
+    oldDb.exec('DROP TABLE credential_aliases');
+    oldDb.close();
+    await initDb();
+    const credentials = await listCredentials();
+    assert.equal(credentials.length, 1);
+    assert.equal(credentials[0].hint, 'samp…3456');
+    assert.match(credentials[0].hash, /^[a-f0-9]{64}$/);
+    assert.ok(!JSON.stringify(credentials).includes('sample-test-key-123456'));
+    const filtered = await getAll(1, 10, 'passthrough', undefined, credentials[0].hash);
+    assert.ok(!Array.isArray(filtered));
+    assert.deepEqual(filtered.items.map(item => item.id), ['with-key']);
+    assert.equal(filtered.items[0].credentialHash, credentials[0].hash);
+    const migratedDetail = await getById('with-key');
+    assert.equal(migratedDetail?.upstreamRequestEncoding, 'zstd');
+    assert.equal(migratedDetail?.clientResponseEncoding, 'identity');
+    const raw = await AppDataSource.query('SELECT body FROM raw_responses WHERE request_id = ?', ['with-key']);
+    assert.deepEqual(raw[0].body, Buffer.from([1, 2, 3]));
+    await setCredentialAlias(credentials[0].hash, '测试别名');
+    assert.equal((await listCredentials())[0].alias, '测试别名');
+    await setCredentialAlias(credentials[0].hash, '');
+    assert.equal((await listCredentials())[0].alias, '');
   } finally {
     if (AppDataSource.isInitialized) await AppDataSource.destroy();
     rmSync(tempDir, { recursive: true, force: true });

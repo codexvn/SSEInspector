@@ -56,6 +56,9 @@ flowchart TB
         RWORKER --> DERIVE --> STORE --> DB
     end
 
+    ARCHIVE["归档 Worker<br/>archive-worker.ts + parquet-archive.ts<br/>Parquet 写入、压缩和校验"]
+    RWORKER <-->|"按请求分批读取与归档结果"| ARCHIVE
+
     RCLIENT -->|"postMessage（chunk buffer transfer 零拷贝）"| RWORKER
     RWORKER -->|"ack（背压确认）· rpc.result · ui.event"| RCLIENT
 
@@ -114,9 +117,9 @@ HTTP 流量场景共用同一条 `forward()` 管线，差异只在入口判定�
 
 ### 压缩响应与可选转发解压
 
-Worker 按响应的 `Content-Encoding` 增量解压 gzip、deflate、br 和运行时支持的 zstd，按编码相反的顺序处理多层编码。解压结果用于展示和协议解析，线上压缩字节写入独立的 `raw_responses` 表，并与请求记录一起事务提交；轮转归档分块读取并编码这些字节，删除记录时由外键级联删除。解压不设置总量限制，展示和协议解析仍需在内存中保存解压后的内容；压缩数据损坏时保留已收到的原始字节并标记解压错误。
+Worker 按响应的 `Content-Encoding` 增量解压 gzip、deflate、br 和运行时支持的 zstd，按编码相反的顺序处理多层编码。解压结果用于展示和协议解析，线上压缩字节写入独立的 `raw_responses` 表，并与请求记录一起事务提交；轮转归档逐条读取这些字节，删除记录时由外键级联删除。解压不设置总量限制，展示和协议解析仍需在内存中保存解压后的内容；压缩数据损坏时保留已收到的原始字节并标记解压错误。
 
-默认上游和各条分流规则分别维护「gzip」设置，保存在 `routing.json` 中，默认关闭并在设置页保存后即时生效；CLI 覆盖默认上游地址时，默认上游的压缩设置仍然生效。启用后，仅当客户端未指定 `Accept-Encoding` 时，代理对符合条件的请求向上游声明支持 gzip；上游可以选择不压缩。代理在转发前使用流式管道解压，并移除不再适用的内容长度与校验头；录制仍使用上游原始字节。客户端已指定内容协商、范围请求、条件请求、HEAD 和客户端禁止转换的请求不修改内容协商；上游禁止转换或返回无法解压的编码时，代理返回 502。响应会按 `Accept-Encoding` 区分缓存。
+默认上游和各条分流规则分别维护压缩设置，保存在 `routing.json` 中，默认关闭并在设置页保存后即时生效；CLI 覆盖默认上游地址时，默认上游的压缩设置仍然生效。客户端未指定 `Accept-Encoding` 时，代理可以向上游声明多种支持的编码；上游可以选择不压缩。代理可按设置解压或直接返回压缩响应；转换时移除不再适用的内容长度与校验头，录制仍使用上游原始字节。范围请求、条件请求、HEAD 和客户端禁止转换的请求不修改内容协商；必须解压但上游禁止转换或返回无法解压的编码时，代理返回 502。多层 `Content-Encoding` 按编码的相反顺序逐层解压。代理承诺直接返回压缩内容时，如果客户端明确拒绝未压缩内容，又不接受上游所用和代理可用的任何编码，代理返回 406 并在录制中记录 406；协商后解压的模式不做这项拦截。新建上游默认与上游协商 gzip、br 和 zstd，读取没有压缩字段的旧配置时仍按原行为还原。转换后的响应会按 `Accept-Encoding` 区分缓存。
 
 ### OpenAI 协议流量
 
@@ -150,15 +153,23 @@ WebSocket 升级请求（`GET /v1/responses` 携带 `Upgrade: websocket` 头）�
 
 启动时校验：生效默认上游与启用中的规则同时为空时，启动阶段即退出进程。上游地址必须使用 http(s) 协议，允许携带路径前缀（规则命中时与剥离前缀后的路径拼接，默认上游与完整请求路径拼接，与历史 `--upstream` 的拼接语义一致），不得携带 query、hash 或凭证；CLI 传入值与规则中的上游按同一规格校验，CLI 值非法时在启动阶段即终止进程。WebSocket 升级与 HTTP 同语义：分流解析先于路径注册表（带前缀的 `/easytier/v1/responses` 剥离后按 `/v1/responses` 命中注册表的 `wsRoutePattern`），发往上游的路径同样剥离前缀，录制记录保留客户端原始路径。
 
-设置页（`SettingsView`，入口在列表页顶栏）提供默认上游编辑、规则的增删改、上移下移排序与启用停用开关，保存失败的校验错误以中文清单展示。路由配置不属于录制数据，不经 Recorder Worker 与数据库，主线程只在启动与保存两个时机对 `routing.json` 做一次同步读写，数据面每请求只读内存快照（不触碰「代理主线程不访问数据库」红线）。
+设置页（`SettingsView`）按上游与路由、凭据别名、数据与归档分组。路由分组提供默认上游编辑、规则的增删改、上移下移排序与启用停用开关；各规则的压缩选项可以展开编辑。分类切换保留未保存的草稿，离开设置页时提示未保存的修改，保存失败的校验错误以中文清单展示。路由配置不属于录制数据，不经 Recorder Worker 与数据库，主线程只在启动与保存两个时机对 `routing.json` 做一次同步读写，数据面每请求只读内存快照（不触碰「代理主线程不访问数据库」红线）。
 
 ### 数据轮转
 
-录制数据按数据量轮转：记录总数超过「触发阈值」时，分批归档并删除最老的记录，删除前先把这部分记录（原始列全字段）与关联 tool_calls 导出为数据库同目录 `retention-archive/` 下的 `archive-<时间戳>.json.gz` gzip 压缩归档文件（请求响应体以文本为主，压缩后体积显著缩小），设置页可下载（文件名白名单校验以防路径穿越，仅接受 `.json.gz`）。单次轮转最多处理 500 条，后续探查会重新判断触发阈值，因此记录总数降到触发阈值以下后可能仍高于保留量，归档经流式 gzip 逐行写出避免单串内存峰值；两个阈值设有上界（100 万）作为误配防线；tool_calls 依赖数据库外键级联随主记录删除。主线程每 60 秒经 Worker RPC 探查一次记录总数是否超过触发阈值（未启用时每次仅一次 count 查询），设置页也可手动立即执行；导出与删除等全部数据操作在 Recorder Worker 的 `retention.run` RPC 内完成，Worker 串行消息链保证删除与录制互斥。配置存于数据库同目录的 `retention.json`（与 routing.json 同模式：校验 → 原子写 → 内存快照），主线程负责保存，Worker 每次执行前强制重读文件，保证两端一致；未启用时不执行清理（设置页以黄条提示该状态），启用时触发阈值与保留量必填，且保留量必须小于触发阈值；设置页首次启用且未填写时预填触发阈值 10000 和保留量 5000（按本机历史数据库平均每条约 1 MiB 估算，分别对应约 10 GiB 和 5 GiB）。归档文件的自动清理与 VACUUM 磁盘回收为后续版本的非目标。
+录制数据按数据量轮转：记录总数超过「触发阈值」时，单次最多选取 5,000 条已结束的最老请求，连同工具调用与压缩响应原文写入数据库同目录 `retention-archive/` 下的 Parquet 文件。每批原始数据使用 2 GiB 软上限，达到上限时在请求边界结束，单条超过上限的请求仍完整写入；Parquet 内部使用 zstd 压缩。文件名包含时间戳和随机标识，已存在的 `.json.gz` 文件仍可列出和下载。归档文件通过回读和全字段聚合校验后原子发布，数据库再以事务分批删除已归档记录；校验或写入失败时不删除记录。`tool_calls` 和 `raw_responses` 依赖外键级联删除。
+
+一个 Parquet 文件包含两类行：`record_type = 'request'` 的行保存 `requests` 全部原始列和可选的 `raw_response` 二进制数据；`record_type = 'tool_call'` 的行保存工具调用，`request_id` 将两类行关联起来。工具调用原表的 `id`、`arguments`、`result` 和 `created_at` 分别写入 `tool_record_id`、`tool_arguments`、`tool_result` 和 `tool_created_at`。ID 列启用 Bloom Filter，并在归档完成后检查实际生成情况。DuckDB 默认只能为标量列写入 Bloom Filter，因此工具调用使用独立的标量行。读取多个文件时应使用 `union_by_name = true`，以兼容未来新增的请求列。
+
+主线程每 60 秒通过 Recorder Worker 探查是否需要轮转，也可在设置页手动执行。Recorder Worker 按请求分批读取数据，独立的归档 Worker 负责 DuckDB 写入、压缩与回读校验；录制和查询消息可以在读取间隙继续处理，设置页展示最近一次归档任务的状态。同一时间只运行一个归档任务。Recorder Worker 使用临时触发器跟踪候选记录的变更，并检查其他数据库连接的写入；删除事务取得写锁后重新核对，发现变化时保留源数据并等待下次重试。
+
+DuckDB 使用系统临时目录中的磁盘数据库暂存，内存上限按主机内存设置为 512 MiB 至 8 GiB；单条请求正文和原始响应仍需读入内存。首次超过触发阈值时会创建 `retention-progress.json`，后续探查和进程重启均继续分批处理，直到达到保留量或用户关闭轮转。归档文件发布后、数据库事务提交前若发生中断，可能留下重复归档，但原始记录会保留。自动清理已发布归档和 SQLite VACUUM 不属于轮转功能。
+
+设置页支持按文件名搜索归档，并按每页 20 个文件分页显示。用户可以下载或删除单个已发布的归档文件；删除前页面会要求确认，删除操作与归档发布和数据库删除串行执行，避免在归档提交过程中移除文件。文件名校验同时适用于旧 gzip 归档和 Parquet 归档。
 
 ### 压缩请求体
 
-请求体转发不感知压缩：`/api` 以外的路由不挂任何 body 消费型中间件，tee 复制的是原始压缩字节，转发语义不受影响（这也是代理路由绕开 `express.json` 的原因——body-parser 会消费并破坏压缩体，且对 zstd 等编码抛错）。请求体压缩只在观察面解开：请求头 `content-encoding` 随 capture metadata 进入 Worker，`body-decode.ts` 按 identity / gzip / deflate / br / zstd 解压后再 `JSON.parse`；解码失败只记录 error 不抛出，绝不影响代理透传。
+`/api` 以外的路由不挂任何消费请求体的中间件：body-parser 会消费并破坏压缩体，且可能拒绝 zstd。客户端请求先经 tee 复制原始字节，再按配置决定是否对未压缩正文进行流式压缩；请求头 `content-encoding` 随 capture metadata 进入 Worker，`body-decode.ts` 按 identity / gzip / deflate / br / zstd 解压后再 `JSON.parse`。观察面的解码失败只记录错误，不影响代理转发。
 
 ### 时间与耗时记录
 
@@ -170,7 +181,9 @@ WebSocket 升级请求（`GET /v1/responses` 携带 `Upgrade: websocket` 头）�
 
 ### 主进程：代理数据面
 
-`proxy.ts` 的 `forward()` 是唯一转发入口，`handleProxy` 与 `handlePassthrough` 只差一个 `EndpointDefinition` 参数——注册表命中与未命中共用同一条 capture 管线，均生成 UUID 并录制。默认由 httpxy 管理转发与连接；启用上游压缩且客户端不支持 gzip 时，响应交由流式解压管道转发。共同参数为 `changeOrigin: true`、`xfwd: false`；数据面不引入手写 `http.request` 或 `res.write` 循环。客户端先关闭时由 httpxy 终止上游连接，只记录 `downstream_closed`；上游异常才输出转发失败日志。
+`proxy.ts` 的 `forward()` 是唯一转发入口，`handleProxy` 与 `handlePassthrough` 只差一个 `EndpointDefinition` 参数——注册表命中与未命中共用同一条 capture 管线，均生成 UUID 并录制。默认由 httpxy 管理转发与连接；请求和响应需要转换编码时使用流式压缩或解压管道，录制仍保留转换前的请求字节与上游原始响应。共同参数为 `changeOrigin: true`、`xfwd: false`；数据面不引入手写 `http.request` 或 `res.write` 循环。客户端先关闭时由 httpxy 终止上游连接，只记录 `downstream_closed`；上游异常才输出转发失败日志。
+
+压缩选项分别作用于默认上游和分流规则，支持 gzip、deflate、br 与运行时提供的 zstd。客户端已声明 `Accept-Encoding` 时保留原值；未声明时可向上游协商所选算法，并配置解压后返回或直接返回压缩数据。上游返回未压缩数据时，可按客户端声明选择压缩算法，默认关闭。请求已携带内容编码时原样透传，未压缩请求可配置为向上游压缩；包含禁止转换声明或正文校验信息的请求会被拒绝。详情页展示两段连接的实际编码，历史记录缺少实际编码时显示未知。
 
 ### 主进程：内部 API 与前端托管
 
@@ -182,7 +195,7 @@ WebSocket 升级请求（`GET /v1/responses` 携带 `Upgrade: websocket` 头）�
 
 ### 存储：不做迁移的检查记录库
 
-TypeORM 以 `synchronize: true` 同步 schema，不维护 migration；实体不兼容变更时删除旧 DB 重建。`requests` 表含必填 `api_type` 与 `api_endpoint` 列，读路径以这两列为准，path 只用于展示与搜索；记录身份经 `resolveRecordIdentity` 单一入口校验（透传要求两列同时为 `passthrough`，AI 校验 path 与 endpoint 一致）。慢 SQL（超过 200ms）只输出耗时与 SQL 文本，不输出参数与结果。
+TypeORM 以 `synchronize: true` 同步 schema，不维护 migration；实体不兼容变更时删除旧 DB 重建。`requests` 表含必填 `api_type` 与 `api_endpoint` 列，读路径以这两列为准，path 只用于展示与搜索；记录身份经 `resolveRecordIdentity` 单一入口校验（透传要求两列同时为 `passthrough`，AI 校验 path 与 endpoint 一致）。请求凭据的 SHA-256 写入 `credential_hash`，已有记录在 Worker 初始化时分批补齐；`credential_aliases` 表保存哈希与别名，密钥简写由已有请求头生成。SQLite 更新大正文所在行会产生大量磁盘写入，因此大数据库首次启动可能需要较长时间。列表经 Worker 按完整哈希筛选，筛选项支持按密钥简写、哈希和别名查找。慢 SQL（超过 200ms）只输出耗时与 SQL 文本，不输出参数与结果。
 
 ### 前端：展示面
 
@@ -199,6 +212,9 @@ TypeORM 以 `synchronize: true` 同步 schema，不维护 migration；实体不�
 | `bin/sse-inspector.js` + `bin/parse-args.js` | CLI 入口（CJS）：参数解析、config 填充、dev（tsx 源码）/ prod（dist 产物）分流 |
 | `backend/src/index.ts` | Express 装配：内部 API、代理路由、静态资源、SSE 事件流、5 秒关停编排 |
 | `backend/src/proxy.ts` | 数据面转发与字节 tee，`forward()` 唯一转发入口 |
+| `backend/src/proxy-headers.ts` | HTTP 与 WebSocket 代理共用的请求头过滤和会话标识提取 |
+| `backend/src/proxy-compression.ts` | 请求和响应的流式编码、解码与客户端编码选择 |
+| `backend/src/credential-hash.ts` + `entity/CredentialAlias.ts` | 凭据哈希与简写的计算，以及哈希与别名的持久化模型 |
 | `backend/src/routing.ts` | 多上游分流：前缀规则与默认上游解析、校验、routing.json 持久化 |
 | `backend/src/retention.ts` | 数据轮转：retention.json 配置读写与校验、轮转判定纯函数 |
 | `backend/src/ws-proxy.ts` | WebSocket 升级接管：httpxy `proxyUpgrade` 桥接、入口剥离压缩扩展、双向字节 tee |
@@ -218,7 +234,9 @@ TypeORM 以 `synchronize: true` 同步 schema，不维护 migration；实体不�
 | `backend/src/recorder/ui-event-buffer.ts` | `/api/events` 连接级背压缓冲 |
 | `backend/src/recorder/protocol.ts` | 主线程与 Worker 的强类型消息协议 |
 | `backend/src/recorder/worker.ts` | 观察面主体：解码、合并、usage、工具配对、持久化 |
+| `backend/src/recorder/archive-worker.ts` | 后台归档线程：向录制线程请求数据并执行 Parquet 写入与校验 |
 | `backend/src/recorder/response-decoder.ts` | 压缩响应的增量解压、编码顺序与解压上限 |
+| `backend/src/recorder/parquet-archive.ts` | DuckDB 暂存、Parquet 写入、ID Bloom Filter 与回读校验 |
 | `backend/src/entity/RawResponse.ts` | 压缩响应原始字节及其与请求记录的关联 |
 | `backend/src/sse-parser.ts` | SSE 底层解析（raw 文本 → `SSEChunk[]`，无业务语义） |
 | `backend/src/sse-merger.ts` + `stream-accumulators/` | 按 endpoint 分派的流式合并门面与三个 accumulator |
@@ -230,6 +248,7 @@ TypeORM 以 `synchronize: true` 同步 schema，不维护 migration；实体不�
 | `frontend/src/views/` | `ListView`（列表筛选统计）、`DetailView`（详情分叉视图）与 `SettingsView`（多上游分流设置） |
 | `frontend/src/components/` | 消息卡片族（user / assistant / thinking / tool call 等）、`MessageFlow`、`BodyInspector`（正文多查看器）、`MarkdownRender`（共享 Markdown/图表渲染）、`StreamLive`、`TokenSpeed`、`TimingWaterfall`（F12 风格耗时分解）、`HeadersViewer`、`DiffViewer` 等 |
 | `frontend/src/stores/requests.ts` + `api/index.ts` | Pinia 状态与 `/api` 客户端（含 EventSource 实时更新） |
+| `frontend/src/components/CompressionSettings.vue` | 默认上游与分流规则共用的压缩设置 |
 | `frontend/src/response-flow.ts` 等 | 前端纯函数：响应卡片 descriptor、body 展示、token 速度、耗时分解（`format-timing.ts`）、上下文组成 |
 | `frontend/src/workers/request-analysis.worker.ts` | 请求体上下文组成分析（避免主线程解析大 body） |
 | `frontend/src/workers/diff-input.worker.ts` | 格式化会话差异对比的两侧文本，保留无法解析为 JSON 的原文 |
@@ -238,7 +257,8 @@ TypeORM 以 `synchronize: true` 同步 schema，不维护 migration；实体不�
 
 | 路由 | Worker RPC | 用途 |
 |------|------------|------|
-| `GET /api/requests` | `requests.list` | 分页列表；`filter`（all / openai / anthropic / passthrough / streaming / error）与 `sessionId` 会话过滤正交组合 |
+| `GET /api/requests` | `requests.list` | 分页列表；类别、`sessionId` 与 `credentialHash` 筛选条件组合 |
+| `GET /api/credentials` · `PUT /api/credentials/:hash` | `credentials.list` / `credentials.setAlias` | 查询凭据简写和别名，或保存、删除别名 |
 | `GET /api/requests/:id` | `requests.detail` | 单条记录详情（headers、raw body、合并结果） |
 | `GET /api/requests/:id/prev` · `/next` | `requests.prev` / `requests.next` | 同一会话内的相邻记录 |
 | `GET /api/requests/:id/neighbors` | `requests.neighbors` | 相邻记录摘要 |
@@ -247,10 +267,13 @@ TypeORM 以 `synchronize: true` 同步 schema，不维护 migration；实体不�
 | `GET /api/tool-calls` | `tools.list` / `tools.pair` | 按 requestId 列出工具调用，或按 `toolName` + `toolCallId` 配对结果 |
 | `GET /api/routing` | ——（主线程 `routing.ts`） | 读取分流配置状态（CLI 上游、持久化默认上游、生效默认上游与规则列表） |
 | `PUT /api/routing` | ——（主线程 `routing.ts`） | 整文档替换分流配置；校验失败返回 400 与中文错误清单，成功即时生效 |
-| `GET /api/retention` | `requests.stats` + `retention.archives`（配置读取走主线程） | 读取轮转配置、当前记录总数与归档文件列表 |
+| `GET /api/retention` | `requests.stats` + `retention.archives`（配置读取走主线程） | 读取轮转配置、当前记录总数与按文件名筛选的分页归档列表 |
 | `PUT /api/retention` | ——（主线程 `retention.ts`） | 保存轮转配置（retention.json 原子写）；启用时触发阈值与保留量必填，Worker 每次执行前强制重读文件 |
 | `POST /api/retention/run` | `retention.run` | 手动立即轮转：超限时先导出归档再删除最老记录 |
+| `POST /api/retention/start` | `retention.start` | 启动或复用后台归档任务，立即返回任务是否已启动 |
+| `GET /api/retention/status` | `retention.status` | 查询当前进程中最近一次归档任务的状态和结果 |
 | `GET /api/retention/archives/:name` | ——（主线程文件 IO） | 下载归档文件（文件名白名单校验防路径穿越） |
+| `DELETE /api/retention/archives/:name` | `retention.delete` | 删除单个已发布归档，并与归档提交操作串行执行 |
 | `GET /api/auth/status` | —— | 查询网页密码是否启用及当前会话是否有效 |
 | `GET /api/server-info` | —— | 查询代理监听端口，供管理页面展示接入提示 |
 | `POST /api/auth/login` | —— | 创建管理会话 |

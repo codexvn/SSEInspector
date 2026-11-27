@@ -80,9 +80,10 @@ export function beginCaptureResponse(
   status: number,
   headers: Record<string, string>,
   streaming: boolean,
+  clientEncoding?: string,
 ): void {
   if (!activeCaptures.has(id)) return;
-  enqueueControlAt(at => postQueued({ type: 'capture.response_start', id, status, headers, streaming, at }));
+  enqueueControlAt(at => postQueued({ type: 'capture.response_start', id, status, headers, streaming, at, clientEncoding }));
 }
 
 export function captureResponseChunk(id: string, chunk: Uint8Array): void {

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { onMounted, onUnmounted, ref } from 'vue'
+import { useRoute } from 'vue-router'
 import { authFetch, setSession } from './auth'
 
 const ready = ref(false)
@@ -9,6 +10,7 @@ const password = ref('')
 const remember = ref(true)
 const errorMessage = ref('')
 const busy = ref(false)
+const route = useRoute()
 const insecureTransport = window.location.protocol === 'http:' && !['localhost', '127.0.0.1', '[::1]'].includes(window.location.hostname)
 
 function sessionExpired(): void {
@@ -57,11 +59,25 @@ async function login(): Promise<void> {
 
 <template>
   <template v-if="ready && authenticated">
+    <header class="app-header">
+      <div class="app-header-inner">
+        <router-link class="brand" :to="{ name: 'list' }" aria-label="SSEInspector 首页">
+          <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+          <span>SSE<span class="brand-light">Inspector</span></span>
+        </router-link>
+        <nav class="app-nav" aria-label="主导航">
+          <router-link :class="{ selected: route.name === 'list' || route.name === 'detail' }" :to="{ name: 'list' }">请求记录</router-link>
+          <router-link :class="{ selected: route.name === 'settings' }" :to="{ name: 'settings' }">设置</router-link>
+        </nav>
+        <span class="app-product-label">API 流量观察</span>
+      </div>
+    </header>
     <router-view />
   </template>
   <main v-else-if="ready" class="login-page">
     <form v-if="authEnabled" class="login-card" @submit.prevent="login">
-      <h1>SSEInspector</h1>
+      <div class="login-brand"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span><span>SSEInspector</span></div>
+      <div><h1>登录管理页面</h1><p class="login-description">输入管理密码，继续查看请求和配置。</p></div>
       <label for="web-password">管理密码</label>
       <input id="web-password" v-model="password" type="password" autocomplete="current-password" autofocus required>
       <label class="remember-row"><input v-model="remember" type="checkbox"> 记住登录</label>
@@ -75,23 +91,23 @@ async function login(): Promise<void> {
 
 <style>
 :root {
-  --bg: #f0f2f5;
+  --bg: #f4f6f8;
   --bg-card: #ffffff;
-  --bg-inset: #f8f9fb;
-  --text-primary: #1f2937;
-  --text-secondary: #6b7280;
-  --text-muted: #9ca3af;
-  --accent: #6366f1;
-  --accent-hover: #4f46e5;
-  --success: #10b981;
+  --bg-inset: #f7f9fa;
+  --text-primary: #172431;
+  --text-secondary: #5c6d7c;
+  --text-muted: #82909b;
+  --accent: #087f6a;
+  --accent-hover: #066b59;
+  --success: #078466;
   --warning: #f59e0b;
   --error: #ef4444;
-  --border: #e5e7eb;
+  --border: #e1e8eb;
   --shadow-sm: 0 1px 2px rgba(0,0,0,.05);
   --shadow: 0 1px 3px rgba(0,0,0,.08), 0 1px 2px rgba(0,0,0,.06);
   --shadow-lg: 0 4px 6px rgba(0,0,0,.05), 0 2px 4px rgba(0,0,0,.04);
-  --radius: 8px;
-  --radius-sm: 6px;
+  --radius: 12px;
+  --radius-sm: 8px;
   --font-mono: 'JetBrains Mono', 'Fira Code', 'Cascadia Code', 'Consolas', monospace;
   --font-sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
 }
@@ -107,9 +123,27 @@ body {
   min-height: 100vh;
 }
 
-.login-page { min-height: 100vh; display: grid; place-items: center; }
-.login-card { width: min(360px, 90vw); display: grid; gap: 14px; padding: 28px; background: var(--bg-card); border-radius: var(--radius); box-shadow: var(--shadow-lg); }
-.login-card h1 { font-size: 1.4rem; }
+button, input, select { font: inherit; }
+button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.app-header { background: #fff; border-bottom: 1px solid var(--border); }
+.app-header-inner { width: min(100% - 64px, 1600px); min-height: 66px; margin: auto; display: flex; align-items: center; gap: 44px; }
+.brand { display: inline-flex; align-items: center; gap: 11px; color: #142d2b; text-decoration: none; font-size: 17px; font-weight: 750; letter-spacing: -.035em; white-space: nowrap; }
+.brand-light { font-weight: 500; }
+.brand-mark { width: 29px; height: 29px; border-radius: 9px; background: #087f6a; display: flex; align-items: center; justify-content: center; gap: 3px; }
+.brand-mark i { display: block; width: 3px; border-radius: 2px; background: #c9f5e8; height: 9px; }
+.brand-mark i:nth-child(2) { height: 17px; }
+.brand-mark i:nth-child(3) { height: 12px; }
+.app-nav { display: flex; align-self: stretch; gap: 30px; }
+.app-nav a { display: flex; align-items: center; color: var(--text-secondary); text-decoration: none; font-weight: 600; border-bottom: 2px solid transparent; }
+.app-nav a.selected { color: var(--accent); border-color: var(--accent); }
+.app-product-label { margin-left: auto; color: var(--text-muted); font-size: 12px; }
+@media (max-width: 640px) { .app-header-inner { width: calc(100% - 32px); gap: 24px; } .app-nav { gap: 16px; } .app-product-label { display: none; } }
+
+.login-page { min-height: 100vh; display: grid; place-items: center; padding: 24px; }
+.login-card { width: min(400px, 100%); display: grid; gap: 16px; padding: 32px; background: var(--bg-card); border: 1px solid var(--border); border-radius: 14px; box-shadow: 0 18px 55px #1c38320c; }
+.login-brand { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; font-weight: 750; color: #142d2b; }
+.login-card h1 { font-size: 1.35rem; letter-spacing: -.03em; }
+.login-description { margin-top: 6px; color: var(--text-secondary); font-size: 13px; }
 .login-card input { width: 100%; padding: 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
 .login-card .remember-row { display: flex; align-items: center; gap: 6px; }
 .login-card .remember-row input { width: auto; }
@@ -130,7 +164,7 @@ body {
 .badge-ok { background: #d1fae5; color: #065f46; }
 .badge-err { background: #fee2e2; color: #991b1b; }
 .badge-warn { background: #fef3c7; color: #92400e; }
-.badge-streaming { background: #e0e7ff; color: #3730a3; animation: pulse 1.5s ease-in-out infinite; }
+.badge-streaming { background: #e1f4ee; color: #087f6a; animation: pulse 1.5s ease-in-out infinite; }
 .badge-openai { background: #e8f5e9; color: #2e7d32; }
 .badge-anthropic { background: #fce4ec; color: #c62828; }
 .badge-passthrough {
@@ -154,7 +188,7 @@ body {
   font-size: 0.82rem;
   font-family: var(--font-mono);
 }
-.kv-model { background: #e0e7ff; color: #3730a3; border: 1px solid #c7d2fe; }
+.kv-model { background: #e1f4ee; color: #087f6a; border: 1px solid #bde6d8; }
 .kv-finish { background: #d1fae5; color: #065f46; border: 1px solid #a7f3d0; }
 .kv-finish-stop { background: #d1fae5; color: #065f46; border-color: #a7f3d0; }
 .kv-finish-length { background: #fee2e2; color: #991b1b; border-color: #fecaca; }

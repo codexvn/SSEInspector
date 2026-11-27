@@ -1,7 +1,9 @@
-import { parentPort, workerData } from 'worker_threads';
+import { parentPort, workerData, Worker } from 'worker_threads';
 import { TextDecoder } from 'util';
 import fs from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
+import { randomUUID } from 'node:crypto';
 import { ResponseDecoder } from './response-decoder';
 import { config, setConfig } from '../config';
 import { isPassthroughEndpoint } from '../record-identity';
@@ -23,6 +25,7 @@ interface CaptureState {
   requestDecodeError?: string;
   requestEnded: boolean;
   responseHeaders?: Record<string, string>;
+  clientResponseEncoding?: string;
   responseStatus?: number;
   streaming: boolean;
   record?: RecordedRequest;
@@ -60,6 +63,8 @@ const wsConnections = new Map<string, WsConnectionCapture>();
 const activeUiStates = new Map<string, RecordedRequest['state']>();
 let shuttingDown = false;
 let messageChain = Promise.resolve();
+let activeArchive: { worker: Worker; waiters: number[]; stagedPath: string; tempDir: string; finalPath: string; fileName: string; keepCount: number; progressPath: string; dataVersion: number; finished: boolean } | null = null;
+let archiveStatus: { state: 'idle' | 'running' | 'completed' | 'failed'; deleted?: number; archivedFile?: string; total?: number; error?: string } = { state: 'idle' };
 
 void initialize().catch(error => {
   const detail = formatErrorChain(error);
@@ -103,6 +108,132 @@ function enqueueMessage(message: MainToRecorderMessage): void {
       send({ type: 'fatal', error: detail });
       process.exit(1);
     });
+}
+
+/** 归档查询与录制消息共用串行队列，但不等待后台压缩和文件校验。 */
+function enqueueArchiveTask(task: () => Promise<void>): void {
+  messageChain = messageChain.then(task).catch(error => {
+    logger.error({ err: serializeError(error) }, 'background archive coordination failed');
+  if (activeArchive) failArchive(activeArchive, error);
+  });
+}
+
+async function clearArchiveTracking(): Promise<void> {
+  const { AppDataSource } = require('../db') as typeof import('../db');
+  for (const table of ['requests', 'tool_calls', 'raw_responses']) {
+    for (const operation of ['insert', 'update', 'delete']) {
+      await AppDataSource.query(`DROP TRIGGER IF EXISTS temp.archive_${table}_${operation}`);
+    }
+  }
+  await AppDataSource.query('DROP TABLE IF EXISTS temp.archive_selected');
+  await AppDataSource.query('DROP TABLE IF EXISTS temp.archive_dirty');
+}
+
+/** 临时触发器只追踪本批候选记录，覆盖请求和关联表的所有写入路径。 */
+async function trackArchiveChanges(ids: string[]): Promise<void> {
+  const { AppDataSource } = require('../db') as typeof import('../db');
+  await clearArchiveTracking();
+  await AppDataSource.query('CREATE TEMP TABLE archive_selected (id TEXT PRIMARY KEY)');
+  await AppDataSource.query('CREATE TEMP TABLE archive_dirty (id TEXT PRIMARY KEY)');
+  for (let offset = 0; offset < ids.length; offset += 400) {
+    const batch = ids.slice(offset, offset + 400);
+    await AppDataSource.query(`INSERT INTO archive_selected VALUES ${batch.map(() => '(?)').join(', ')}`, batch);
+  }
+  for (const table of ['requests', 'tool_calls', 'raw_responses']) {
+    const column = table === 'requests' ? 'id' : 'request_id';
+    for (const operation of ['insert', 'update', 'delete']) {
+      const sides = operation === 'insert' ? ['NEW'] : operation === 'delete' ? ['OLD'] : ['OLD', 'NEW'];
+      const statements = sides.map(side => `INSERT OR IGNORE INTO archive_dirty SELECT ${side}.${column} WHERE EXISTS (SELECT 1 FROM archive_selected WHERE id = ${side}.${column});`).join(' ');
+      await AppDataSource.query(`CREATE TEMP TRIGGER archive_${table}_${operation} AFTER ${operation.toUpperCase()} ON main.${table} BEGIN ${statements} END`);
+    }
+  }
+}
+
+function failArchive(job: NonNullable<typeof activeArchive>, error: unknown): void {
+  if (job.finished) return;
+  job.finished = true;
+  archiveStatus = { state: 'failed', error: formatErrorChain(error) };
+  logger.error({ err: serializeError(error) }, 'background archive failed');
+  enqueueArchiveTask(async () => {
+    try { await clearArchiveTracking(); } catch (cleanupError) { logger.error({ err: serializeError(cleanupError) }, 'archive tracking cleanup failed'); }
+    for (const file of [job.stagedPath, `${job.stagedPath}.tmp`]) {
+      try { fs.rmSync(file, { force: true }); } catch (cleanupError) { logger.error({ err: serializeError(cleanupError) }, 'archive staging cleanup failed'); }
+    }
+    try { removeArchiveTempDir(job.tempDir); } catch (cleanupError) { logger.error({ err: serializeError(cleanupError) }, 'archive temporary directory cleanup failed'); }
+    if (activeArchive === job) activeArchive = null;
+    for (const correlationId of job.waiters) send({ type: 'rpc.result', correlationId, ok: false, error: formatErrorChain(error) });
+  });
+}
+
+function removeArchiveTempDir(directory: string): void {
+  if (!fs.existsSync(directory)) return;
+  const root = fs.realpathSync(os.tmpdir());
+  const resolved = fs.realpathSync(directory);
+  if (path.dirname(resolved) !== root || !path.basename(resolved).startsWith('sseinspector-parquet-')) throw new Error('归档临时目录不在预期位置');
+  fs.rmSync(resolved, { recursive: true, force: true });
+}
+
+function startArchiveWorker(filePath: string, ids: string[], conf: { triggerCount: number; keepCount: number }, progressPath: string, dataVersion: number, correlationId?: number): void {
+  const dev = __filename.endsWith('.ts');
+  const rootDir = dev ? path.resolve(__dirname, '..', '..', '..') : path.resolve(__dirname, '..', '..');
+  const stagedPath = `${filePath}.pending`;
+  const tempDir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'sseinspector-parquet-'));
+  let worker: Worker;
+  try {
+    worker = new Worker(path.join(rootDir, 'bin', 'recorder-worker.js'), {
+      workerData: { dev, rootDir, archive: true, filePath: stagedPath, tempDir, ids, config: conf },
+    });
+  } catch (error) {
+    removeArchiveTempDir(tempDir);
+    throw error;
+  }
+  const job = { worker, waiters: correlationId === undefined ? [] : [correlationId], stagedPath, tempDir, finalPath: filePath, fileName: path.basename(filePath), keepCount: conf.keepCount, progressPath, dataVersion, finished: false };
+  activeArchive = job;
+  archiveStatus = { state: 'running' };
+  let reported = false;
+  worker.on('message', (message: { type: string; id?: number; sql?: string; parameters?: unknown[]; ids?: string[]; error?: string }) => {
+    if (job.finished || shuttingDown) return;
+    if (message.type === 'query') {
+      enqueueArchiveTask(async () => {
+        if (job.finished || shuttingDown) return;
+        try {
+          const { AppDataSource } = require('../db') as typeof import('../db');
+          const rows = await AppDataSource.query(message.sql!, message.parameters);
+          worker.postMessage({ id: message.id, rows });
+        } catch (error) {
+          logger.error({ err: serializeError(error) }, 'archive source query failed');
+          worker.postMessage({ id: message.id, error: formatErrorChain(error) });
+        }
+      });
+    } else if (message.type === 'done') {
+      reported = true;
+      enqueueArchiveTask(async () => {
+        if (job.finished || shuttingDown) return;
+        const store = require('../store') as typeof import('../store');
+        const deleted = await store.deleteArchivedRequests(message.ids!, async manager => {
+          const dirty: Array<{ id: string }> = await manager.query('SELECT id FROM archive_dirty LIMIT 1');
+          const version: Array<{ data_version: number }> = await manager.query('PRAGMA data_version');
+          if (dirty.length || version[0].data_version !== job.dataVersion) throw new Error('归档期间记录发生变化，已保留原始数据并等待重试');
+          // 先发布已校验的文件再删除；中断时可能产生重复归档，但不会丢失原记录。
+          fs.linkSync(job.stagedPath, job.finalPath);
+          fs.unlinkSync(job.stagedPath);
+        });
+        const total = await store.countRequests();
+        if (total <= job.keepCount && fs.existsSync(job.progressPath)) {
+          try { fs.unlinkSync(job.progressPath); } catch (error) { logger.error({ err: serializeError(error) }, 'retention progress cleanup failed'); }
+        }
+        try { await clearArchiveTracking(); } catch (error) { logger.error({ err: serializeError(error) }, 'archive tracking cleanup failed after deletion'); }
+        job.finished = true;
+        activeArchive = null;
+        const value = { rotated: true, deleted, archivedFile: job.fileName, total };
+        archiveStatus = { state: 'completed', deleted, archivedFile: job.fileName, total };
+        logger.info(value, 'retention rotated');
+        for (const id of job.waiters) send({ type: 'rpc.result', correlationId: id, ok: true, value });
+      });
+    } else if (message.type === 'failed') { reported = true; failArchive(job, new Error(message.error || '归档 Worker 失败')); }
+  });
+  worker.on('error', error => { if (!shuttingDown) failArchive(job, error); });
+  worker.on('exit', code => { if (!reported && !job.finished && !shuttingDown) failArchive(job, new Error(`归档 Worker 异常退出: ${code}`)); });
 }
 
 async function handleMessage(message: MainToRecorderMessage): Promise<void> {
@@ -149,6 +280,7 @@ async function handleMessage(message: MainToRecorderMessage): Promise<void> {
       return;
     }
     case 'capture.response_start':
+      requireCapture(message.id).clientResponseEncoding = message.clientEncoding;
       await startResponseCapture(requireCapture(message.id), message.status, message.headers, message.streaming, message.at);
       return;
     case 'capture.response_chunk': {
@@ -502,6 +634,8 @@ function buildRecord(state: CaptureState, stateName: 'pending' | 'streaming' | '
     path: metadata.path,
     upstreamUrl: metadata.upstreamUrl,
     requestHeaders: metadata.requestHeaders,
+    upstreamRequestEncoding: metadata.upstreamRequestEncoding,
+    clientResponseEncoding: state.clientResponseEncoding,
     requestBody: state.requestBody ?? null,
     responseHeaders: state.responseHeaders,
     responseStatus: state.responseStatus ?? 0,
@@ -607,7 +741,14 @@ async function handleRpc(correlationId: number, method: RecorderRpcMethod, args:
           args[1] as number | undefined,
           args[2] as Parameters<typeof store.getAll>[2],
           args[3] as string | undefined,
+          args[4] as string | undefined,
         );
+        break;
+      case 'credentials.list':
+        value = await store.listCredentials();
+        break;
+      case 'credentials.setAlias':
+        await store.setCredentialAlias(String(args[0]), String(args[1]));
         break;
       case 'requests.detail':
         value = await store.getById(String(args[0]));
@@ -629,49 +770,105 @@ async function handleRpc(correlationId: number, method: RecorderRpcMethod, args:
       case 'requests.stats':
         value = await store.getStats();
         break;
-      case 'retention.run': {
+      case 'retention.run':
+      case 'retention.start': {
+        if (activeArchive) {
+          if (method === 'retention.run') {
+            if (activeArchive.waiters.length >= 32) throw new Error('归档任务等待请求过多');
+            activeArchive.waiters.push(correlationId);
+            return;
+          }
+          value = { started: true };
+          break;
+        }
         // 配置由主线程保存，执行前强制重读文件，避免用到启动时的旧值。
-        // 单次最多处理 RETENTION_ROTATE_BATCH_LIMIT 条：大批量首次清理
-        // 分多轮探查消化，归档用流式 gzip 逐行写出，避免单串内存峰值与
-        // 长时间阻塞 Worker 消息链
-        const { getRetentionConfigFresh, shouldRotate, RETENTION_ROTATE_BATCH_LIMIT, retentionArchiveDir, buildArchiveFileName, writeArchiveFile } =
+        // 先完成归档和回读校验，再删除已经结束的记录。
+        const { getRetentionConfigFresh, shouldRotate, RETENTION_ROTATE_BATCH_LIMIT, retentionArchiveDir, retentionProgressFilePath, buildParquetArchiveFileName } =
           require('../retention') as typeof import('../retention');
         const conf = getRetentionConfigFresh();
         const total = await store.countRequests();
         const decision = shouldRotate(total, conf);
-        if (!decision.rotate || decision.toDelete <= 0) {
+        const progressPath = retentionProgressFilePath();
+        const inProgress = fs.existsSync(progressPath);
+        if (!conf.enabled || (inProgress && total <= conf.keepCount)) {
+          if (inProgress) fs.unlinkSync(progressPath);
           value = { rotated: false, enabled: conf.enabled, total };
           break;
         }
-        const toDelete = Math.min(decision.toDelete, RETENTION_ROTATE_BATCH_LIMIT);
-        const { requests: oldest, toolCalls } = await store.getOldestRequests(toDelete);
+        if (inProgress) {
+          const progress: unknown = JSON.parse(fs.readFileSync(progressPath, 'utf8'));
+          if (!progress || typeof progress !== 'object' || (progress as { version?: unknown }).version !== 1) {
+            throw new Error('轮转进度文件格式非法，已停止归档');
+          }
+        }
+        if (!inProgress && !decision.rotate) {
+          value = { rotated: false, enabled: conf.enabled, total };
+          break;
+        }
+        if (!inProgress) fs.writeFileSync(progressPath, '{"version":1}\n', { flag: 'wx' });
+        const toDelete = Math.min(total - conf.keepCount, RETENTION_ROTATE_BATCH_LIMIT);
+        const ids = await store.getArchiveRequestIds(toDelete);
+        if (ids.length === 0) {
+          value = { rotated: false, enabled: conf.enabled, total };
+          break;
+        }
         const archiveDir = retentionArchiveDir();
         fs.mkdirSync(archiveDir, { recursive: true });
-        const fileName = buildArchiveFileName(new Date());
-        await writeArchiveFile(path.join(archiveDir, fileName), {
-          triggerCount: conf.triggerCount,
-          keepCount: conf.keepCount,
-          requests: oldest,
-          toolCalls,
-          rawResponses: store.iterateRawResponses(oldest.map(row => row.id)),
-        });
-        const deleted = await store.deleteRequests(oldest.map(row => row.id));
-        logger.info({ deleted, archivedFile: fileName, total: total - deleted }, 'retention rotated');
-        value = { rotated: true, deleted, archivedFile: fileName, total: total - deleted };
+        const fileName = buildParquetArchiveFileName(new Date(), randomUUID().replace(/-/g, ''));
+        try {
+          await trackArchiveChanges(ids);
+          const { AppDataSource } = require('../db') as typeof import('../db');
+          const version: Array<{ data_version: number }> = await AppDataSource.query('PRAGMA data_version');
+          startArchiveWorker(path.join(archiveDir, fileName), ids, conf, progressPath, version[0].data_version, method === 'retention.run' ? correlationId : undefined);
+        } catch (error) {
+          await clearArchiveTracking();
+          throw error;
+        }
+        if (method === 'retention.run') return;
+        value = { started: true, total };
         break;
       }
+      case 'retention.status':
+        value = archiveStatus;
+        break;
       case 'retention.archives': {
         const { retentionArchiveDir, ARCHIVE_FILE_PATTERN } = require('../retention') as typeof import('../retention');
         const archiveDir = retentionArchiveDir();
-        value = fs.existsSync(archiveDir)
-          ? fs.readdirSync(archiveDir)
-            .filter(name => ARCHIVE_FILE_PATTERN.test(name))
-            .map(name => {
-              const stat = fs.statSync(path.join(archiveDir, name));
-              return { name, size: stat.size, modifiedAt: stat.mtime.toISOString() };
-            })
-            .sort((a, b) => b.name.localeCompare(a.name))
+        const [page, pageSize, search] = args as [number, number, string];
+        const names = fs.existsSync(archiveDir)
+          ? fs.readdirSync(archiveDir, { withFileTypes: true })
+            .filter(entry => entry.isFile() && ARCHIVE_FILE_PATTERN.test(entry.name) && entry.name.toLowerCase().includes(search.toLowerCase()))
+            .map(entry => entry.name).sort((a, b) => b.localeCompare(a))
           : [];
+        const total = names.length;
+        const actualPage = Math.min(page, Math.max(1, Math.ceil(total / pageSize)));
+        const archives = names.slice((actualPage - 1) * pageSize, actualPage * pageSize).flatMap(name => {
+          try {
+            const stat = fs.statSync(path.join(archiveDir, name));
+            return [{ name, size: stat.size, modifiedAt: stat.mtime.toISOString() }];
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+            logger.warn({ err: serializeError(error) }, 'archive disappeared while listing');
+            return [];
+          }
+        });
+        value = { archives, total, page: actualPage };
+        break;
+      }
+      case 'retention.delete': {
+        const { retentionArchiveDir, ARCHIVE_FILE_PATTERN } = require('../retention') as typeof import('../retention');
+        const name = String(args[0]);
+        if (!ARCHIVE_FILE_PATTERN.test(name)) throw new Error('非法归档文件名');
+        const archivePath = path.join(retentionArchiveDir(), name);
+        try {
+          if (!(await fs.promises.lstat(archivePath)).isFile()) { value = false; break; }
+          await fs.promises.unlink(archivePath);
+          value = true;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+          logger.warn({ err: serializeError(error) }, 'archive file not found for deletion');
+          value = false;
+        }
         break;
       }
       case 'requests.neighbors':
@@ -694,6 +891,16 @@ async function handleRpc(correlationId: number, method: RecorderRpcMethod, args:
 
 async function shutdown(): Promise<void> {
   if (!shuttingDown) return;
+  if (activeArchive) {
+    const job = activeArchive;
+    job.finished = true;
+    await job.worker.terminate();
+    await clearArchiveTracking();
+    for (const file of [job.stagedPath, `${job.stagedPath}.tmp`]) fs.rmSync(file, { force: true });
+    removeArchiveTempDir(job.tempDir);
+    for (const correlationId of job.waiters) send({ type: 'rpc.result', correlationId, ok: false, error: '服务关闭，归档已中断' });
+    activeArchive = null;
+  }
   for (const state of captures.values()) state.responseDecompressor?.close();
   const { AppDataSource } = require('../db') as typeof import('../db');
   if (AppDataSource.isInitialized) await AppDataSource.destroy();

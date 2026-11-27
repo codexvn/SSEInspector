@@ -15,6 +15,8 @@ export const useRequestsStore = defineStore('requests', () => {
   const activeFilter = ref<RequestListFilter>('all')
   /** 会话维度过滤，与类别 filter 正交；非空时只显示该会话的请求 */
   const sessionFilter = ref<string | null>(null)
+  /** 凭据筛选使用完整哈希，与类别和会话取交集。 */
+  const credentialFilter = ref<string | null>(null)
 
   const totalPages = computed(() => Math.max(1, Math.ceil(total.value / pageSize)))
 
@@ -43,6 +45,7 @@ export const useRequestsStore = defineStore('requests', () => {
     }
     // 会话维度：与类别 filter 取交集
     if (sessionFilter.value && record.sessionId !== sessionFilter.value) return false
+    if (credentialFilter.value && record.credentialHash !== credentialFilter.value) return false
     return true
   }
 
@@ -107,7 +110,7 @@ export const useRequestsStore = defineStore('requests', () => {
     loading.value = true
     listError.value = ''
     try {
-      const data = await fetchList(p, pageSize, activeFilter.value, sessionFilter.value ?? undefined)
+      const data = await fetchList(p, pageSize, activeFilter.value, sessionFilter.value ?? undefined, credentialFilter.value ?? undefined)
       items.value = data.items
       for (const item of data.items) rememberSseState(item)
       total.value = data.total
@@ -156,6 +159,12 @@ export const useRequestsStore = defineStore('requests', () => {
     await loadPage(1)
   }
 
+  /** 切换凭据后从第一页开始读取筛选结果。 */
+  async function setCredentialFilter(hash: string | null) {
+    credentialFilter.value = hash
+    await loadPage(1)
+  }
+
   // ---- 详情缓存 ----
   const detailCache = ref<Map<string, RecordedRequest>>(new Map())
   /** 缓存容量上限：done 记录含 MB 级正文，超出后按插入序淘汰最旧（Map 迭代序即插入序） */
@@ -199,8 +208,8 @@ export const useRequestsStore = defineStore('requests', () => {
   startSSE()
 
   return {
-    items, page, pageSize, total, loading, totalPages, counts, activeFilter, sessionFilter, listError,
-    loadPage, loadStats, setFilter, setSessionFilter,
+    items, page, pageSize, total, loading, totalPages, counts, activeFilter, sessionFilter, credentialFilter, listError,
+    loadPage, loadStats, setFilter, setSessionFilter, setCredentialFilter,
     detailCache, loadDetail, updateDetailInCache,
     onStreamDone, onListUpdate,
   }

@@ -9,6 +9,8 @@ import { resolveRecordIdentity, isPassthroughEndpoint } from './record-identity'
 import { findLatestMessage } from './protocol-content';
 import { parseUsageSummary } from './api-usage';
 import { getLogger, serializeError } from './logger';
+import { credentialIdentity } from './credential-hash';
+import { CredentialAlias } from './entity/CredentialAlias';
 
 const logger = getLogger('store');
 
@@ -60,6 +62,7 @@ function toSummary(r: RecordedRequest): RecordSummary {
     responseDecodedBytes: r.responseDecodedBytes,
     sessionId: r.sessionId,
     sessionIdKey: r.sessionIdKey,
+    credentialHash: credentialIdentity(r.requestHeaders)?.hash,
   };
 }
 
@@ -120,6 +123,8 @@ function entityToRecord(row: RequestEntity): RecordedRequest {
     apiType: identity.provider,
     apiEndpoint: identity.endpoint,
     requestHeaders: (safeJsonParse(row.request_headers ?? null) as Record<string, string>) ?? {},
+    upstreamRequestEncoding: row.upstream_request_encoding ?? undefined,
+    clientResponseEncoding: row.client_response_encoding ?? undefined,
     // requestBody 可达 MB 级 ——透传 raw string，前端按需 parse
     requestBody: row.request_body ?? null,
     responseHeaders: safeJsonParse(row.response_headers ?? null) as Record<string, string> | undefined,
@@ -147,6 +152,7 @@ function entityToRecord(row: RequestEntity): RecordedRequest {
     responseDecodedBytes: row.response_decoded_bytes ?? undefined,
     sessionId: row.session_id ?? undefined,
     sessionIdKey: row.session_id_key ?? undefined,
+    credentialHash: row.credential_hash || undefined,
     streamId: row.stream_id ?? undefined,
   };
 }
@@ -178,6 +184,7 @@ function entityToSummary(row: RequestEntity): RecordSummary {
     responseDecodedBytes: row.response_decoded_bytes ?? undefined,
     sessionId: row.session_id ?? undefined,
     sessionIdKey: row.session_id_key ?? undefined,
+    credentialHash: row.credential_hash || undefined,
   };
 }
 
@@ -209,6 +216,7 @@ function deriveState(finished: string, error: string | null, status: number): Re
 function buildSummaryWhere(
   filter: RequestListFilter,
   sessionId?: string,
+  hash?: string,
 ): FindOptionsWhere<RequestEntity> | undefined {
   let where: FindOptionsWhere<RequestEntity> | undefined;
   switch (filter) {
@@ -236,6 +244,7 @@ function buildSummaryWhere(
   if (sessionId) {
     where = { ...where, session_id: sessionId };
   }
+  if (hash) where = { ...where, credential_hash: hash };
   return where;
 }
 
@@ -247,7 +256,7 @@ const SUMMARY_SELECT = {
   request_sent_ms: true, first_chunk_ms: true, response_start_ms: true,
   request_bytes: true, response_bytes: true,
   response_chunk_count: true, response_decoded_bytes: true, response_chunk_timeline: true,
-  session_id: true, session_id_key: true,
+  session_id: true, session_id_key: true, credential_hash: true,
   path: true, api_usage: true,
 };
 
@@ -317,6 +326,9 @@ export async function upsertRecord(r: RecordedRequest): Promise<void> {
       duration_ms: r.durationMs,
       preview: summary.preview || null,
       request_headers: r.requestHeaders ? JSON.stringify(r.requestHeaders) : undefined,
+      credential_hash: credentialIdentity(r.requestHeaders)?.hash ?? '',
+      upstream_request_encoding: r.upstreamRequestEncoding ?? null,
+      client_response_encoding: r.clientResponseEncoding ?? null,
       // null/undefined 不写；其余（含空字符串）JSON.stringify，便于 safeJsonParse 还原
       request_body: r.requestBody == null ? undefined : JSON.stringify(r.requestBody),
       response_headers: r.responseHeaders ? JSON.stringify(r.responseHeaders) : undefined,
@@ -351,9 +363,9 @@ export async function upsertRecord(r: RecordedRequest): Promise<void> {
 }
 
 /** 分页列表 */
-export async function getAll(page?: number, pageSize?: number, filter: RequestListFilter = 'all', sessionId?: string): Promise<RecordSummary[] | { items: RecordSummary[]; total: number; page: number; pageSize: number; counts?: ListCounts }> {
+export async function getAll(page?: number, pageSize?: number, filter: RequestListFilter = 'all', sessionId?: string, hash?: string): Promise<RecordSummary[] | { items: RecordSummary[]; total: number; page: number; pageSize: number; counts?: ListCounts }> {
   const repo = reqRepo();
-  const where = buildSummaryWhere(filter, sessionId);
+  const where = buildSummaryWhere(filter, sessionId, hash);
   if (page && pageSize) {
     const options: FindManyOptions<RequestEntity> = {
       select: SUMMARY_SELECT,
@@ -379,6 +391,30 @@ export async function getAll(page?: number, pageSize?: number, filter: RequestLi
   if (where) options.where = where;
   const rows = await repo.find(options);
   return rows.map(entityToSummary);
+}
+
+/** 聚合已有凭据与别名，只向管理页面返回哈希和经过截断的密钥。 */
+export async function listCredentials(): Promise<Array<{ hash: string; hint: string; alias: string }>> {
+  const rows: Array<{ hash: string; headers: string }> = await AppDataSource.query(
+    "SELECT credential_hash AS hash, MIN(CASE WHEN json_valid(request_headers) THEN request_headers ELSE '{}' END) AS headers FROM requests WHERE credential_hash IS NOT NULL AND credential_hash <> '' GROUP BY credential_hash",
+  );
+  const aliases = await AppDataSource.getRepository(CredentialAlias).find();
+  const items = new Map(aliases.map(({ hash, alias }) => [hash, { hash, hint: '', alias }]));
+  for (const row of rows) {
+    const headers: unknown = JSON.parse(row.headers);
+    const identity = headers && typeof headers === 'object' && !Array.isArray(headers)
+      ? credentialIdentity(headers as Record<string, string>) : undefined;
+    const existing = items.get(row.hash);
+    items.set(row.hash, { hash: row.hash, hint: identity?.hash === row.hash ? identity.hint : '', alias: existing?.alias ?? '' });
+  }
+  return [...items.values()].sort((a, b) => (a.alias || a.hash).localeCompare(b.alias || b.hash));
+}
+
+/** 空别名表示删除映射，不影响关联的请求记录。 */
+export async function setCredentialAlias(hash: string, alias: string): Promise<void> {
+  const repo = AppDataSource.getRepository(CredentialAlias);
+  if (alias) await repo.save({ hash, alias });
+  else await repo.delete({ hash });
 }
 
 /** 详情查询 */
@@ -428,6 +464,39 @@ export async function countRequests(): Promise<number> {
 }
 
 // ---- 数据轮转（retention.run RPC 专用）----
+
+/** 只选择已经结束的请求，避免删除仍在录制的会话。 */
+export async function getArchiveRequestIds(count: number): Promise<string[]> {
+  const rows = await reqRepo().createQueryBuilder('r')
+    .select('r.id', 'id')
+    .where('r.finished != :pending', { pending: 'pending' })
+    .orderBy('r.timestamp', 'ASC')
+    .addOrderBy('r.id', 'ASC')
+    .take(count)
+    .getRawMany<{ id: string }>();
+  return rows.map(row => row.id);
+}
+
+/** 验证归档成功后在事务内分批删除，任一批数量不符时整体回滚。 */
+export async function deleteArchivedRequests(ids: string[], beforeDelete?: (manager: import('typeorm').EntityManager) => Promise<void>): Promise<number> {
+  return AppDataSource.transaction(async manager => {
+    if (beforeDelete) {
+      // 提前取得 SQLite 写锁，确保外部连接不能在校验和删除之间修改记录。
+      await manager.query('UPDATE requests SET id = id WHERE 0');
+      await beforeDelete(manager);
+    }
+    let deleted = 0;
+    for (let offset = 0; offset < ids.length; offset += 400) {
+      const batch = ids.slice(offset, offset + 400);
+      const result = await manager.getRepository(RequestEntity).createQueryBuilder()
+        .delete().where('id IN (:...ids)', { ids: batch })
+        .andWhere('finished != :pending', { pending: 'pending' }).execute();
+      if (result.affected !== batch.length) throw new Error('归档记录的状态或数量发生变化，已取消删除');
+      deleted += result.affected;
+    }
+    return deleted;
+  });
+}
 
 /**
  * 轮转导出：按时间正序取最老 count 条完整记录行与关联 tool_calls。

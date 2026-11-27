@@ -12,11 +12,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import zlib from 'node:zlib';
+import { DuckDBInstance } from '@duckdb/node-api';
 import { setConfig } from '../src/config';
 import { ApiEndpoint, ApiType, type RecordedRequest } from '../src/types';
 import {
   ARCHIVE_FILE_PATTERN,
   buildArchiveFileName,
+  buildParquetArchiveFileName,
   getRetentionConfig,
   initRetention,
   replaceRetentionConfig,
@@ -34,6 +36,9 @@ async function main(): Promise<void> {
   assert.ok(!ARCHIVE_FILE_PATTERN.test('../archive-20261114-012345.json.gz'), '白名单必须拒绝路径穿越');
   assert.ok(!ARCHIVE_FILE_PATTERN.test('archive-20261114-012345.json.gz.txt'), '白名单必须拒绝附加扩展名');
   assert.ok(!ARCHIVE_FILE_PATTERN.test('archive-20261114-012345.json'), '旧明文 .json 归档不再支持');
+  const parquetName = buildParquetArchiveFileName(new Date('2026-11-14T01:23:45'), '1234567890abcdef1234567890abcdef');
+  assert.ok(ARCHIVE_FILE_PATTERN.test(parquetName));
+  assert.ok(!ARCHIVE_FILE_PATTERN.test(`${parquetName}.tmp`));
   assert.ok(retentionArchiveDir().endsWith('retention-archive'));
 
   // ---- validateRetentionConfig ----
@@ -145,6 +150,38 @@ async function main(): Promise<void> {
     ]);
     assert.equal(await toolRepo.count(), 2);
 
+    // 单文件 Parquet 应完整保留请求、工具调用与原始 BLOB，并允许按标量 ID 查询。
+    const { writeParquetArchive } = await import('../src/recorder/parquet-archive');
+    const parquetPath = path.join(dbDir, 'records.parquet');
+    await writeParquetArchive(parquetPath, ['r01', 'r02'], { triggerCount: 10, keepCount: 7 });
+    const beforeCollision = fs.readFileSync(parquetPath);
+    await assert.rejects(writeParquetArchive(parquetPath, ['r01'], { triggerCount: 10, keepCount: 7 }));
+    assert.deepEqual(fs.readFileSync(parquetPath), beforeCollision, '同名归档不得被覆盖');
+    const failedPath = path.join(dbDir, 'failed.parquet');
+    await assert.rejects(writeParquetArchive(failedPath, ['r01', 'missing'], { triggerCount: 10, keepCount: 7 }), /数量发生变化/);
+    assert.equal(fs.existsSync(failedPath), false);
+    assert.equal(fs.existsSync(`${failedPath}.tmp`), false);
+    assert.ok(await store.getById('r01'), '归档失败时原始记录必须保留');
+    const duckdb = await DuckDBInstance.create(':memory:');
+    const duckConnection = await duckdb.connect();
+    try {
+      const reader = await duckConnection.runAndReadAll('SELECT record_type, request_id, id, tool_call_id, raw_response FROM read_parquet(?) ORDER BY record_type, request_id', [parquetPath]);
+      const rows = reader.getRowObjects();
+      assert.equal(rows.length, 4);
+      assert.equal(rows.filter(row => row.record_type === 'request').length, 2);
+      assert.equal(rows.filter(row => row.record_type === 'tool_call').length, 2);
+      assert.equal(rows.find(row => row.tool_call_id === 'tc-1')?.request_id, 'r01');
+      const raw = rows.find(row => row.id === 'r01')?.raw_response as { bytes: Uint8Array };
+      assert.deepEqual(Buffer.from(raw.bytes), rawBody);
+      const metadata = (await duckConnection.runAndReadAll("SELECT DISTINCT compression FROM parquet_metadata(?)", [parquetPath])).getRowObjectsJson();
+      assert.deepEqual(metadata, [{ compression: 'ZSTD' }]);
+      const bloom = (await duckConnection.runAndReadAll("SELECT bloom_filter_excludes FROM parquet_bloom_probe(?, 'tool_call_id', 'tc-1')", [parquetPath])).getRowObjectsJson();
+      assert.ok(bloom.some(row => row.bloom_filter_excludes === false), 'Bloom Filter 不能排除真实存在的工具调用');
+    } finally {
+      duckConnection.closeSync();
+      duckdb.closeSync();
+    }
+
     // 决策算术与导出：trigger=10 / keep=7 → 待删 5 条最老
     const decision = shouldRotate(12, { enabled: true, triggerCount: 10, keepCount: 7 });
     assert.deepEqual(decision, { rotate: true, toDelete: 5 });
@@ -164,6 +201,10 @@ async function main(): Promise<void> {
     assert.equal(await toolRepo.count(), 0, 'tool_calls 级联删除');
     assert.equal(await rawRepo.count(), 0, '压缩响应原始字节级联删除');
     assert.equal(await store.deleteRequests([]), 0, '空删除清单应返回 0 而不产生 SQL');
+    await dbModule.AppDataSource.query("UPDATE requests SET finished = 'pending' WHERE id = 'r06'");
+    assert.ok(!(await store.getArchiveRequestIds(10)).includes('r06'), '进行中的请求不能归档');
+    await assert.rejects(store.deleteArchivedRequests(['r07', 'r06']), /已取消删除/);
+    assert.ok(await store.getById('r07'), '删除遇到进行中记录时必须整体回滚');
     const remaining = await store.getAll(undefined, undefined, 'all') as Array<{ id: string }>;
     assert.ok(remaining.some(row => row.id === 'r06'), '剩余记录包含 r06');
     assert.ok(!remaining.some(row => row.id === 'r01'), '最老记录已删除');

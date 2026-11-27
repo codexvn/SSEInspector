@@ -2,17 +2,46 @@
 import { onMounted, onUnmounted, ref, computed, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useRequestsStore } from '../stores/requests'
-import type { RecordSummary } from '../types'
+import type { CredentialOption, RecordSummary } from '../types'
 import Pagination from '../components/Pagination.vue'
 import TokenSpeed from '../components/TokenSpeed.vue'
 import { transportTag } from '../format'
-import { fetchServerInfo } from '../api'
+import { fetchCredentials, fetchServerInfo } from '../api'
 import { formatErrorChain } from '../error'
 
 const store = useRequestsStore()
 const router = useRouter()
 const searchQuery = ref('')
 const proxyPort = ref<number | null>(null)
+const credentials = ref<CredentialOption[]>([])
+const credentialQuery = ref('')
+const credentialError = ref('')
+const credentialMenu = ref<HTMLDetailsElement | null>(null)
+const selectedCredential = computed(() => credentials.value.find(item => item.hash === store.credentialFilter))
+const filteredCredentials = computed(() => {
+  const query = credentialQuery.value.trim().toLowerCase()
+  return credentials.value.filter(item => [item.hint, item.hash, item.alias].some(value => value.toLowerCase().includes(query)))
+})
+
+/** 每次展开时刷新选项，使新增请求和修改后的别名立即可见。 */
+async function refreshCredentials() {
+  try {
+    credentials.value = await fetchCredentials()
+    credentialError.value = ''
+  } catch (error) {
+    credentialError.value = `凭据加载失败: ${formatErrorChain(error)}`
+  }
+}
+
+function onCredentialMenuToggle() {
+  if (credentialMenu.value?.open) void refreshCredentials()
+}
+
+function selectCredential(hash: string | null) {
+  credentialQuery.value = ''
+  if (credentialMenu.value) credentialMenu.value.open = false
+  void store.setCredentialFilter(hash)
+}
 
 /** 展开的透传连续分组 id（默认折叠） */
 const expandedPassthroughGroups = ref(new Set<string>())
@@ -144,6 +173,7 @@ function clearSessionFilter() {
 
 onMounted(() => {
   store.loadPage(1)
+  void refreshCredentials()
   void fetchServerInfo().then(info => { proxyPort.value = info.proxyPort }).catch(error => {
     console.warn(`获取代理接入端口失败: ${formatErrorChain(error)}`)
   })
@@ -173,30 +203,52 @@ function formatCacheHit(cache: number, total: number): string {
 
 <template>
   <div class="list-page">
-    <!-- 顶栏 -->
+    <div class="page-heading">
+      <div>
+        <div class="eyebrow">流量观察 <span>/</span> 请求记录</div>
+        <h1>请求记录</h1>
+        <p>查看代理请求、会话和响应状态。</p>
+      </div>
+      <div v-if="proxyPort !== null" class="connection-card">
+        <span class="connection-dot"></span>
+        <span>代理接入端口</span><strong>{{ proxyPort }}</strong>
+      </div>
+    </div>
     <div class="top-bar">
       <div class="stats">
-        <button class="stat-filter" :class="{ active: store.activeFilter === 'all' }" @click="store.setFilter('all')">总计 {{ store.counts.total }}</button>
-        <button class="stat-filter" :class="{ active: store.activeFilter === 'openai' }" @click="store.setFilter('openai')">OpenAI {{ openaiCount }}</button>
-        <button class="stat-filter" :class="{ active: store.activeFilter === 'anthropic' }" @click="store.setFilter('anthropic')">Anthropic {{ anthropicCount }}</button>
-        <button class="stat-filter" :class="{ active: store.activeFilter === 'passthrough' }" @click="store.setFilter('passthrough')">透传 {{ passthroughCount }}</button>
-        <button class="stat-filter stat-streaming" :class="{ active: store.activeFilter === 'streaming' }" @click="store.setFilter('streaming')">进行中 {{ streamingCount }}</button>
-        <button class="stat-filter" :class="{ active: store.activeFilter === 'error' }" @click="store.setFilter('error')">错误 {{ errorCount }}</button>
+        <button class="stat-filter" :class="{ active: store.activeFilter === 'all' }" @click="store.setFilter('all')">全部 <strong>{{ store.counts.total }}</strong></button>
+        <button class="stat-filter" :class="{ active: store.activeFilter === 'openai' }" @click="store.setFilter('openai')">OpenAI <strong>{{ openaiCount }}</strong></button>
+        <button class="stat-filter" :class="{ active: store.activeFilter === 'anthropic' }" @click="store.setFilter('anthropic')">Anthropic <strong>{{ anthropicCount }}</strong></button>
+        <button class="stat-filter" :class="{ active: store.activeFilter === 'passthrough' }" @click="store.setFilter('passthrough')">透传 <strong>{{ passthroughCount }}</strong></button>
+        <button class="stat-filter stat-streaming" :class="{ active: store.activeFilter === 'streaming' }" @click="store.setFilter('streaming')">进行中 <strong>{{ streamingCount }}</strong></button>
+        <button class="stat-filter" :class="{ active: store.activeFilter === 'error' }" @click="store.setFilter('error')">错误 <strong>{{ errorCount }}</strong></button>
       </div>
       <div class="top-actions">
         <span v-if="store.sessionFilter" class="session-chip" :title="store.sessionFilter">
           <span class="session-chip-id">会话 {{ store.sessionFilter }}</span>
           <button class="session-chip-close" @click="clearSessionFilter" title="清除会话筛选">×</button>
         </span>
-        <input v-model="searchQuery" placeholder="搜索路径、模型、请求、响应…" class="search-input" />
-        <button class="settings-btn" @click="router.push({ name: 'settings' })" title="多上游分流设置">设置</button>
+        <details ref="credentialMenu" class="credential-filter" @toggle="onCredentialMenuToggle">
+          <summary>{{ selectedCredential?.alias || selectedCredential?.hint || (store.credentialFilter ? '已选择凭据' : '全部凭据') }}</summary>
+          <div class="credential-menu">
+            <input v-model="credentialQuery" class="search-input" placeholder="搜索密钥简写、哈希或别名" aria-label="搜索凭据" />
+            <button type="button" class="credential-option" @click="selectCredential(null)">全部凭据</button>
+            <button v-for="item in filteredCredentials" :key="item.hash" type="button" class="credential-option" @click="selectCredential(item.hash)">
+              <span>Key：{{ item.hint || '不可用' }}</span>
+              <span>Hash：{{ item.hash }}</span>
+              <span>别名：{{ item.alias || '未设置' }}</span>
+            </button>
+            <p v-if="credentialError" class="credential-message">{{ credentialError }}</p>
+            <p v-else-if="filteredCredentials.length === 0" class="credential-message">没有匹配的凭据</p>
+          </div>
+        </details>
+        <input v-model="searchQuery" placeholder="筛选本页：ID、路径、模型、预览或会话" aria-label="筛选当前页请求" title="只筛选当前页，不搜索完整的请求体和响应体" class="search-input" />
       </div>
     </div>
 
-    <p v-if="proxyPort !== null" class="proxy-hint">模型客户端接入端口 <strong>{{ proxyPort }}</strong>，请使用运行 SSEInspector 的主机地址和此端口。</p>
-
-    <!-- 表格 -->
     <div class="list-view">
+      <div class="table-heading"><div><strong>请求列表</strong><span>按时间从近到远排列</span></div><span class="table-count">{{ searchQuery ? `本页匹配 ${filtered.length} 条 · ` : '' }}共 {{ store.total }} 条</span></div>
+      <div class="table-scroll">
       <table v-if="listRows.length > 0">
         <colgroup>
           <col class="col-time" />
@@ -218,8 +270,8 @@ function formatCacheHit(cache: number, total: number): string {
             <th>预览</th>
             <th>会话</th>
             <th>耗时</th>
-            <th>缓存命中</th>
-            <th>速度</th>
+            <th title="缓存读取量占上游报告输入量的比例。只统计上游提供了用量数据的请求">缓存命中</th>
+            <th title="根据上游报告的输出 token 数和耗时计算；上游未提供用量时显示为 -">速度</th>
           </tr>
         </thead>
         <tbody>
@@ -229,7 +281,10 @@ function formatCacheHit(cache: number, total: number): string {
               v-if="row.kind === 'passthrough-group'"
               class="passthrough-group-row"
               :class="{ expanded: row.expanded }"
+              tabindex="0"
               @click="togglePassthroughGroup(row.id)"
+              @keydown.enter="togglePassthroughGroup(row.id)"
+              @keydown.space.prevent="togglePassthroughGroup(row.id)"
             >
               <td class="cell-time group-time">{{ groupTimeRange(row.items) }}</td>
               <td class="cell-api">
@@ -251,14 +306,16 @@ function formatCacheHit(cache: number, total: number): string {
             <tr
               v-else
               :class="{ 'nested-passthrough': row.nested }"
+              tabindex="0"
               @click="openDetail(row.record.id)"
+              @keydown.enter="openDetail(row.record.id)"
             >
               <td class="cell-time">{{ fmtTime(row.record.timestamp) }}</td>
               <td class="cell-api">
                 <span v-if="row.record.apiType === 'passthrough'" class="badge badge-passthrough">透传</span>
                 <span v-else-if="row.record.apiType === 'anthropic'" class="badge badge-anthropic">Anthropic</span>
                 <span v-else class="badge badge-openai">OpenAI</span>
-                <span class="endpoint-tag">{{ transportTag(row.record) }}</span>
+                <span class="endpoint-tag" :title="transportTag(row.record) === 'WS' ? 'WebSocket 连接' : transportTag(row.record) === 'SSE' ? 'HTTP 流式响应' : 'HTTP 非流式响应'">{{ transportTag(row.record) }}</span>
               </td>
               <td class="cell-model" :title="row.record.apiType === 'passthrough' ? undefined : row.record.model">{{ row.record.apiType === 'passthrough' ? '-' : row.record.model }}</td>
               <td class="cell-status">
@@ -289,8 +346,8 @@ function formatCacheHit(cache: number, total: number): string {
               </td>
               <td class="cell-cache">
                 <template v-if="row.record.state !== 'streaming' && row.record.apiReportedInput">
-                  <span v-if="row.record.cacheRead" class="cache-hit">{{ formatCacheHit(row.record.cacheRead, row.record.apiReportedInput) }}</span>
-                  <span v-else class="cache-miss">未命中</span>
+                  <span v-if="row.record.cacheRead" class="cache-hit" title="缓存读取 {{ row.record.cacheRead }} / 上游报告输入 {{ row.record.apiReportedInput }} token">{{ formatCacheHit(row.record.cacheRead, row.record.apiReportedInput) }}</span>
+                  <span v-else class="cache-miss" title="上游报告了输入量，但缓存读取量为 0">未命中</span>
                 </template>
                 <template v-else>-</template>
               </td>
@@ -299,14 +356,15 @@ function formatCacheHit(cache: number, total: number): string {
           </template>
         </tbody>
       </table>
+      </div>
 
       <div v-if="store.listError" class="list-error">
         <span>{{ store.listError }}</span>
         <button class="retry-btn" @click="store.loadPage(store.page)">重试</button>
       </div>
 
-      <div v-else class="empty-state">
-        {{ searchQuery ? '无匹配请求' : (store.sessionFilter ? '当前会话无记录' : '暂无记录，发送请求到代理即可看到') }}
+      <div v-else-if="listRows.length === 0" class="empty-state">
+        {{ searchQuery || store.credentialFilter ? '无匹配请求' : (store.sessionFilter ? '当前会话无记录' : '暂无记录，发送请求到代理即可看到') }}
       </div>
     </div>
 
@@ -341,6 +399,14 @@ function formatCacheHit(cache: number, total: number): string {
 }
 .search-input:focus { border-color: var(--accent); }
 .search-input::placeholder { color: var(--text-muted); }
+.credential-filter { position: relative; }
+.credential-filter summary { cursor: pointer; padding: 10px; border: 1px solid var(--border); border-radius: 6px; white-space: nowrap; }
+.credential-menu { position: absolute; right: 0; z-index: 5; width: 420px; max-width: 90vw; max-height: 420px; overflow-y: auto; padding: 8px; background: var(--bg-card); border: 1px solid var(--border); border-radius: 6px; box-shadow: 0 4px 14px #0002; }
+.credential-menu .search-input { width: 100%; box-sizing: border-box; }
+.credential-option { display: block; width: 100%; padding: 8px; text-align: left; border: 0; border-bottom: 1px solid var(--border); background: transparent; color: inherit; cursor: pointer; }
+.credential-option span { display: block; overflow-wrap: anywhere; }
+.credential-option:hover { background: var(--bg-hover, #f2f4fa); }
+.credential-message { color: var(--text-muted); padding: 8px; }
 
 .settings-btn {
   padding: 8px 14px; border: 1px solid var(--border); border-radius: var(--radius-sm);
@@ -399,15 +465,15 @@ tbody tr:last-child td { border-bottom: none; }
   transition: background .15s, color .15s;
 }
 .session-link:hover { background: var(--bg-inset); color: var(--text-secondary); }
-.session-link.active { background: #e0e7ff; color: #3730a3; }
+.session-link.active { background: #e1f4ee; color: #087f6a; }
 .session-chip {
   display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px;
-  border-radius: var(--radius-sm); background: #e0e7ff; color: #3730a3;
+  border-radius: var(--radius-sm); background: #e1f4ee; color: #087f6a;
   font-size: 0.78rem; font-family: var(--font-mono); white-space: nowrap;
   max-width: 240px; min-width: 0;
 }
 .session-chip-close {
-  flex-shrink: 0; border: none; background: transparent; color: #3730a3; cursor: pointer;
+  flex-shrink: 0; border: none; background: transparent; color: #087f6a; cursor: pointer;
   font-size: 0.95rem; line-height: 1; padding: 0; margin-left: 2px;
 }
 .session-chip-close:hover { color: #1e1b4b; }
@@ -490,5 +556,47 @@ tbody tr:last-child td { border-bottom: none; }
   .top-bar { flex-wrap: wrap; gap: 12px; }
   .cell-preview { max-width: 120px; }
   .cell-model { max-width: 80px; }
+}
+
+.list-page { width: min(100% - 64px, 1600px); padding: 34px 0 48px; }
+.page-heading { display: flex; align-items: flex-end; justify-content: space-between; gap: 20px; margin-bottom: 28px; }
+.page-heading h1 { font-size: 27px; line-height: 1.25; letter-spacing: -.035em; margin: 7px 0 5px; }
+.page-heading p { color: var(--text-secondary); font-size: 13px; }
+.eyebrow { color: var(--text-muted); font-size: 12px; font-weight: 600; }
+.eyebrow span { padding: 0 6px; color: #b7c2c6; }
+.connection-card { display: flex; align-items: center; gap: 9px; padding: 9px 13px; background: #fff; border: 1px solid var(--border); border-radius: 9px; color: var(--text-secondary); font-size: 12px; white-space: nowrap; }
+.connection-card strong { color: var(--text-primary); font-family: var(--font-mono); font-size: 12px; }
+.connection-dot { width: 7px; height: 7px; border-radius: 50%; background: #21a17e; box-shadow: 0 0 0 3px #e3f5ef; }
+.top-bar { align-items: stretch; gap: 16px; padding: 0; margin-bottom: 16px; background: transparent; box-shadow: none; }
+.stats { gap: 5px; align-items: center; }
+.stat-filter { display: flex; align-items: center; gap: 7px; padding: 8px 11px; color: #61717c; }
+.stat-filter strong { font-size: 11px; color: inherit; opacity: .8; font-weight: 650; }
+.stat-filter.active { color: #087f6a; background: #e3f3ed; border-color: #cce9df; }
+.top-actions { flex-wrap: wrap; }
+.search-input { width: 285px; background: #fff; }
+.credential-filter summary { background: #fff; padding: 8px 12px; }
+.credential-menu { border-radius: 10px; box-shadow: 0 16px 35px #152d2620; }
+.credential-option { border-radius: 7px; padding: 10px; }
+.list-view { border: 1px solid var(--border); box-shadow: 0 4px 18px #1c383208; }
+.table-heading { display: flex; justify-content: space-between; align-items: center; padding: 19px 22px; }
+.table-heading strong { font-size: 14px; }
+.table-heading div { display: flex; align-items: center; gap: 12px; }
+.table-heading div span, .table-count { color: var(--text-muted); font-size: 12px; }
+.table-scroll { overflow-x: auto; }
+table { min-width: 1060px; }
+th { text-align: left; font-size: 11px; letter-spacing: .025em; padding: 11px 14px; }
+td { padding: 14px; }
+tbody tr:hover { background: #f4faf7; }
+tbody tr:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.cell-time, .cell-model, .cell-api, .cell-status, .cell-session { text-align: left; }
+.cell-model { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.endpoint-tag { color: #61777a; border-color: #cbdcda; }
+.passthrough-group-row.expanded, .passthrough-group-row:hover { background: #f1f8f5; }
+@media (max-width: 768px) {
+  .list-page { width: calc(100% - 32px); padding-top: 25px; }
+  .page-heading { align-items: flex-start; flex-direction: column; }
+  .top-actions { margin-left: 0; width: 100%; }
+  .top-actions > .search-input { flex: 1 1 220px; width: 100%; }
+  .table-heading div span { display: none; }
 }
 </style>

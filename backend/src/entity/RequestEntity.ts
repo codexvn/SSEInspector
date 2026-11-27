@@ -7,6 +7,7 @@ import { Entity, PrimaryColumn, Column, Index } from 'typeorm';
 @Index('idx_requests_error_ts', ['error', 'timestamp'])
 /** 会话内邻条与会话列表：session_id 过滤 + timestamp 排序/范围（prev/next） */
 @Index('idx_requests_session_ts', ['session_id', 'timestamp'])
+@Index('idx_requests_credential_ts', ['credential_hash', 'timestamp'])
 export class RequestEntity {
   /** UUID v4，proxy.ts 中 crypto.randomUUID() 生成 */
   @PrimaryColumn('text')
@@ -67,6 +68,17 @@ export class RequestEntity {
   /** JSON {key:value}，请求头 */
   @Column('text', { nullable: true })
   request_headers?: string | null;
+
+  /** 客户端凭据的 SHA-256；空字符串表示没有可识别的凭据。 */
+  @Column('text', { nullable: true })
+  credential_hash?: string | null;
+
+  /** 两段连接实际发送的正文编码；旧记录为空时表示未知。 */
+  @Column('text', { nullable: true })
+  upstream_request_encoding?: string | null;
+
+  @Column('text', { nullable: true })
+  client_response_encoding?: string | null;
 
   /** JSON 完整请求体（messages+工具+system prompt，可达 MB），详情页 Monaco */
   @Column('text', { nullable: true })

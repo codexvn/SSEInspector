@@ -66,7 +66,22 @@ npm start -- --upstream http://your-upstream:8000 --db-path ./data.db --host 0.0
 
 多上游分流：启动后在页面顶栏进入「设置」，维护「路径前缀 → 上游」的有序规则与默认上游，保存即时生效、无需重启；配置持久化在数据库同目录的 `routing.json`。
 
-上游压缩由上游服务自行决定是否启用。可在分流设置中为默认上游和每条规则分别勾选「gzip」，保存后即时生效；客户端未指定 `Accept-Encoding` 时，代理会请求 gzip，并在转发前流式解压；客户端已指定该请求头时，代理保留原值。默认上游由 CLI 指定时，其压缩设置仍由设置页控制。范围请求、条件请求及禁止转换的请求保留原有协商方式。Worker 支持增量解压 gzip、deflate、br 及运行时支持的 zstd 响应，并保存压缩原始字节；展示和协议解析仍需要在内存中保存解压后的内容。
+默认上游和每条分流规则可以分别设置请求压缩和响应压缩协商，支持 gzip、deflate、br 和运行时支持的 zstd。客户端已指定 `Accept-Encoding` 时代理保留该请求头；客户端未指定时，代理可按设置向上游协商，并选择解压后返回或直接返回压缩响应。上游返回未压缩响应时，代理也可按客户端声明主动压缩。客户端明确拒绝未压缩内容，又不接受任何可用编码时，代理返回 406。Worker 保存上游压缩响应的原始字节，并解压用于展示；范围请求、条件请求及禁止转换的请求保留原有响应协商方式。
+
+数据轮转会把每批最多 5,000 条已结束请求及其关联数据保存为单个 Parquet 文件，再删除数据库记录。当本批原始数据达到约 2 GiB 时，系统会在请求边界结束本批；单条数据超过上限时仍完整保存。设置页支持搜索、分页、下载和删除 Parquet 与已有的 gzip 归档文件。Parquet 的 `record_type` 区分请求行和工具调用行，两者通过 `request_id` 关联；`raw_response` 保存上游响应原始压缩字节。下面的 DuckDB 查询可以跨归档搜索正文，并取回某个会话的请求和工具调用：
+
+```sql
+SELECT id, timestamp, request_body
+FROM read_parquet('retention-archive/*.parquet', union_by_name = true)
+WHERE record_type = 'request' AND regexp_matches(request_body, 'pattern');
+
+WITH records AS (
+  SELECT * FROM read_parquet('retention-archive/*.parquet', union_by_name = true)
+), session_requests AS (
+  SELECT id FROM records WHERE record_type = 'request' AND session_id = 'session-id'
+)
+SELECT records.* FROM records JOIN session_requests ON records.request_id = session_requests.id;
+```
 
 升级说明：实体 schema 发生不兼容变更时（例如新增必填的 `api_endpoint` 列），TypeORM 不会自动迁移历史数据——请直接删除 `--db-path` 指向的旧数据库文件后重启，由应用重建空库。
 

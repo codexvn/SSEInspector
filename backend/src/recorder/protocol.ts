@@ -9,6 +9,8 @@ export interface CaptureMetadata {
   upstreamUrl: string;
   requestHeaders: Record<string, string>;
   contentEncoding?: string;
+  /** 代理向上游实际发送的请求编码；未记录表示未知。 */
+  upstreamRequestEncoding?: string;
   apiType: ApiType;
   apiEndpoint: ApiEndpoint;
   sessionId?: string;
@@ -19,6 +21,8 @@ export interface CaptureMetadata {
 
 export type RecorderRpcMethod =
   | 'requests.list'
+  | 'credentials.list'
+  | 'credentials.setAlias'
   | 'requests.detail'
   | 'requests.prev'
   | 'requests.next'
@@ -27,7 +31,10 @@ export type RecorderRpcMethod =
   | 'tools.list'
   | 'tools.pair'
   | 'retention.run'
+  | 'retention.start'
+  | 'retention.status'
   | 'retention.archives'
+  | 'retention.delete'
   | 'web-auth.configure'
   | 'web-auth.get'
   | 'web-auth.set'
@@ -35,7 +42,9 @@ export type RecorderRpcMethod =
   | 'web-auth.destroy';
 
 export interface RecorderRpcArgs {
-  'requests.list': [number | undefined, number | undefined, RequestListFilter, string | undefined];
+  'requests.list': [number | undefined, number | undefined, RequestListFilter, string | undefined, string | undefined];
+  'credentials.list': [];
+  'credentials.setAlias': [string, string];
   'requests.detail': [string];
   'requests.prev': [string];
   'requests.next': [string];
@@ -44,7 +53,10 @@ export interface RecorderRpcArgs {
   'tools.list': [string];
   'tools.pair': [string, string];
   'retention.run': [];
-  'retention.archives': [];
+  'retention.start': [];
+  'retention.status': [];
+  'retention.archives': [number, number, string];
+  'retention.delete': [string];
   'web-auth.configure': [string | null];
   'web-auth.get': [string];
   'web-auth.set': [string, string, number];
@@ -75,7 +87,7 @@ export type MainToRecorderMessage =
   | { type: 'capture.start'; metadata: CaptureMetadata }
   | { type: 'capture.request_chunk'; id: string; chunk: Uint8Array }
   | { type: 'capture.request_end'; id: string; at: number }
-  | { type: 'capture.response_start'; id: string; status: number; headers: Record<string, string>; streaming: boolean; at: number }
+  | { type: 'capture.response_start'; id: string; status: number; headers: Record<string, string>; streaming: boolean; at: number; clientEncoding?: string }
   | { type: 'capture.response_chunk'; id: string; chunk: Uint8Array; at: number }
   | { type: 'capture.complete'; id: string; at: number }
   | { type: 'capture.closed'; id: string; status: number; reason: CaptureCloseReason; at: number }

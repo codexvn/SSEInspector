@@ -28,6 +28,7 @@ export type RequestListFilter = (typeof RequestListFilter)[keyof typeof RequestL
 /** 后端 RecordSummary 的前端映射 */
 export interface RecordSummary {
   id: string
+  credentialHash?: string
   timestamp: string
   method: string
   model: string
@@ -63,6 +64,13 @@ export interface RecordSummary {
   responseDecodedBytes?: number
 }
 
+/** 凭据筛选项只包含截断后的密钥、完整哈希和用户设置的别名。 */
+export interface CredentialOption {
+  hash: string
+  hint: string
+  alias: string
+}
+
 export interface RecordedRequest {
   id: string
   timestamp: string
@@ -70,6 +78,8 @@ export interface RecordedRequest {
   path: string
   upstreamUrl: string
   requestHeaders: Record<string, string>
+  upstreamRequestEncoding?: string
+  clientResponseEncoding?: string
   responseHeaders?: Record<string, string>
   requestBody: unknown
   responseStatus: number
@@ -149,6 +159,14 @@ export interface SSEEvent {
 }
 
 /** 分流规则：路径前缀 → 上游，数组顺序即优先级 */
+export type CompressionAlgorithm = 'gzip' | 'deflate' | 'br' | 'zstd'
+export interface CompressionOptions {
+  request: CompressionAlgorithm | null
+  response: CompressionAlgorithm[]
+  returnCompressed: boolean
+  compressIdentity: boolean
+}
+
 export interface UpstreamRoute {
   id: string
   name: string
@@ -156,6 +174,7 @@ export interface UpstreamRoute {
   prefix: string
   upstream: string
   upstreamCompression: boolean
+  compression?: CompressionOptions
 }
 
 /** 设置页读回的路由状态：CLI 默认上游、界面持久值与生效值 */
@@ -164,6 +183,7 @@ export interface RoutingState {
   persistedDefault: string | null
   effectiveDefault: string | null
   defaultUpstreamCompression: boolean
+  defaultCompression?: CompressionOptions
   routes: UpstreamRoute[]
 }
 
@@ -171,6 +191,7 @@ export interface RoutingState {
 export interface RoutingSavePayload {
   defaultUpstream: string | null
   defaultUpstreamCompression: boolean
+  defaultCompression?: CompressionOptions
   routes: UpstreamRoute[]
 }
 
@@ -193,13 +214,25 @@ export interface RetentionStatus {
   config: RetentionConfig
   total: number
   archives: RetentionArchiveEntry[]
+  archivesTotal: number
+  archivesPage: number
 }
 
 /** 手动或定时轮转的执行结果 */
 export interface RetentionRunResult {
-  rotated: boolean
+  rotated?: boolean
+  started?: boolean
   enabled?: boolean
   deleted?: number
   archivedFile?: string
   total: number
+}
+
+/** 当前进程中最近一次后台归档的状态。 */
+export interface RetentionTaskStatus {
+  state: 'idle' | 'running' | 'completed' | 'failed'
+  deleted?: number
+  archivedFile?: string
+  total?: number
+  error?: string
 }
