@@ -13,9 +13,8 @@ function bufferOf(r: ReturnType<typeof decompressBuffer>): Buffer {
   return r.buffer;
 }
 
-// zstd 压缩 API 仅 Node 22.15+ / 24+ 可用；低版本运行时跳过 zstd 相关用例（用 as 规避类型差异）
-const zstdCompressSync = (zlib as { zstdCompressSync?: (buf: Buffer) => Buffer }).zstdCompressSync;
-const hasZstd = typeof zstdCompressSync === 'function';
+// 项目要求 Node 22.15+，zstd 压缩 API 与运行时同步提供，不再做能力降级。
+const zstdCompressSync = zlib.zstdCompressSync;
 
 function testIdentity(): void {
   assert.ok(bufferOf(decompressBuffer(JSON_BUF, undefined)).equals(JSON_BUF));
@@ -46,11 +45,7 @@ function testBrotli(): void {
 }
 
 function testZstd(): void {
-  if (!hasZstd) {
-    console.log('  (skip zstd: 当前 Node 运行时不支持，需 Node 22.15+/24+)');
-    return;
-  }
-  const c = zstdCompressSync!(JSON_BUF);
+  const c = zstdCompressSync(JSON_BUF);
   assert.ok(bufferOf(decompressBuffer(c, 'zstd')).equals(JSON_BUF));
   assert.deepEqual(decodeRequestBody(c, 'zstd').parsed, PARSED);
 }
@@ -62,11 +57,9 @@ function testCorruptedNotThrow(): void {
   assert.equal(rg.ok, false);
   if (!rg.ok) assert.match(rg.error, /解压失败/);
 
-  // 损坏 zstd（若运行时支持）
-  if (hasZstd) {
-    const rz = decompressBuffer(garbage, 'zstd');
-    assert.equal(rz.ok, false);
-  }
+  // 损坏 zstd
+  const rz = decompressBuffer(garbage, 'zstd');
+  assert.equal(rz.ok, false);
 
   // decodeRequestBody 对损坏数据：parsed undefined，error 存在，不抛
   const dr = decodeRequestBody(garbage, 'gzip');
@@ -117,10 +110,8 @@ function testCaseAndWhitespace(): void {
   assert.ok(bufferOf(decompressBuffer(gz, 'GZIP')).equals(JSON_BUF));
   // 前后空格
   assert.ok(bufferOf(decompressBuffer(gz, ' gzip ')).equals(JSON_BUF));
-  if (hasZstd) {
-    const z = zstdCompressSync!(JSON_BUF);
-    assert.ok(bufferOf(decompressBuffer(z, ' ZSTD ')).equals(JSON_BUF));
-  }
+  const z = zstdCompressSync(JSON_BUF);
+  assert.ok(bufferOf(decompressBuffer(z, ' ZSTD ')).equals(JSON_BUF));
 }
 
 function testEmptyBuffer(): void {

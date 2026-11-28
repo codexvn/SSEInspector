@@ -23,7 +23,7 @@ npm run test:web-access                                             # 管理鉴�
 npm run test:all                                                    # 全量测试
 ```
 
-运行时要求 Node.js 20.19+ 或 22.12+，不支持 Node.js 21；未列出的其余专项测试脚本见 `package.json`（`test:all` 为全量入口）。技术栈：TypeScript + Express（CJS）+ httpxy + TypeORM/SQLite + Vite/Vue/Monaco + Pino。
+运行时要求 Node.js 22.15 或更高版本（内置 zstd 编解码）；未列出的其余专项测试脚本见 `package.json`（`test:all` 为全量入口）。技术栈：TypeScript + Express（CJS）+ httpxy + TypeORM/SQLite + Vite/Vue/Monaco + Pino。
 
 ## 代理数据面红线
 

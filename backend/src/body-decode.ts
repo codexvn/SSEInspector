@@ -40,10 +40,6 @@ export function decompressBuffer(buf: Buffer, contentEncoding: string | undefine
       case 'br':
         return { ok: true, buffer: zlib.brotliDecompressSync(buf) };
       case 'zstd':
-        // zstd 仅在部分 Node 20+ 运行时可用；不支持时降级，不阻塞透传
-        if (typeof zlib.zstdDecompressSync !== 'function') {
-          return { ok: false, error: `当前 Node 运行时不支持 zstd 解压: ${contentEncoding}` };
-        }
         return { ok: true, buffer: zlib.zstdDecompressSync(buf) };
       default:
         return { ok: false, error: `未知的 content-encoding: ${contentEncoding}` };

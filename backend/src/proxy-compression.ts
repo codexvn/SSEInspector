@@ -8,9 +8,7 @@ export function createEncoder(algorithm: CompressionAlgorithm, streaming = false
     case 'gzip': return zlib.createGzip(streaming ? { flush: zlib.constants.Z_SYNC_FLUSH } : {});
     case 'deflate': return zlib.createDeflate(streaming ? { flush: zlib.constants.Z_SYNC_FLUSH } : {});
     case 'br': return zlib.createBrotliCompress(streaming ? { flush: zlib.constants.BROTLI_OPERATION_FLUSH } : {});
-    case 'zstd':
-      if (typeof zlib.createZstdCompress !== 'function') throw new Error('当前 Node.js 运行时不支持 zstd 压缩');
-      return zlib.createZstdCompress(streaming ? { flush: zlib.constants.ZSTD_e_flush } : {});
+    case 'zstd': return zlib.createZstdCompress(streaming ? { flush: zlib.constants.ZSTD_e_flush } : {});
   }
 }
 
@@ -20,7 +18,7 @@ function createDecoder(encoding: string): Transform | undefined {
     case 'gzip': case 'x-gzip': return zlib.createGunzip();
     case 'deflate': return zlib.createInflate();
     case 'br': return zlib.createBrotliDecompress();
-    case 'zstd': return typeof zlib.createZstdDecompress === 'function' ? zlib.createZstdDecompress() : undefined;
+    case 'zstd': return zlib.createZstdDecompress();
     default: return undefined;
   }
 }
@@ -110,8 +108,7 @@ export function planResponseEncoding(
   const upstreamEncoding = upstreamContentEncoding?.trim().toLowerCase() || 'identity';
   const codings = upstreamEncoding.split(',').map(value => value.trim()).filter(value => value && value !== 'identity');
   const encoded = codings.length > 0;
-  const sourceCanDecode = codings.every(coding => ['gzip', 'x-gzip', 'deflate', 'br'].includes(coding)
-    || (coding === 'zstd' && typeof zlib.createZstdDecompress === 'function'));
+  const sourceCanDecode = codings.every(coding => ['gzip', 'x-gzip', 'deflate', 'br', 'zstd'].includes(coding));
   const passthrough: ResponseEncodingPlan = { kind: 'passthrough', encoding: upstreamEncoding };
 
   if (clientAcceptEncoding === undefined) {
@@ -123,8 +120,7 @@ export function planResponseEncoding(
 
   const weights = encodingWeights(clientAcceptEncoding);
   const supported: CompressionAlgorithm[] = ['gzip', 'br', 'zstd', 'deflate'];
-  const available = supported.filter(algorithm => algorithm !== 'zstd' || typeof zlib.createZstdCompress === 'function');
-  const preferred = preferredEncoding(clientAcceptEncoding, available);
+  const preferred = preferredEncoding(clientAcceptEncoding, supported);
   const preferredQuality = preferred ? encodingQuality(weights, preferred) : 0;
   const identityQuality = weights.get('identity');
   // 客户端显式将 identity 设为更高优先级时，不应为了压缩覆盖这一偏好。

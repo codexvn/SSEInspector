@@ -15,7 +15,6 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { createZstdCompress } from 'node:zlib';
 import { config } from './config';
 import { getLogger, serializeError } from './logger';
 
@@ -60,8 +59,6 @@ export interface RoutingState {
   cliUpstream: string | null;
   persistedDefault: string | null;
   effectiveDefault: string | null;
-  /** 当前运行时是否提供 zstd 编码能力。 */
-  zstdAvailable: boolean;
   defaultUpstreamCompression: boolean;
   defaultCompression?: CompressionOptions;
   routes: UpstreamRoute[];
@@ -191,7 +188,6 @@ export function getRoutingState(): RoutingState {
     cliUpstream: rt.cliUpstream,
     persistedDefault: rt.persisted.defaultUpstream,
     effectiveDefault: rt.effectiveDefault,
-    zstdAvailable: typeof createZstdCompress === 'function',
     defaultUpstreamCompression: rt.persisted.defaultUpstreamCompression ?? false,
     ...(rt.persisted.defaultCompression ? { defaultCompression: rt.persisted.defaultCompression } : {}),
     routes: rt.persisted.routes.map(route => ({ ...route })),

@@ -71,7 +71,7 @@ function emptyCompression(legacy = false): CompressionOptions {
 
 /** 新建上游的默认值：默认与上游协商压缩响应，让下行流量在启用后即得到优化。 */
 function newCompressionDefaults(): CompressionOptions {
-  return { request: null, response: state.value?.zstdAvailable === false ? ['gzip', 'br'] : ['gzip', 'br', 'zstd'], returnCompressed: false }
+  return { request: null, response: ['gzip', 'br', 'zstd'], returnCompressed: false }
 }
 
 function normalizeRoutes(items: UpstreamRoute[]): UpstreamRoute[] {
@@ -394,7 +394,7 @@ async function downloadArchive(name: string): Promise<void> {
             CLI --upstream 已指定 {{ state?.cliUpstream }}，本次运行以此地址为准；压缩设置仍然生效。
           </span>
         </div>
-        <CompressionSettings :options="defaultCompression" :zstd-available="state?.zstdAvailable" />
+        <CompressionSettings :options="defaultCompression" />
       </section>
 
       <section v-show="settingsTab === 'routing'" class="card">
@@ -421,7 +421,7 @@ async function downloadArchive(name: string): Promise<void> {
               <label>路径前缀 <input v-model="route.prefix" class="text-input mono" placeholder="/v1/messages" /></label>
               <label class="upstream-field">上游地址 <input v-model="route.upstream" class="text-input mono" placeholder="http://host:port" /></label>
             </div>
-            <details class="route-compression"><summary>压缩设置 <span>{{ route.compression?.request || '请求透传' }} · 响应 {{ route.compression?.response.length ? route.compression.response.join(' / ') : '不主动协商' }}</span></summary><CompressionSettings v-if="route.compression" :options="route.compression" :zstd-available="state?.zstdAvailable" /></details>
+            <details class="route-compression"><summary>压缩设置 <span>{{ route.compression?.request || '请求透传' }} · 响应 {{ route.compression?.response.length ? route.compression.response.join(' / ') : '不主动协商' }}</span></summary><CompressionSettings v-if="route.compression" :options="route.compression" /></details>
           </article>
         </div>
         <div v-else class="empty-rules">暂无规则。请求会使用默认上游；未配置默认上游时，请求会被拒绝。</div>
@@ -431,7 +431,7 @@ async function downloadArchive(name: string): Promise<void> {
           <label>名称 <input v-model="adding.name" class="text-input" placeholder="可选" /></label>
           <label>路径前缀 <input v-model="adding.prefix" class="text-input mono" placeholder="例如 /beta" /></label>
           <label class="add-upstream">上游地址 <input v-model="adding.upstream" class="text-input mono" placeholder="例如 http://host:port" /></label>
-          <p class="hint add-hint">新规则默认与上游协商 gzip、br{{ state?.zstdAvailable === false ? '' : '、zstd' }} 压缩响应，添加后可在规则中调整。</p>
+          <p class="hint add-hint">新规则默认与上游协商 gzip、br、zstd 压缩响应，添加后可在规则中调整。</p>
           <div class="add-actions"><span></span><button class="mini-btn" @click="addRoute">添加规则</button></div>
         </div>
         <div v-if="addError" class="error">{{ addError }}</div>

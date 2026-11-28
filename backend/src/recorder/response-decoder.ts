@@ -45,8 +45,7 @@ export class ResponseDecoder {
   constructor(contentEncoding: string) {
     const encodings = contentEncoding.split(',').map(value => value.trim().toLowerCase()).reverse();
     for (const encoding of encodings) {
-      if (!['identity', 'gzip', 'x-gzip', 'deflate', 'br'].includes(encoding)
-        && !(encoding === 'zstd' && typeof zlib.createZstdDecompress === 'function')) {
+      if (!['identity', 'gzip', 'x-gzip', 'deflate', 'br', 'zstd'].includes(encoding)) {
         throw new Error(`当前运行时不支持的响应内容编码: ${encoding}`);
       }
     }
@@ -54,7 +53,7 @@ export class ResponseDecoder {
       if (encoding === 'gzip' || encoding === 'x-gzip') return zlib.createGunzip();
       if (encoding === 'deflate') return new DeflateDecoder();
       if (encoding === 'br') return zlib.createBrotliDecompress();
-      if (encoding === 'zstd' && typeof zlib.createZstdDecompress === 'function') return zlib.createZstdDecompress();
+      if (encoding === 'zstd') return zlib.createZstdDecompress();
       throw new Error(`当前运行时不支持的响应内容编码: ${encoding}`);
     });
     if (this.streams.length === 0) throw new Error('无可用的响应内容编码');

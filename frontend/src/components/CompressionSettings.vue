@@ -3,7 +3,7 @@ import { computed } from 'vue'
 import type { CompressionOptions } from '../types'
 
 /** 父页面持有草稿；各上游的压缩配置独立保存。 */
-const props = defineProps<{ options: CompressionOptions; zstdAvailable?: boolean }>()
+const props = defineProps<{ options: CompressionOptions }>()
 
 /** 客户端未发送 Accept-Encoding 时，可选择解压或透传上游响应。 */
 type DeliveryMode = 'decompress' | 'passthrough'
@@ -19,15 +19,14 @@ const ALGORITHMS = ['gzip', 'br', 'zstd', 'deflate'] as const
 const negotiationEnabled = computed(() => props.options.response.length > 0)
 
 function setNegotiation(enabled: boolean): void {
-  props.options.response = enabled ? (props.zstdAvailable === false ? ['gzip', 'br'] : ['gzip', 'br', 'zstd']) : []
+  props.options.response = enabled ? ['gzip', 'br', 'zstd'] : []
 }
 
 /** 链路图显示配置意图；实际编码仍由客户端声明和上游响应共同决定。 */
 const requestLabel = computed(() => props.options.request ? '代理压缩请求' : '原样转发')
 const negotiateLabel = computed(() => {
   if (!negotiationEnabled.value) return '不主动协商'
-  const algorithms = props.options.response.map(algorithm => algorithm === 'zstd' && props.zstdAvailable === false ? 'zstd（仅透传）' : algorithm)
-  return `协商 ${algorithms.join(' / ')}`
+  return `协商 ${props.options.response.join(' / ')}`
 })
 
 /** 缺少 Accept-Encoding 与请求头为空不同；实际编码由上游响应和客户端声明共同决定。 */
@@ -69,10 +68,9 @@ const clientCases = computed(() => {
               <option value="gzip">gzip</option>
               <option value="deflate">deflate</option>
               <option value="br">br</option>
-              <option value="zstd" :disabled="zstdAvailable === false">zstd{{ zstdAvailable === false ? '（当前不可用）' : '' }}</option>
+              <option value="zstd">zstd</option>
             </select>
             <span class="wire-hint">已压缩的请求原样透传。</span>
-            <span v-if="zstdAvailable === false && options.request === 'zstd'" class="wire-hint">当前运行时不支持 zstd，请更换编码或升级 Node.js。</span>
           </div>
           <div class="node edge">上游</div>
         </div>
@@ -87,10 +85,9 @@ const clientCases = computed(() => {
             <div class="wire-controls">
               <button type="button" class="wire-toggle" :aria-pressed="negotiationEnabled" @click="setNegotiation(!negotiationEnabled)">{{ negotiationEnabled ? '协商已开启' : '协商未开启' }}</button>
               <label v-for="algorithm in ALGORITHMS" :key="algorithm" class="algorithm" :class="{ selected: options.response.includes(algorithm), off: !negotiationEnabled }">
-                <input v-model="options.response" type="checkbox" :value="algorithm" :disabled="!negotiationEnabled" />{{ algorithm }}{{ algorithm === 'zstd' && zstdAvailable === false ? '（仅透传）' : '' }}
+                <input v-model="options.response" type="checkbox" :value="algorithm" :disabled="!negotiationEnabled" />{{ algorithm }}
               </label>
             </div>
-            <span v-if="zstdAvailable === false && options.response.includes('zstd')" class="wire-hint">当前运行时无法编解码 zstd，仅在客户端可以直接接收时协商；代理无法解析该响应。</span>
           </div>
           <div class="node proxy">代理</div>
           <div class="wire configurable outbound" :class="{ active: deliveryMode === 'passthrough' }">

@@ -117,11 +117,11 @@ HTTP 流量场景共用同一条 `forward()` 管线，差异只在入口判定�
 
 ### 压缩响应与可选转发解压
 
-Worker 按响应的 `Content-Encoding` 增量解压 gzip、deflate、br 和运行时支持的 zstd，按编码相反的顺序处理多层编码。解压结果用于展示和协议解析，线上压缩字节写入独立的 `raw_responses` 表，并与请求记录一起事务提交；轮转归档逐条读取这些字节，删除记录时由外键级联删除。解压不设置总量限制，展示和协议解析仍需在内存中保存解压后的内容；压缩数据损坏时保留已收到的原始字节并标记解压错误。
+Worker 按响应的 `Content-Encoding` 增量解压 gzip、deflate、br 和 zstd，按编码相反的顺序处理多层编码。解压结果用于展示和协议解析，线上压缩字节写入独立的 `raw_responses` 表，并与请求记录一起事务提交；轮转归档逐条读取这些字节，删除记录时由外键级联删除。解压不设置总量限制，展示和协议解析仍需在内存中保存解压后的内容；压缩数据损坏时保留已收到的原始字节并标记解压错误。
 
-默认上游和各条分流规则分别维护压缩设置，保存在 `routing.json` 中，并在设置页保存后即时生效；CLI 覆盖默认上游地址时，默认上游的压缩设置仍然生效。代理按配置独立向上游声明支持的编码，上游可以选择不压缩。新建上游默认与上游协商 gzip、br 和运行时支持的 zstd。
+默认上游和各条分流规则分别维护压缩设置，保存在 `routing.json` 中，并在设置页保存后即时生效；CLI 覆盖默认上游地址时，默认上游的压缩设置仍然生效。代理按配置独立向上游声明支持的编码，上游可以选择不压缩。新建上游默认与上游协商 gzip、br 和 zstd。
 
-运行时不支持 zstd 编解码时，只有客户端声明接受 zstd，或者未声明编码且配置为透传时，代理才向上游声明 zstd；其他情况下使用其余已选编码，如果没有可用编码则返回 503。需要将未压缩请求压缩为 zstd 而运行时不支持时，代理返回 503；Worker 保存已接收的压缩字节，运行时无法解码的内容不能用于解析。
+设置页只按配置展示协商编码；四种编码都由代理编解码，不存在只能透传的编码。Worker 保存已接收的压缩字节，任何已支持编码都能解压用于解析；重写配置后立即生效。
 
 客户端发送 `Accept-Encoding` 时，代理按可接受编码和权重透传或流式转换响应；上游未压缩时，代理根据客户端的编码权重决定是否压缩。客户端未发送请求头时，代理按设置解压或透传，无论代理是否主动向上游协商。204、205 和 304 响应无需转换编码；响应需要选择编码而客户端拒绝所有可用编码时，代理返回 406 并记录该结果，此时上游可能已经执行该请求。
 
@@ -189,7 +189,7 @@ DuckDB 使用系统临时目录中的磁盘数据库暂存，内存上限按主�
 
 `proxy.ts` 的 `forward()` 是唯一转发入口，`handleProxy` 与 `handlePassthrough` 只差一个 `EndpointDefinition` 参数——注册表命中与未命中共用同一条 capture 管线，均生成 UUID 并录制。默认由 httpxy 管理转发与连接；请求和响应需要转换编码时使用流式压缩或解压管道，录制仍保留转换前的请求字节与上游原始响应。共同参数为 `changeOrigin: true`、`xfwd: false`；数据面不引入手写 `http.request` 或 `res.write` 循环。客户端先关闭时由 httpxy 终止上游连接，只记录 `downstream_closed`；上游异常才输出转发失败日志。
 
-压缩选项分别作用于默认上游和分流规则，支持 gzip、deflate、br 与运行时提供的 zstd。上游响应协商独立于客户端声明；客户端已发送 `Accept-Encoding` 时，代理根据其可接受编码转换或透传响应，未发送时则按设置解压或透传。请求已携带内容编码时原样透传，未压缩请求可配置为向上游压缩；包含禁止转换声明或正文校验信息的请求会被拒绝。详情页展示两段连接的实际编码，历史记录缺少实际编码时显示未知。
+压缩选项分别作用于默认上游和分流规则，支持 gzip、deflate、br 与 zstd。上游响应协商独立于客户端声明；客户端已发送 `Accept-Encoding` 时，代理根据其可接受编码转换或透传响应，未发送时则按设置解压或透传。请求已携带内容编码时原样透传，未压缩请求可配置为向上游压缩；包含禁止转换声明或正文校验信息的请求会被拒绝。详情页展示两段连接的实际编码，历史记录缺少实际编码时显示未知。
 
 ### 主进程：内部 API 与前端托管
 
@@ -305,7 +305,7 @@ TypeORM 以 `synchronize: true` 同步 schema，不维护 migration；实体不�
 
 ## 运行方式与打包
 
-开发模式：`npm start -- --upstream http://localhost:8000 --db-path ./data.db --host 0.0.0.0 --web-host 0.0.0.0 --web-port 3001`（同进程 tsx 加载 TS 源码，前端 HMR 由 vite-express 提供）。生产模式：`npm run build:all` 后执行 `node bin/sse-inspector.js`，或直接 `npx` GitHub Release tarball。`--db-path`、`--host`、`--web-host` 和 `--web-port` 为必填参数；其他 CLI 参数包括 `--upstream`、`--port`、`--web-password`、`--web-trust-proxy`、`--dev` 和 `-h/--help`。多上游分流规则与持久化默认上游经设置页维护，保存在数据库同目录的 `routing.json`。运行时要求 Node.js 20.19+ 或 22.12+，不支持 21。
+开发模式：`npm start -- --upstream http://localhost:8000 --db-path ./data.db --host 0.0.0.0 --web-host 0.0.0.0 --web-port 3001`（同进程 tsx 加载 TS 源码，前端 HMR 由 vite-express 提供）。生产模式：`npm run build:all` 后执行 `node bin/sse-inspector.js`，或直接 `npx` GitHub Release tarball。`--db-path`、`--host`、`--web-host` 和 `--web-port` 为必填参数；其他 CLI 参数包括 `--upstream`、`--port`、`--web-password`、`--web-trust-proxy`、`--dev` 和 `-h/--help`。多上游分流规则与持久化默认上游经设置页维护，保存在数据库同目录的 `routing.json`。运行时要求 Node.js 22.15 或更高版本，zstd 编解码依赖该版本内置的 zlib 实现。
 
 日志经 `LOG_FORMAT`（pretty / json，默认 pretty）与 `LOG_LEVEL`（默认 info）控制，非法值在启动阶段失败。打包以 GitHub Release tarball 分发（不发 npm）：push `v*` tag 触发 `.github/workflows/release.yml`，产物含 `bin/`、`dist/`、`frontend/dist/`；`better-sqlite3` 为原生模块，`npx` 时由 npm 下载预编译二进制，小众平台可能触发 node-gyp 编译。
 

@@ -4,7 +4,6 @@ import type { IncomingHttpHeaders, IncomingMessage, ServerResponse } from 'http'
 import type { ProxyServer } from 'httpxy' with { 'resolution-mode': 'import' };
 import { Duplex, Transform } from 'stream';
 import { pipeline } from 'node:stream';
-import { createZstdCompress } from 'node:zlib';
 import { EndpointDefinition } from './endpoints';
 import { formatErrorChain, getLogger, serializeError } from './logger';
 import { resolveUpstream } from './routing';
@@ -21,7 +20,7 @@ import {
 import { ApiEndpoint, ApiType } from './types';
 import { removeWebSessionCookie } from './web-auth-cookie';
 import { extractSessionId, filterHeaders, flattenHeaders } from './proxy-headers';
-import { createContentDecoder, createEncoder, planResponseEncoding, preferredEncoding, rejectsIdentity } from './proxy-compression';
+import { createContentDecoder, createEncoder, planResponseEncoding } from './proxy-compression';
 import type { ResponseEncodingPlan } from './proxy-compression';
 import type { CompressionOptions } from './routing';
 
@@ -79,17 +78,9 @@ async function forward(req: Request, res: Response, endpointDefinition?: Endpoin
   const requestEncoding = firstHeader(req.headers['content-encoding'])?.trim().toLowerCase();
   const requestAlgorithm = resolved.compression?.request;
   const configuredResponseAlgorithms = resolved.compression?.response ?? (resolved.upstreamCompression ? ['gzip'] : []);
-  const zstdAvailable = typeof createZstdCompress === 'function';
   const clientAcceptEncoding = firstHeader(req.headers['accept-encoding']);
-  const canPassZstd = clientAcceptEncoding === undefined
-    ? resolved.compression?.returnCompressed === true
-    : preferredEncoding(clientAcceptEncoding, ['zstd']) === 'zstd';
-  // 客户端只接受 zstd 且代理无法编码时，不能让上游选择无法交付的其他表示。
-  const requireZstdPassthrough = !zstdAvailable && clientAcceptEncoding !== undefined && canPassZstd
-    && rejectsIdentity(clientAcceptEncoding) && !preferredEncoding(clientAcceptEncoding, ['gzip', 'br', 'deflate']);
-  const responseAlgorithms = configuredResponseAlgorithms.filter(algorithm =>
-    (algorithm !== 'zstd' || zstdAvailable || canPassZstd) && (!requireZstdPassthrough || algorithm === 'zstd'));
-  const upstreamAcceptEncoding = `${responseAlgorithms.join(', ')}${requireZstdPassthrough ? ', identity;q=0' : ''}`;
+  const responseAlgorithms = configuredResponseAlgorithms;
+  const upstreamAcceptEncoding = responseAlgorithms.join(', ');
   const responseTransformAllowed = !['range', 'if-range', 'if-match', 'if-none-match', 'if-modified-since', 'if-unmodified-since'].some(name => req.headers[name] !== undefined)
     && !/\bno-transform\b/i.test(firstHeader(req.headers['cache-control']) ?? '');
   const hasRequestBody = req.headers['transfer-encoding'] !== undefined && requestAlgorithm && (!requestEncoding || requestEncoding === 'identity')
@@ -102,9 +93,8 @@ async function forward(req: Request, res: Response, endpointDefinition?: Endpoin
     res.status(409).json({ error: '请求包含禁止转换的声明或正文校验信息，无法压缩转发' });
     return;
   }
-  if ((!zstdAvailable && compressRequest && requestAlgorithm === 'zstd')
-    || (responseTransformAllowed && configuredResponseAlgorithms.length > 0 && responseAlgorithms.length === 0)) {
-    res.status(503).json({ error: '当前 Node.js 运行时不支持 zstd，请升级后重试' });
+  if (responseTransformAllowed && configuredResponseAlgorithms.length > 0 && responseAlgorithms.length === 0) {
+    res.status(503).json({ error: '未选择任何可用的响应编码' });
     return;
   }
 

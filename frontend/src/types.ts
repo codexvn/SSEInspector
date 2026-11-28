@@ -181,7 +181,6 @@ export interface RoutingState {
   cliUpstream: string | null
   persistedDefault: string | null
   effectiveDefault: string | null
-  zstdAvailable: boolean
   defaultUpstreamCompression: boolean
   defaultCompression?: CompressionOptions
   routes: UpstreamRoute[]

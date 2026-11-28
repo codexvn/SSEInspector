@@ -268,7 +268,7 @@ async function main(): Promise<void> {
       compressionHeaders.push(req.headers['accept-encoding'])
       req.resume()
       req.on('end', () => {
-        if (req.headers['accept-encoding'] === 'gzip') {
+        if (req.headers['accept-encoding']?.split(',').some(value => value.trim() === 'gzip')) {
           res.writeHead(200, { 'content-type': 'text/plain', 'content-encoding': 'gzip', 'content-length': String(compressedBody.length), etag: '"compressed"', ...(req.url?.includes('no-transform') ? { 'cache-control': 'no-transform' } : {}) })
           res.end(compressedBody)
         } else {
@@ -573,43 +573,23 @@ assert.equal(requestWireBodies.length, bodiesBeforeUpstreamFailure, '上游中�
     assert.equal(noBodyWithRejectedEncodings.status, status, '无正文响应无需选择内容编码')
     assert.equal(noBodyWithRejectedEncodings.body.length, 0)
   }
-  // 旧版 Node.js 不支持 zstd 时，仍可使用同一配置中其他可用算法。
-  const zstdCompress = Object.getOwnPropertyDescriptor(zlib, 'createZstdCompress')!
-  const zstdDecompress = Object.getOwnPropertyDescriptor(zlib, 'createZstdDecompress')!
-  try {
-    Object.defineProperty(zlib, 'createZstdCompress', { ...zstdCompress, value: undefined })
-    Object.defineProperty(zlib, 'createZstdDecompress', { ...zstdDecompress, value: undefined })
-    assert.equal(getRoutingState().zstdAvailable, false, '设置页必须能够识别运行时不支持 zstd')
-    replaceRoutingConfig({ defaultUpstream: null, defaultCompression: { ...options, response: ['gzip', 'zstd'] }, routes: [] })
-    const supportedCodec = await fetchCompression({ 'accept-encoding': 'gzip' })
-    assert.equal(supportedCodec.status, 200)
-    assert.equal(compressionHeaders.at(-1), 'gzip', '不支持 zstd 时应只向上游声明可用编码')
-    assert.deepEqual(zlib.gunzipSync(supportedCodec.body), compressedText)
-    const clientAcceptsZstd = await fetchCompression({ 'accept-encoding': 'zstd, identity;q=0' }, '', 'zstd-response')
-    assert.equal(clientAcceptsZstd.status, 200)
-    assert.equal(compressionHeaders.at(-1), 'zstd, identity;q=0', '客户端只接受 zstd 时应避免协商其他编码')
-    assert.equal(clientAcceptsZstd.headers['content-encoding'], 'zstd')
-    assert.deepEqual(clientAcceptsZstd.body, zlib.zstdCompressSync(compressedText))
-    const restrictedOffer = await fetchCompression({ 'accept-encoding': 'zstd, identity;q=0' }, '', 'prefer-gzip-response')
-    assert.equal(compressionHeaders.at(-1), 'zstd, identity;q=0', '必须避免上游选择客户端不接受的编码')
-    assert.equal(restrictedOffer.status, 200)
-    assert.equal(restrictedOffer.headers['content-encoding'], 'zstd')
-    replaceRoutingConfig({ defaultUpstream: null, defaultCompression: { ...options, response: ['zstd'] }, routes: [] })
-    const unsupportedCodec = await fetchCompression({ 'accept-encoding': 'gzip' })
-    assert.equal(unsupportedCodec.status, 503)
-    const onlyZstd = await fetchCompression({ 'accept-encoding': 'zstd, identity;q=0' }, '', 'zstd-response')
-    assert.equal(onlyZstd.status, 200, '客户端接受 zstd 时不需要代理编解码')
-    assert.equal(onlyZstd.headers['content-encoding'], 'zstd')
-    replaceRoutingConfig({ defaultUpstream: null, defaultCompression: { ...options, response: ['zstd'], returnCompressed: true }, routes: [] })
-    const undeclaredPassthrough = await fetchCompression({}, '', 'zstd-response')
-    assert.equal(undeclaredPassthrough.status, 200, '客户端未声明且允许透传时不需要代理编解码')
-    assert.equal(undeclaredPassthrough.headers['content-encoding'], 'zstd')
-  } finally {
-    Object.defineProperty(zlib, 'createZstdCompress', zstdCompress)
-    Object.defineProperty(zlib, 'createZstdDecompress', zstdDecompress)
-    replaceRoutingConfig({ defaultUpstream: null, defaultCompression: options, routes: [] })
-  }
-  assert.equal(getRoutingState().zstdAvailable, true)
+  // 运行时只支持内置 zstd 的新版 Node.js，不再保留缺能力时的降级分支。
+  replaceRoutingConfig({ defaultUpstream: null, defaultCompression: { ...options, response: ['gzip', 'zstd'] }, routes: [] })
+  const mixedCodec = await fetchCompression({ 'accept-encoding': 'gzip' })
+  assert.equal(mixedCodec.status, 200)
+  assert.equal(compressionHeaders.at(-1), 'gzip, zstd', '按配置向上游声明全部响应编码')
+  assert.deepEqual(zlib.gunzipSync(mixedCodec.body), compressedText)
+  const clientAcceptsZstd = await fetchCompression({ 'accept-encoding': 'zstd, identity;q=0' }, '', 'zstd-response')
+  assert.equal(clientAcceptsZstd.status, 200)
+  assert.equal(clientAcceptsZstd.headers['content-encoding'], 'zstd')
+  assert.deepEqual(zlib.zstdDecompressSync(clientAcceptsZstd.body), compressedText)
+  replaceRoutingConfig({ defaultUpstream: null, defaultCompression: { ...options, response: ['zstd'], returnCompressed: true }, routes: [] })
+  const undeclaredPassthrough = await fetchCompression({}, '', 'zstd-response')
+  assert.equal(undeclaredPassthrough.status, 200, '客户端未声明且允许透传时不需要代理编解码')
+  assert.equal(undeclaredPassthrough.headers['content-encoding'], 'zstd')
+  assert.deepEqual(zlib.zstdDecompressSync(undeclaredPassthrough.body), compressedText)
+  replaceRoutingConfig({ defaultUpstream: null, defaultCompression: options, routes: [] })
+  assert.equal('zstdAvailable' in getRoutingState(), false, '运行时能力探测已从路由状态中移除')
   const customAccepted = await fetchCompression({ 'accept-encoding': 'custom-codec' }, '', 'unknown-response')
   assert.equal(customAccepted.headers['content-encoding'], 'custom-codec')
   assert.deepEqual(customAccepted.body, compressedText)
