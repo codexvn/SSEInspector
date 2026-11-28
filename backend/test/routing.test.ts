@@ -158,6 +158,16 @@ assert.equal(resolveUpstream('/compressed/x')!.upstreamCompression, true);
 assert.equal(resolveUpstream('/plain/x')!.upstreamCompression, false);
 assert.ok(!validateRoutingConfig({ defaultUpstream: null, defaultUpstreamCompression: 'true', routes: [] }).ok);
 assert.ok(!validateRoutingConfig({ defaultUpstream: null, routes: [{ id: 'x', enabled: true, prefix: '/x', upstream: 'http://x', upstreamCompression: 1 }] }).ok);
+// 旧配置中的主动压缩开关不再影响客户端协商，但读取旧配置时应保留未声明编码时的处理方式。
+const legacyCompression = validateRoutingConfig({
+  defaultUpstream: null,
+  defaultCompression: { request: null, response: ['gzip'], returnCompressed: true, compressIdentity: false },
+  routes: [],
+});
+assert.ok(legacyCompression.ok);
+if (legacyCompression.ok) {
+  assert.deepEqual(legacyCompression.config.defaultCompression, { request: null, response: ['gzip'], returnCompressed: true });
+}
 
 // ---- 清理临时目录 ----
 for (const dir of tempDirs) fs.rmSync(dir, { recursive: true, force: true });

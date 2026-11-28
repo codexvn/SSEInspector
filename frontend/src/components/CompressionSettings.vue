@@ -3,66 +3,51 @@ import { computed } from 'vue'
 import type { CompressionOptions } from '../types'
 
 /** 父页面持有草稿；各上游的压缩配置独立保存。 */
-const props = defineProps<{ options: CompressionOptions }>()
+const props = defineProps<{ options: CompressionOptions; zstdAvailable?: boolean }>()
 
-/**
- * 界面按「减少哪一段流量」组织，一个意图对应后端的两个开关：
- * 「向上游协商」让上游返回压缩内容；「直接返回压缩内容」进一步避免代理到客户端这一段解压后变大。
- * 未压缩的上游响应只在「直接返回压缩内容」时才由代理压缩。
- */
-type DeliveryMode = 'negotiate' | 'compressed'
+/** 客户端未发送 Accept-Encoding 时，可选择解压或透传上游响应。 */
+type DeliveryMode = 'decompress' | 'passthrough'
 
 const deliveryMode = computed<DeliveryMode>({
-  get: () => props.options.returnCompressed ? 'compressed' : 'negotiate',
-  set: mode => {
-    const compressed = mode === 'compressed'
-    props.options.returnCompressed = compressed
-    props.options.compressIdentity = compressed
-  },
+  get: () => props.options.returnCompressed ? 'passthrough' : 'decompress',
+  set: mode => { props.options.returnCompressed = mode === 'passthrough' },
 })
 
 const ALGORITHMS = ['gzip', 'br', 'zstd', 'deflate'] as const
 
-/** 任一响应编码被勾选后，客户端与上游之间才存在压缩协商。 */
+/** 响应编码只决定代理向上游声明的编码。 */
 const negotiationEnabled = computed(() => props.options.response.length > 0)
 
 function setNegotiation(enabled: boolean): void {
-  props.options.response = enabled ? ['gzip', 'br', 'zstd'] : []
-  if (!enabled) deliveryMode.value = 'negotiate'
+  props.options.response = enabled ? (props.zstdAvailable === false ? ['gzip', 'br'] : ['gzip', 'br', 'zstd']) : []
 }
 
-/** 链路图只呈现代理已经做出的结论，用户不需要把开关翻译成行为。 */
+/** 链路图显示配置意图；实际编码仍由客户端声明和上游响应共同决定。 */
 const requestLabel = computed(() => props.options.request ? '代理压缩请求' : '原样转发')
-const negotiateLabel = computed(() => negotiationEnabled.value ? props.options.response.join(' / ') : '不协商')
-
-/** 代理到客户端这一段的结果由「是否协商」和「交付方式」共同决定。 */
-const deliveryLabel = computed(() => {
-  if (!negotiationEnabled.value) return '原样返回'
-  return deliveryMode.value === 'compressed' ? '压缩内容' : '未压缩内容'
+const negotiateLabel = computed(() => {
+  if (!negotiationEnabled.value) return '不主动协商'
+  const algorithms = props.options.response.map(algorithm => algorithm === 'zstd' && props.zstdAvailable === false ? 'zstd（仅透传）' : algorithm)
+  return `协商 ${algorithms.join(' / ')}`
 })
 
-/**
- * 客户端是否声明 Accept-Encoding 决定代理的介入程度，这是用户最容易误解的一点，
- * 因此直接把两种情形并列展示，而不是藏在说明文字里。
- */
+/** 缺少 Accept-Encoding 与请求头为空不同；实际编码由上游响应和客户端声明共同决定。 */
 const clientCases = computed(() => {
-  const negotiated = negotiationEnabled.value
-  const direct = deliveryMode.value === 'compressed'
-  const offer = props.options.response.join(' / ') || '无可用编码'
+  const direct = deliveryMode.value === 'passthrough'
   return [
     {
-      condition: '客户端未声明可接受编码',
-      result: negotiated ? deliveryLabel.value : '原样返回',
-      note: negotiated
-        ? (direct ? `代理向上游协商 ${offer}，压缩字节直接交给客户端；上游未压缩时由代理压缩。` : `代理向上游协商 ${offer}，解压后把未压缩内容交给客户端。`)
-        : '代理不介入，上游返回什么就转发什么。',
+      condition: '未提供 Accept-Encoding',
+      result: direct ? '透传上游响应' : '按需解压',
+      note: direct ? '客户端需要能够解码上游返回的内容。' : '上游返回压缩内容时，代理解压后返回。',
     },
     {
-      condition: '客户端已声明可接受编码',
-      result: direct ? '按客户端声明' : '上游编码原样透传',
-      note: direct
-        ? '上游未压缩时，代理按客户端声明压缩。'
-        : '代理把客户端的声明原样转交上游，不改变响应编码。',
+      condition: '请求头为空或只允许 identity',
+      result: '未压缩内容',
+      note: '上游返回压缩内容时，代理解压后返回。',
+    },
+    {
+      condition: '声明接受压缩编码',
+      result: '自动匹配客户端',
+      note: '代理优先满足客户端的编码权重；上游编码合适时透传，否则进行转换。',
     },
   ]
 })
@@ -84,9 +69,10 @@ const clientCases = computed(() => {
               <option value="gzip">gzip</option>
               <option value="deflate">deflate</option>
               <option value="br">br</option>
-              <option value="zstd">zstd</option>
+              <option value="zstd" :disabled="zstdAvailable === false">zstd{{ zstdAvailable === false ? '（当前不可用）' : '' }}</option>
             </select>
             <span class="wire-hint">已压缩的请求原样透传。</span>
+            <span v-if="zstdAvailable === false && options.request === 'zstd'" class="wire-hint">当前运行时不支持 zstd，请更换编码或升级 Node.js。</span>
           </div>
           <div class="node edge">上游</div>
         </div>
@@ -101,28 +87,31 @@ const clientCases = computed(() => {
             <div class="wire-controls">
               <button type="button" class="wire-toggle" :aria-pressed="negotiationEnabled" @click="setNegotiation(!negotiationEnabled)">{{ negotiationEnabled ? '协商已开启' : '协商未开启' }}</button>
               <label v-for="algorithm in ALGORITHMS" :key="algorithm" class="algorithm" :class="{ selected: options.response.includes(algorithm), off: !negotiationEnabled }">
-                <input v-model="options.response" type="checkbox" :value="algorithm" :disabled="!negotiationEnabled" />{{ algorithm }}
+                <input v-model="options.response" type="checkbox" :value="algorithm" :disabled="!negotiationEnabled" />{{ algorithm }}{{ algorithm === 'zstd' && zstdAvailable === false ? '（仅透传）' : '' }}
               </label>
             </div>
+            <span v-if="zstdAvailable === false && options.response.includes('zstd')" class="wire-hint">当前运行时无法编解码 zstd，仅在客户端可以直接接收时协商；代理无法解析该响应。</span>
           </div>
           <div class="node proxy">代理</div>
-          <div class="wire configurable outbound" :class="{ active: deliveryMode === 'compressed' }">
-            <span class="wire-state">{{ deliveryLabel }}</span>
+          <div class="wire configurable outbound" :class="{ active: deliveryMode === 'passthrough' }">
+            <span class="wire-state">已声明时自动适配</span>
+            <span class="wire-hint">客户端未发送 Accept-Encoding 时：</span>
             <div class="wire-controls">
-              <label class="mode" :class="{ selected: deliveryMode === 'negotiate' }"><input v-model="deliveryMode" type="radio" value="negotiate" />解压后返回</label>
-              <label class="mode" :class="{ selected: deliveryMode === 'compressed' }"><input v-model="deliveryMode" type="radio" value="compressed" />直接返回压缩内容</label>
+              <label class="mode" :class="{ selected: deliveryMode === 'decompress' }"><input v-model="deliveryMode" type="radio" value="decompress" />解压后返回</label>
+              <label class="mode" :class="{ selected: deliveryMode === 'passthrough' }"><input v-model="deliveryMode" type="radio" value="passthrough" />透传上游响应</label>
             </div>
+            <span v-if="deliveryMode === 'passthrough'" class="wire-hint">请确认客户端能够解码上游响应。</span>
           </div>
           <div class="node edge">客户端</div>
         </div>
       </div>
 
-      <p class="canvas-note">客户端未声明可接受编码时，代理才代为协商；客户端已声明时原样转交。客户端明确拒绝未压缩内容，又不接受任何可用编码时，代理返回 406。</p>
+      <p class="canvas-note">代理根据所选编码向上游协商，并根据客户端的 Accept-Encoding 处理响应。空请求头与未发送请求头的含义不同。</p>
     </div>
     <div class="delivery">
-      <div class="delivery-head"><span class="delivery-title">当前设置下的实际结果</span></div>
+      <div class="delivery-head"><span class="delivery-title">不同客户端请求的处理方式</span></div>
       <table class="case-table">
-        <thead><tr><th>客户端情形</th><th>代理实际返回</th><th>说明</th></tr></thead>
+        <thead><tr><th>客户端请求</th><th>代理处理</th><th>说明</th></tr></thead>
         <tbody>
           <tr v-for="item in clientCases" :key="item.condition">
             <td class="case">{{ item.condition }}</td>
@@ -131,7 +120,9 @@ const clientCases = computed(() => {
           </tr>
         </tbody>
       </table>
-    </div>  </div>
+      <p class="delivery-note">范围请求、条件请求或禁止转换的请求可能不执行上述转换。</p>
+    </div>
+  </div>
 </template>
 
 <style scoped>

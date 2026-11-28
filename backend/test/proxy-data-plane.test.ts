@@ -6,9 +6,12 @@ import os from 'node:os'
 import path from 'node:path'
 import zlib from 'node:zlib'
 import { once } from 'node:events'
+import { Readable, Writable } from 'node:stream'
+import { pipeline as streamPipeline } from 'node:stream/promises'
 import express from 'express'
 import type { CaptureMetadata } from '../src/recorder/protocol'
 import { ApiEndpoint, ApiType } from '../src/types'
+import { createContentDecoder } from '../src/proxy-compression'
 
 interface CapturedLogEvent {
   level: 'info' | 'warn' | 'error'
@@ -20,7 +23,7 @@ interface CaptureObservation {
   starts: CaptureMetadata[]
   requestChunks: Array<{ id: string; chunk: Buffer }>
   requestEnds: string[]
-  responseStarts: Array<{ id: string; status: number; headers: Record<string, string>; streaming: boolean }>
+  responseStarts: Array<{ id: string; status: number; headers: Record<string, string>; streaming: boolean; clientEncoding?: string }>
   responseChunks: Array<{ id: string; chunk: Buffer }>
   completes: string[]
   closed: Array<{ id: string; status: number; reason: string }>
@@ -53,8 +56,8 @@ const recorderMock = {
   endCaptureRequest: (id: string) => {
     captureObservation.requestEnds.push(id)
   },
-  beginCaptureResponse: (id: string, status: number, headers: Record<string, string>, streaming: boolean) => {
-    captureObservation.responseStarts.push({ id, status, headers, streaming })
+  beginCaptureResponse: (id: string, status: number, headers: Record<string, string>, streaming: boolean, clientEncoding?: string) => {
+    captureObservation.responseStarts.push({ id, status, headers, streaming, clientEncoding })
   },
   captureResponseChunk: (id: string, chunk: Uint8Array) => {
     captureObservation.responseChunks.push({ id, chunk: Buffer.from(chunk) })
@@ -92,7 +95,7 @@ const { setConfig } = require('../src/config') as typeof import('../src/config')
 const { getEndpointDefinition } = require('../src/endpoints') as typeof import('../src/endpoints')
 const { getLogger } = require('../src/logger') as typeof import('../src/logger')
 const { handlePassthrough, handleProxy } = require('../src/proxy') as typeof import('../src/proxy')
-const { initRouting, replaceRoutingConfig } = require('../src/routing') as typeof import('../src/routing')
+const { getRoutingState, initRouting, replaceRoutingConfig } = require('../src/routing') as typeof import('../src/routing')
 
 const proxyLogger = getLogger('proxy')
 const originalLoggerMethods = {
@@ -134,6 +137,20 @@ async function main(): Promise<void> {
   const abortedUpload = new Promise<void>(resolve => { resolveAbortedUpload = resolve })
 
   const upstream = http.createServer((req, res) => {
+    if (req.url?.includes('mode=no-body-response')) {
+      req.resume()
+      const status = Number(new URL(req.url, 'http://example.test').searchParams.get('status'))
+      res.writeHead(status, { 'content-encoding': 'gzip' })
+      res.end()
+      return
+    }
+    if (req.url?.includes('mode=head-response')) {
+      compressionHeaders.push(req.headers['accept-encoding'])
+      req.resume()
+      res.writeHead(200, { 'content-encoding': 'gzip', 'content-length': String(compressedBody.length) })
+      res.end()
+      return
+    }
     if (req.url?.includes('mode=codec-response')) {
       req.resume()
       const algorithm = new URL(req.url, 'http://example.test').searchParams.get('codec')
@@ -177,7 +194,13 @@ async function main(): Promise<void> {
     if (req.url?.includes('mode=identity-response')) {
       // 未压缩的普通响应，用于验证客户端协商条件不满足时的处理
       req.resume()
-      res.writeHead(200, { 'content-type': 'text/plain', 'content-length': String(compressedText.length) })
+      res.writeHead(200, { 'content-type': 'text/plain', 'content-length': String(compressedText.length), etag: '"identity"', ...(req.url.includes('no-transform') ? { 'cache-control': 'no-transform' } : {}) })
+      res.end(compressedText)
+      return
+    }
+    if (req.url?.includes('mode=unknown-response')) {
+      req.resume()
+      res.writeHead(200, { 'content-type': 'text/plain', 'content-encoding': 'custom-codec' })
       res.end(compressedText)
       return
     }
@@ -191,7 +214,17 @@ async function main(): Promise<void> {
       compressionHeaders.push(req.headers['accept-encoding'])
       req.resume()
       const encoded = zlib.zstdCompressSync(compressedText)
-      res.writeHead(200, { 'content-type': 'text/plain', 'content-encoding': 'zstd', 'content-length': String(encoded.length) })
+      res.writeHead(200, { 'content-type': 'text/plain', 'content-encoding': 'zstd', 'content-length': String(encoded.length), ...(req.url.includes('no-transform') ? { 'cache-control': 'no-transform' } : {}) })
+      res.end(encoded)
+      return
+    }
+    if (req.url?.includes('mode=prefer-gzip-response')) {
+      compressionHeaders.push(req.headers['accept-encoding'])
+      req.resume()
+      const gzipSelected = req.headers['accept-encoding']?.split(',').some(value => value.trim() === 'gzip')
+      const algorithm = gzipSelected ? 'gzip' : 'zstd'
+      const encoded = gzipSelected ? zlib.gzipSync(compressedText) : zlib.zstdCompressSync(compressedText)
+      res.writeHead(200, { 'content-type': 'text/plain', 'content-encoding': algorithm })
       res.end(encoded)
       return
     }
@@ -290,6 +323,12 @@ async function main(): Promise<void> {
   app.post('/v1/responses', (req, res) => {
     void handleProxy(req, res, getEndpointDefinition('openai-responses'))
   })
+  app.head('/v1/responses', (req, res) => {
+    void handleProxy(req, res, getEndpointDefinition('openai-responses'))
+  })
+  app.get('/v1/responses', (req, res) => {
+    void handleProxy(req, res, getEndpointDefinition('openai-responses'))
+  })
   app.post('/v1/alpha/search', (req, res) => {
     void handlePassthrough(req, res)
   })
@@ -351,7 +390,7 @@ async function main(): Promise<void> {
   // 请求压缩不改变录制内容，已压缩的请求应原样透传。
   const featureDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sse-proxy-new-compression-'))
   initRouting({ cliUpstream: `http://127.0.0.1:${upstreamPort}`, filePath: path.join(featureDir, 'routing.json') })
-  const options = { request: 'zstd' as const, response: ['zstd' as const, 'gzip' as const], returnCompressed: false, compressIdentity: true }
+  const options = { request: 'zstd' as const, response: ['zstd' as const, 'gzip' as const], returnCompressed: false }
   replaceRoutingConfig({ defaultUpstream: null, defaultCompression: options, routes: [] })
   const sendPayload = (body: Buffer, headers: http.OutgoingHttpHeaders = {}) => new Promise<number>((resolve, reject) => {
     const framing = headers['transfer-encoding'] ? {} : { 'content-length': String(body.length) }
@@ -432,8 +471,8 @@ assert.equal(requestWireBodies.length, bodiesBeforeUpstreamFailure, '上游中�
   fs.rmSync(featureDir, { recursive: true, force: true })
 
   // 仅启用选项后改变上游协商；需要解压时保持录制字节为上游原文。
-  const fetchCompression = (headers: http.OutgoingHttpHeaders = {}, suffix = '', mode = 'compression') => new Promise<{ status: number; headers: http.IncomingHttpHeaders; body: Buffer }>((resolve, reject) => {
-    const req = http.request({ host: '127.0.0.1', port: proxyPort, path: `/v1/responses?mode=${mode}${suffix}`, method: 'POST', headers }, response => {
+  const fetchCompression = (headers: http.OutgoingHttpHeaders = {}, suffix = '', mode = 'compression', method = 'POST') => new Promise<{ status: number; headers: http.IncomingHttpHeaders; body: Buffer }>((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port: proxyPort, path: `/v1/responses?mode=${mode}${suffix}`, method, headers }, response => {
       const chunks: Buffer[] = []
       response.on('data', chunk => chunks.push(Buffer.from(chunk)))
       response.on('end', () => resolve({ status: response.statusCode ?? 0, headers: response.headers, body: Buffer.concat(chunks) }))
@@ -448,6 +487,17 @@ assert.equal(requestWireBodies.length, bodiesBeforeUpstreamFailure, '上游中�
   const compressionDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sse-proxy-compression-'))
   const compressionFile = path.join(compressionDir, 'routing.json')
   initRouting({ cliUpstream: `http://127.0.0.1:${upstreamPort}`, filePath: compressionFile })
+  // 不向上游协商时，上游仍可能主动压缩；客户端未声明时按选定策略处理。
+  replaceRoutingConfig({ defaultUpstream: null, defaultCompression: { ...options, response: [] }, routes: [] })
+  const unsolicitedZstd = await fetchCompression({}, '', 'zstd-response')
+  assert.equal(compressionHeaders.at(-1), undefined)
+  assert.equal(unsolicitedZstd.headers['content-encoding'], undefined)
+  assert.deepEqual(unsolicitedZstd.body, compressedText)
+  replaceRoutingConfig({ defaultUpstream: null, defaultCompression: { ...options, response: [], returnCompressed: true }, routes: [] })
+  const unsolicitedPassthrough = await fetchCompression({}, '', 'zstd-response')
+  assert.equal(compressionHeaders.at(-1), undefined)
+  assert.equal(unsolicitedPassthrough.headers['content-encoding'], 'zstd')
+  assert.deepEqual(zlib.zstdDecompressSync(unsolicitedPassthrough.body), compressedText)
   replaceRoutingConfig({ defaultUpstream: null, defaultCompression: options, routes: [] })
   const zstdDecoded = await fetchCompression({}, '', 'zstd-response')
   assert.equal(compressionHeaders.at(-1), 'zstd, gzip')
@@ -459,13 +509,120 @@ assert.equal(requestWireBodies.length, bodiesBeforeUpstreamFailure, '上游中�
     assert.equal(decoded.headers['content-encoding'], undefined)
   }
   const identity = await fetchCompression({ 'accept-encoding': 'identity' })
-  assert.equal(compressionHeaders.at(-1), 'identity')
+  assert.equal(compressionHeaders.at(-1), 'zstd, gzip')
   assert.equal(identity.headers['content-encoding'], undefined)
   assert.deepEqual(identity.body, compressedText)
+  const emptyAcceptEncoding = await fetchCompression({ 'accept-encoding': '' })
+  assert.equal(compressionHeaders.at(-1), 'zstd, gzip', '上游协商独立于客户端请求头')
+  assert.equal(emptyAcceptEncoding.headers['content-encoding'], undefined)
+  assert.deepEqual(emptyAcceptEncoding.body, compressedText)
   const clientCompressed = await fetchCompression({ 'accept-encoding': 'zstd, gzip;q=0.5' })
-  assert.equal(compressionHeaders.at(-1), 'zstd, gzip;q=0.5')
+  assert.equal(compressionHeaders.at(-1), 'zstd, gzip')
   assert.equal(clientCompressed.headers['content-encoding'], 'zstd')
   assert.deepEqual(zlib.zstdDecompressSync(clientCompressed.body), compressedText)
+  // 上游编码与客户端能力不匹配时，按客户端接受的算法流式重新编码。
+  const transcoded = await fetchCompression({ 'accept-encoding': 'gzip' }, '', 'zstd-response')
+  assert.equal(compressionHeaders.at(-1), 'zstd, gzip')
+  assert.equal(transcoded.headers['content-encoding'], 'gzip')
+  assert.deepEqual(zlib.gunzipSync(transcoded.body), compressedText)
+  const transcodedCapture = captureObservation.starts.at(-1)!
+  assert.deepEqual(zlib.zstdDecompressSync(Buffer.concat(captureObservation.responseChunks.filter(item => item.id === transcodedCapture.id).map(item => item.chunk))), compressedText)
+  const transcodedHeaders = captureObservation.responseStarts.find(item => item.id === transcodedCapture.id)!
+  assert.equal(transcodedHeaders.headers['content-encoding'], 'zstd')
+  assert.equal(transcodedHeaders.clientEncoding, 'gzip')
+  const transcodedToBr = await fetchCompression({ 'accept-encoding': 'gzip;q=0, br;q=1' }, '', 'zstd-response')
+  assert.equal(transcodedToBr.headers['content-encoding'], 'br')
+  assert.deepEqual(zlib.brotliDecompressSync(transcodedToBr.body), compressedText)
+  const decodedForIdentity = await fetchCompression({ 'accept-encoding': 'identity' }, '', 'zstd-response')
+  assert.equal(decodedForIdentity.headers['content-encoding'], undefined)
+  assert.deepEqual(decodedForIdentity.body, compressedText)
+  const decodedForEmptyHeader = await fetchCompression({ 'accept-encoding': '' }, '', 'zstd-response')
+  assert.equal(decodedForEmptyHeader.headers['content-encoding'], undefined)
+  assert.deepEqual(decodedForEmptyHeader.body, compressedText)
+  const compressionRequired = await fetchCompression({ 'accept-encoding': 'gzip, identity;q=0' }, '', 'identity-response')
+  assert.equal(compressionRequired.headers['content-encoding'], 'gzip')
+  assert.deepEqual(zlib.gunzipSync(compressionRequired.body), compressedText)
+  const headResponse = await fetchCompression({ 'accept-encoding': 'gzip' }, '', 'head-response', 'HEAD')
+  assert.equal(compressionHeaders.at(-1), 'zstd, gzip', 'HEAD 必须与 GET 使用相同的上游协商')
+  assert.equal(headResponse.headers['content-encoding'], 'gzip', 'HEAD 应保留客户端接受的上游编码')
+  assert.equal(headResponse.body.length, 0)
+  const getIdentity = await fetchCompression({ 'accept-encoding': 'gzip' }, '', 'identity-response', 'GET')
+  const headIdentity = await fetchCompression({ 'accept-encoding': 'gzip' }, '', 'identity-response', 'HEAD')
+  assert.equal(getIdentity.headers['content-encoding'], 'gzip', 'GET 应按客户端声明压缩上游未压缩的响应')
+  assert.equal(headIdentity.headers['content-encoding'], getIdentity.headers['content-encoding'], 'HEAD 的编码应与 GET 一致')
+  assert.equal(headIdentity.headers['content-length'], undefined, 'HEAD 不得保留转换前的长度')
+  assert.equal(headIdentity.headers.etag, undefined, 'HEAD 不得保留转换前的校验值')
+  assert.match(String(headIdentity.headers.vary), /accept-encoding/i)
+  assert.equal(headIdentity.body.length, 0)
+  const headTranscoded = await fetchCompression({ 'accept-encoding': 'br' }, '', 'zstd-response', 'HEAD')
+  assert.equal(headTranscoded.headers['content-encoding'], 'br', 'HEAD 应提供转换后的响应编码')
+  assert.equal(headTranscoded.headers['content-length'], undefined)
+  assert.equal(headTranscoded.body.length, 0)
+  const headBlocked = await fetchCompression({ 'accept-encoding': 'gzip' }, '&no-transform', 'identity-response', 'HEAD')
+  assert.equal(headBlocked.headers['content-encoding'], undefined)
+  assert.equal(headBlocked.headers['content-length'], String(compressedText.length))
+  for (const status of [204, 205, 304]) {
+    const noBody = await fetchCompression({ 'accept-encoding': 'gzip' }, `&status=${status}`, 'no-body-response')
+    assert.equal(noBody.status, status)
+    assert.equal(noBody.headers['content-encoding'], 'gzip')
+    assert.equal(noBody.body.length, 0)
+    const headNoBody = await fetchCompression({ 'accept-encoding': 'gzip' }, `&status=${status}`, 'no-body-response', 'HEAD')
+    assert.equal(headNoBody.status, status)
+    assert.equal(headNoBody.body.length, 0)
+    const noBodyWithRejectedEncodings = await fetchCompression({ 'accept-encoding': 'identity;q=0' }, `&status=${status}`, 'no-body-response')
+    assert.equal(noBodyWithRejectedEncodings.status, status, '无正文响应无需选择内容编码')
+    assert.equal(noBodyWithRejectedEncodings.body.length, 0)
+  }
+  // 旧版 Node.js 不支持 zstd 时，仍可使用同一配置中其他可用算法。
+  const zstdCompress = Object.getOwnPropertyDescriptor(zlib, 'createZstdCompress')!
+  const zstdDecompress = Object.getOwnPropertyDescriptor(zlib, 'createZstdDecompress')!
+  try {
+    Object.defineProperty(zlib, 'createZstdCompress', { ...zstdCompress, value: undefined })
+    Object.defineProperty(zlib, 'createZstdDecompress', { ...zstdDecompress, value: undefined })
+    assert.equal(getRoutingState().zstdAvailable, false, '设置页必须能够识别运行时不支持 zstd')
+    replaceRoutingConfig({ defaultUpstream: null, defaultCompression: { ...options, response: ['gzip', 'zstd'] }, routes: [] })
+    const supportedCodec = await fetchCompression({ 'accept-encoding': 'gzip' })
+    assert.equal(supportedCodec.status, 200)
+    assert.equal(compressionHeaders.at(-1), 'gzip', '不支持 zstd 时应只向上游声明可用编码')
+    assert.deepEqual(zlib.gunzipSync(supportedCodec.body), compressedText)
+    const clientAcceptsZstd = await fetchCompression({ 'accept-encoding': 'zstd, identity;q=0' }, '', 'zstd-response')
+    assert.equal(clientAcceptsZstd.status, 200)
+    assert.equal(compressionHeaders.at(-1), 'zstd, identity;q=0', '客户端只接受 zstd 时应避免协商其他编码')
+    assert.equal(clientAcceptsZstd.headers['content-encoding'], 'zstd')
+    assert.deepEqual(clientAcceptsZstd.body, zlib.zstdCompressSync(compressedText))
+    const restrictedOffer = await fetchCompression({ 'accept-encoding': 'zstd, identity;q=0' }, '', 'prefer-gzip-response')
+    assert.equal(compressionHeaders.at(-1), 'zstd, identity;q=0', '必须避免上游选择客户端不接受的编码')
+    assert.equal(restrictedOffer.status, 200)
+    assert.equal(restrictedOffer.headers['content-encoding'], 'zstd')
+    replaceRoutingConfig({ defaultUpstream: null, defaultCompression: { ...options, response: ['zstd'] }, routes: [] })
+    const unsupportedCodec = await fetchCompression({ 'accept-encoding': 'gzip' })
+    assert.equal(unsupportedCodec.status, 503)
+    const onlyZstd = await fetchCompression({ 'accept-encoding': 'zstd, identity;q=0' }, '', 'zstd-response')
+    assert.equal(onlyZstd.status, 200, '客户端接受 zstd 时不需要代理编解码')
+    assert.equal(onlyZstd.headers['content-encoding'], 'zstd')
+    replaceRoutingConfig({ defaultUpstream: null, defaultCompression: { ...options, response: ['zstd'], returnCompressed: true }, routes: [] })
+    const undeclaredPassthrough = await fetchCompression({}, '', 'zstd-response')
+    assert.equal(undeclaredPassthrough.status, 200, '客户端未声明且允许透传时不需要代理编解码')
+    assert.equal(undeclaredPassthrough.headers['content-encoding'], 'zstd')
+  } finally {
+    Object.defineProperty(zlib, 'createZstdCompress', zstdCompress)
+    Object.defineProperty(zlib, 'createZstdDecompress', zstdDecompress)
+    replaceRoutingConfig({ defaultUpstream: null, defaultCompression: options, routes: [] })
+  }
+  assert.equal(getRoutingState().zstdAvailable, true)
+  const customAccepted = await fetchCompression({ 'accept-encoding': 'custom-codec' }, '', 'unknown-response')
+  assert.equal(customAccepted.headers['content-encoding'], 'custom-codec')
+  assert.deepEqual(customAccepted.body, compressedText)
+  // 使用真实 Pino 方法，验证 502 日志不会因丢失 logger 上下文而使进程退出。
+  const mockedError = proxyLogger.error
+  proxyLogger.error = originalLoggerMethods.error
+  let customRejected: Awaited<ReturnType<typeof fetchCompression>>
+  try {
+    customRejected = await fetchCompression({ 'accept-encoding': 'gzip' }, '', 'unknown-response')
+  } finally {
+    proxyLogger.error = mockedError
+  }
+  assert.equal(customRejected.status, 502, '上游编码无法解码时不能交付客户端不接受的内容')
   streamUpstreamFinished = false
   const identityStream = await new Promise<{ firstBeforeEnd: boolean; body: string }>((resolve, reject) => {
     const req = http.request({ host: '127.0.0.1', port: proxyPort, path: '/v1/responses?mode=identity-stream', method: 'POST', headers: { 'accept-encoding': 'gzip' } }, response => {
@@ -482,10 +639,30 @@ assert.equal(requestWireBodies.length, bodiesBeforeUpstreamFailure, '上游中�
   })
   assert.equal(identityStream.firstBeforeEnd, true)
   assert.equal(identityStream.body, 'data: first\n\ndata: second\n\n')
+  streamUpstreamFinished = false
+  const transcodedStream = await new Promise<{ firstBeforeEnd: boolean; body: string }>((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port: proxyPort, path: '/v1/responses?mode=compression-stream', method: 'POST', headers: { 'accept-encoding': 'br' } }, response => {
+      assert.equal(response.headers['content-encoding'], 'br')
+      const decoder = zlib.createBrotliDecompress()
+      let firstBeforeEnd = false
+      let body = ''
+      response.pipe(decoder)
+      decoder.on('data', chunk => { firstBeforeEnd ||= !streamUpstreamFinished; body += chunk.toString() })
+      decoder.on('end', () => resolve({ firstBeforeEnd, body }))
+      decoder.on('error', reject)
+    })
+    req.on('error', reject); req.end()
+  })
+  assert.equal(transcodedStream.firstBeforeEnd, true, '重新编码的 SSE 不能等到上游结束才输出')
+  assert.equal(transcodedStream.body, 'data: first\n\ndata: second\n\n')
   replaceRoutingConfig({ defaultUpstream: null, defaultCompression: { ...options, returnCompressed: true }, routes: [] })
   const zstdForwarded = await fetchCompression({}, '', 'zstd-response')
   assert.equal(zstdForwarded.headers['content-encoding'], 'zstd')
   assert.deepEqual(zlib.zstdDecompressSync(zstdForwarded.body), compressedText)
+  // 客户端未声明编码时，透传模式不会将上游未压缩的响应再次压缩。
+  const uncompressedForwarded = await fetchCompression({}, '', 'identity-response')
+  assert.equal(uncompressedForwarded.headers['content-encoding'], undefined)
+  assert.deepEqual(uncompressedForwarded.body, compressedText)
   replaceRoutingConfig({ defaultUpstream: null, defaultUpstreamCompression: true, routes: [] })
   const decoded = await fetchCompression()
   assert.equal(compressionHeaders.at(-1), 'gzip')
@@ -500,22 +677,48 @@ assert.equal(requestWireBodies.length, bodiesBeforeUpstreamFailure, '上游中�
   assert.equal(compressionHeaders.at(-1), 'gzip')
   assert.equal(accepted.headers['content-encoding'], 'gzip')
   assert.deepEqual(accepted.body, compressedBody)
+  const prefersBr = await fetchCompression({ 'accept-encoding': 'gzip;q=0.2, br;q=1' })
+  assert.equal(prefersBr.headers['content-encoding'], 'br')
+  assert.deepEqual(zlib.brotliDecompressSync(prefersBr.body), compressedText)
+  const prefersIdentity = await fetchCompression({ 'accept-encoding': 'gzip;q=0.2, identity;q=1' })
+  assert.equal(prefersIdentity.headers['content-encoding'], undefined)
+  assert.deepEqual(prefersIdentity.body, compressedText)
   const explicitlyRejected = await fetchCompression({ 'accept-encoding': 'gzip;q=0, identity;q=1' })
-  assert.equal(compressionHeaders.at(-1), 'gzip;q=0, identity;q=1', '客户端指定的编码必须原样转发')
+  assert.equal(compressionHeaders.at(-1), 'gzip', '上游使用独立的压缩协商')
+  assert.equal(explicitlyRejected.headers['content-encoding'], undefined)
   assert.deepEqual(explicitlyRejected.body, compressedText)
-  await fetchCompression({ 'accept-encoding': 'identity' })
-  assert.equal(compressionHeaders.at(-1), 'identity', '客户端指定 identity 时不能要求 gzip')
-  await fetchCompression({ 'accept-encoding': 'br, gzip' })
-  assert.equal(compressionHeaders.at(-1), 'br, gzip', '客户端指定多种编码时应完整保留')
+  const clientIdentity = await fetchCompression({ 'accept-encoding': 'identity' })
+  assert.equal(compressionHeaders.at(-1), 'gzip')
+  assert.equal(clientIdentity.headers['content-encoding'], undefined)
+  assert.deepEqual(clientIdentity.body, compressedText)
+  const clientMultiple = await fetchCompression({ 'accept-encoding': 'br, gzip' })
+  assert.equal(compressionHeaders.at(-1), 'gzip')
+  assert.equal(clientMultiple.headers['content-encoding'], 'gzip')
+  assert.deepEqual(zlib.gunzipSync(clientMultiple.body), compressedText)
   const acceptsWildcard = await fetchCompression({ 'accept-encoding': '*;q=0.5' })
-  assert.equal(compressionHeaders.at(-1), '*;q=0.5', '通配编码必须原样转发')
-  assert.deepEqual(acceptsWildcard.body, compressedText)
-  await fetchCompression({ 'accept-encoding': 'gzip;q=0, identity;q=0' })
-  assert.equal(compressionHeaders.at(-1), 'gzip;q=0, identity;q=0', '客户端拒绝 identity 时不得强制转换')
+  assert.equal(compressionHeaders.at(-1), 'gzip')
+  assert.equal(acceptsWildcard.headers['content-encoding'], 'gzip')
+  assert.deepEqual(zlib.gunzipSync(acceptsWildcard.body), compressedText)
+  const rejectsAvailable = await fetchCompression({ 'accept-encoding': 'gzip;q=0, identity;q=0' })
+  assert.equal(compressionHeaders.at(-1), 'gzip')
+  assert.equal(rejectsAvailable.status, 406, '客户端拒绝全部可用编码时不能返回不可接受的内容')
   await fetchCompression({ 'accept-encoding': 'identity', range: 'bytes=0-10' })
   assert.equal(compressionHeaders.at(-1), 'identity', '范围请求不得改变内容协商')
   await fetchCompression({ range: 'bytes=0-10' })
   assert.equal(compressionHeaders.at(-1), undefined, '未指定编码的范围请求也不得增加编码协商')
+  const rangeMismatch = await fetchCompression({ 'accept-encoding': 'gzip', range: 'bytes=0-10' }, '', 'zstd-response')
+  assert.equal(rangeMismatch.status, 502, '范围请求不能转换客户端不接受的上游编码')
+  const requestedNoTransform = await fetchCompression({ 'cache-control': 'no-transform' }, '', 'zstd-response')
+  assert.equal(requestedNoTransform.headers['content-encoding'], 'zstd')
+  assert.deepEqual(zlib.zstdDecompressSync(requestedNoTransform.body), compressedText)
+  const blockedMismatch = await fetchCompression({ 'accept-encoding': 'gzip' }, '&no-transform', 'zstd-response')
+  assert.equal(blockedMismatch.status, 502, '上游禁止转换时不能交付客户端不接受的编码')
+  const blockedAccepted = await fetchCompression({ 'accept-encoding': 'gzip;q=1, zstd;q=0.5' }, '&no-transform', 'zstd-response')
+  assert.equal(blockedAccepted.headers['content-encoding'], 'zstd')
+  assert.deepEqual(zlib.zstdDecompressSync(blockedAccepted.body), compressedText)
+  const blockedIdentity = await fetchCompression({ 'accept-encoding': 'gzip' }, '&no-transform', 'identity-response')
+  assert.equal(blockedIdentity.headers['content-encoding'], undefined)
+  assert.deepEqual(blockedIdentity.body, compressedText)
   // 多层 Content-Encoding 需要按相反顺序全部解压，与录制侧的解码行为保持一致。
   const layered = await fetchCompression({}, '', 'layered-response')
   assert.equal(compressionHeaders.at(-1), 'gzip', '此处生效的是默认上游的 gzip 协商')
@@ -525,28 +728,64 @@ assert.equal(requestWireBodies.length, bodiesBeforeUpstreamFailure, '上游中�
   const layeredCapture = captureObservation.starts.at(-1)!
   assert.equal(captureObservation.failed.some(item => item.id === layeredCapture.id), false)
   assert.ok(captureObservation.completes.includes(layeredCapture.id))
-  // 客户端拒绝 identity 且没有可用编码时，compressIdentity 退回未压缩内容，不改变协商结果。
+  assert.equal(createContentDecoder('identity'), undefined, 'identity 不需要解码器')
+  const layeredPassthrough = await fetchCompression({ 'accept-encoding': 'gzip, br' }, '', 'layered-response')
+  assert.equal(layeredPassthrough.headers['content-encoding'], 'gzip, br')
+  assert.deepEqual(zlib.gunzipSync(zlib.brotliDecompressSync(layeredPassthrough.body)), compressedText)
+  const layeredTranscoded = await fetchCompression({ 'accept-encoding': 'gzip' }, '', 'layered-response')
+  assert.equal(layeredTranscoded.headers['content-encoding'], 'gzip')
+  assert.deepEqual(zlib.gunzipSync(layeredTranscoded.body), compressedText)
+  // 多层解压面对慢客户端时必须保留背压，不能先把整份解压结果堆进内存。
+  const expanded = Buffer.alloc(4 * 1024 * 1024, 97)
+  const layeredBytes = zlib.brotliCompressSync(zlib.gzipSync(expanded))
+  const layeredDecoder = createContentDecoder('gzip, br')!
+  let receivedBytes = 0
+  let maxBufferedBytes = 0
+  const slowSink = new Writable({
+    highWaterMark: 1024,
+    write(chunk: Buffer, _encoding, callback) {
+      receivedBytes += chunk.length
+      setTimeout(() => {
+        maxBufferedBytes = Math.max(maxBufferedBytes, layeredDecoder.readableLength)
+        callback()
+      }, 1)
+    },
+  })
+  await streamPipeline(Readable.from([layeredBytes]), layeredDecoder, slowSink)
+  assert.equal(receivedBytes, expanded.length)
+  assert.ok(maxBufferedBytes < 1024 * 1024, `慢客户端导致解压缓冲过大：${maxBufferedBytes}`)
+  const invalidLayeredDecoder = createContentDecoder('gzip, br')!
+  await assert.rejects(streamPipeline(Readable.from([Buffer.from('invalid')]), invalidLayeredDecoder, new Writable({ write(_chunk, _encoding, callback) { callback() } })))
+  // 客户端明确拒绝 identity 且没有可用编码时，不能回退到未压缩内容。
+  const upstreamCallsBeforeRejection = compressionHeaders.length
   const identityRejected = await fetchCompression({ 'accept-encoding': 'identity;q=0' })
-  assert.equal(compressionHeaders.at(-1), 'identity;q=0')
-  assert.equal(identityRejected.status, 200)
-  assert.deepEqual(identityRejected.body, compressedText)
-  assert.equal(identityRejected.headers['content-encoding'], undefined, '没有客户端接受的编码时不得强行压缩')
+  assert.equal(compressionHeaders.length, upstreamCallsBeforeRejection + 1, '代理在收到上游响应后判断是否存在可交付的表示')
+  assert.equal(identityRejected.status, 406)
+  assert.equal(identityRejected.headers['content-encoding'], undefined)
+  assert.ok(logEvents.some(event => event.level === 'warn' && event.fields.reason === 'not_acceptable' && event.fields.status === 406))
   const unsupportedOnly = await fetchCompression({ 'accept-encoding': 'zstd;q=0, *;q=0' })
-  assert.equal(unsupportedOnly.status, 200)
-  assert.deepEqual(unsupportedOnly.body, compressedText)
+  assert.equal(unsupportedOnly.status, 406)
   // 请求没有 Range 时上游主动返回 206，不能只解码其中一段，必须明确拒绝。
   const unsolicitedPartial = await fetchCompression({}, '', 'unsolicited-206')
   assert.equal(unsolicitedPartial.status, 502, '未请求范围却收到部分内容时不得交付残缺正文')
-  // 代理承诺返回压缩内容时，客户端既拒绝未压缩又不接受任何可用编码，按 RFC 9110 返回 406。
-  replaceRoutingConfig({ defaultUpstream: null, defaultCompression: { ...options, returnCompressed: true, compressIdentity: true }, routes: [] })
-  const notAcceptable = await fetchCompression({ 'accept-encoding': 'identity;q=0' }, '', 'identity-response')
+  // 客户端既拒绝未压缩又不接受任何可用编码，按 RFC 9110 返回 406。
+  replaceRoutingConfig({ defaultUpstream: null, defaultCompression: { ...options, returnCompressed: true }, routes: [] })
+  // 使用真实 Pino 方法，验证 406 日志不会因丢失 logger 上下文而使进程退出。
+  const mockedWarn = proxyLogger.warn
+  proxyLogger.warn = originalLoggerMethods.warn
+  let notAcceptable: Awaited<ReturnType<typeof fetchCompression>>
+  try {
+    notAcceptable = await fetchCompression({ 'accept-encoding': 'identity;q=0' }, '', 'identity-response')
+  } finally {
+    proxyLogger.warn = mockedWarn
+  }
   assert.equal(notAcceptable.status, 406, '客户端拒绝未压缩且无可用编码时必须返回 406')
   assert.match(String(notAcceptable.headers.vary), /accept-encoding/i)
   assert.equal(captureObservation.failed.at(-1)?.status, 406, '录制必须反映客户端实际收到的 406')
-  // 协商后解压的模式下不拦截：代理交付的是未压缩表示，客户端的取舍已随请求交给上游。
+  // 未声明时的处理方式不应改变客户端明确拒绝所有可用编码时的结果。
   replaceRoutingConfig({ defaultUpstream: null, defaultCompression: { ...options, returnCompressed: false }, routes: [] })
   const passedThrough = await fetchCompression({ 'accept-encoding': 'identity;q=0' }, '', 'identity-response')
-  assert.equal(passedThrough.status, 200)
+  assert.equal(passedThrough.status, 406)
   replaceRoutingConfig({ defaultUpstream: null, defaultUpstreamCompression: true, routes: [] })
   const noTransform = await fetchCompression({}, '&no-transform')
   assert.equal(noTransform.status, 502, '上游禁止转换时不得擅自解压')

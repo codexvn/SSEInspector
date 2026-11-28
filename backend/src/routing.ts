@@ -15,6 +15,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { createZstdCompress } from 'node:zlib';
 import { config } from './config';
 import { getLogger, serializeError } from './logger';
 
@@ -25,9 +26,10 @@ export type CompressionAlgorithm = 'gzip' | 'deflate' | 'br' | 'zstd';
 /** 每个上游独立配置请求压缩与响应协商。 */
 export interface CompressionOptions {
   request: CompressionAlgorithm | null;
+  /** 代理向上游声明可接受的响应编码。 */
   response: CompressionAlgorithm[];
+  /** 客户端未发送 Accept-Encoding 时，是否透传上游响应。 */
   returnCompressed: boolean;
-  compressIdentity: boolean;
 }
 
 export interface UpstreamRoute {
@@ -58,6 +60,8 @@ export interface RoutingState {
   cliUpstream: string | null;
   persistedDefault: string | null;
   effectiveDefault: string | null;
+  /** 当前运行时是否提供 zstd 编码能力。 */
+  zstdAvailable: boolean;
   defaultUpstreamCompression: boolean;
   defaultCompression?: CompressionOptions;
   routes: UpstreamRoute[];
@@ -187,6 +191,7 @@ export function getRoutingState(): RoutingState {
     cliUpstream: rt.cliUpstream,
     persistedDefault: rt.persisted.defaultUpstream,
     effectiveDefault: rt.effectiveDefault,
+    zstdAvailable: typeof createZstdCompress === 'function',
     defaultUpstreamCompression: rt.persisted.defaultUpstreamCompression ?? false,
     ...(rt.persisted.defaultCompression ? { defaultCompression: rt.persisted.defaultCompression } : {}),
     routes: rt.persisted.routes.map(route => ({ ...route })),
@@ -295,8 +300,8 @@ function normalizeCompression(value: unknown, label: string, errors: string[]): 
   const supported = ['gzip', 'deflate', 'br', 'zstd'];
   if (input.request !== null && (typeof input.request !== 'string' || !supported.includes(input.request))) errors.push(`${label}的请求压缩算法非法`);
   if (!Array.isArray(input.response) || input.response.some(item => typeof item !== 'string' || !supported.includes(item)) || new Set(input.response).size !== input.response.length) errors.push(`${label}的响应压缩算法非法`);
-  if (typeof input.returnCompressed !== 'boolean' || typeof input.compressIdentity !== 'boolean') errors.push(`${label}的响应处理设置非法`);
-  return { request: input.request as CompressionAlgorithm | null, response: input.response as CompressionAlgorithm[], returnCompressed: input.returnCompressed as boolean, compressIdentity: input.compressIdentity as boolean };
+  if (typeof input.returnCompressed !== 'boolean') errors.push(`${label}的响应处理设置非法`);
+  return { request: input.request as CompressionAlgorithm | null, response: input.response as CompressionAlgorithm[], returnCompressed: input.returnCompressed as boolean };
 }
 
 function normalizePrefix(raw: unknown, label: string, errors: string[]): string | null {

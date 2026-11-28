@@ -1,5 +1,5 @@
 import zlib from 'node:zlib';
-import { Transform, pipeline } from 'node:stream';
+import { Duplex, Transform, pipeline } from 'node:stream';
 import type { CompressionAlgorithm } from './routing';
 
 /** 创建流式编码器，流式响应逐块冲刷以避免 SSE 长时间缓冲。 */
@@ -33,30 +33,21 @@ function createDecoder(encoding: string): Transform | undefined {
  *
  * 多层时把各层包成一个可读写流：写入端是列表最后一项的解码器，读取端是第一项的解码器。
  */
-export function createContentDecoder(contentEncoding: string): Transform | undefined {
+export function createContentDecoder(contentEncoding: string): Duplex | undefined {
   const encodings = contentEncoding.split(',').map(value => value.trim().toLowerCase())
     .filter(value => value && value !== 'identity');
+  if (encodings.length === 0) return undefined;
   const decoders = encodings.map(createDecoder);
   if (decoders.some(decoder => decoder === undefined)) {
     for (const decoder of decoders) decoder?.destroy();
     return undefined;
   }
   if (decoders.length === 1) return decoders[0];
-  // 解码顺序与编码顺序相反：最后一项的解码器接收原始字节，第一项的解码器输出最终正文。
-  const entry = decoders[decoders.length - 1]!;
-  const exit = decoders[0]!;
-  for (let i = decoders.length - 1; i > 0; i--) {
-    pipeline(decoders[i]!, decoders[i - 1]!, error => { if (error) composed.destroy(error); });
-  }
-  const composed = new Transform({
-    transform(chunk, _encoding, callback) { if (composed.destroyed || entry.destroyed) { callback(); return; } entry.write(chunk, callback); },
-    flush(callback) { exit.once('end', () => callback()); entry.end(); },
-    destroy(error, callback) { entry.destroy(); exit.destroy(); callback(error); },
-  });
-  // 出口的数据直接推到包装流，使出口自始至终处于被读取状态，避免等到 flush 才开始流动。
-  exit.on('data', chunk => { if (!composed.destroyed) composed.push(chunk); });
-  exit.once('error', error => composed.destroy(error));
-  entry.once('error', error => composed.destroy(error));
+  // 双工流将首尾解码器组合起来，pipeline 保留背压并在任何一层失败时关闭整条管道。
+  const ordered = (decoders as Transform[]).reverse();
+  const composed = Duplex.from({ writable: ordered[0], readable: ordered[ordered.length - 1] });
+  pipeline(ordered, error => { if (error && !composed.destroyed) composed.destroy(error); });
+  composed.once('close', () => { for (const decoder of ordered) decoder.destroy(); });
   return composed;
 }
 
@@ -71,6 +62,12 @@ function encodingWeights(header: string): Map<string, number> {
     weights.set(name, Number.isFinite(quality) && quality >= 0 && quality <= 1 ? quality : 0);
   }
   return weights;
+}
+
+/** gzip 与 x-gzip 是等价名称；显式声明优先于通配符。 */
+function encodingQuality(weights: Map<string, number>, coding: string): number {
+  const equivalent = coding === 'x-gzip' ? 'gzip' : coding === 'gzip' ? 'x-gzip' : coding;
+  return weights.get(coding) ?? weights.get(equivalent) ?? weights.get('*') ?? 0;
 }
 
 /**
@@ -91,8 +88,66 @@ export function preferredEncoding(header: string | undefined, candidates: Compre
   let best: CompressionAlgorithm | undefined;
   let bestWeight = 0;
   for (const candidate of candidates) {
-    const weight = weights.get(candidate) ?? weights.get('*') ?? 0;
+    const weight = encodingQuality(weights, candidate);
     if (weight > bestWeight) { best = candidate; bestWeight = weight; }
   }
   return best;
+}
+
+/** 响应编码决策同时供响应头记录和流式转发使用，避免两处对实际编码产生不同判断。 */
+export type ResponseEncodingPlan =
+  | { kind: 'passthrough'; encoding: string }
+  | { kind: 'transform'; encoding: string; decode?: string; encode?: CompressionAlgorithm }
+  | { kind: 'reject'; status: 406 | 502; message: string };
+
+/** 根据客户端声明选择响应编码；没有声明时使用独立的透传或解压设置。 */
+export function planResponseEncoding(
+  clientAcceptEncoding: string | undefined,
+  upstreamContentEncoding: string | undefined,
+  returnCompressed: boolean,
+  transformBlocked: boolean,
+): ResponseEncodingPlan {
+  const upstreamEncoding = upstreamContentEncoding?.trim().toLowerCase() || 'identity';
+  const codings = upstreamEncoding.split(',').map(value => value.trim()).filter(value => value && value !== 'identity');
+  const encoded = codings.length > 0;
+  const sourceCanDecode = codings.every(coding => ['gzip', 'x-gzip', 'deflate', 'br'].includes(coding)
+    || (coding === 'zstd' && typeof zlib.createZstdDecompress === 'function'));
+  const passthrough: ResponseEncodingPlan = { kind: 'passthrough', encoding: upstreamEncoding };
+
+  if (clientAcceptEncoding === undefined) {
+    if (returnCompressed || !encoded) return passthrough;
+    if (transformBlocked) return { kind: 'reject', status: 502, message: '上游禁止转换或返回了部分压缩内容' };
+    if (!sourceCanDecode) return { kind: 'reject', status: 502, message: '上游返回了无法解码的内容编码' };
+    return { kind: 'transform', encoding: 'identity', decode: upstreamEncoding };
+  }
+
+  const weights = encodingWeights(clientAcceptEncoding);
+  const supported: CompressionAlgorithm[] = ['gzip', 'br', 'zstd', 'deflate'];
+  const available = supported.filter(algorithm => algorithm !== 'zstd' || typeof zlib.createZstdCompress === 'function');
+  const preferred = preferredEncoding(clientAcceptEncoding, available);
+  const preferredQuality = preferred ? encodingQuality(weights, preferred) : 0;
+  const identityQuality = weights.get('identity');
+  // 客户端显式将 identity 设为更高优先级时，不应为了压缩覆盖这一偏好。
+  const preferIdentity = identityQuality !== undefined && identityQuality > 0 && identityQuality > preferredQuality;
+  const outputEncoding = preferIdentity ? undefined : preferred;
+  const identityAllowed = !rejectsIdentity(clientAcceptEncoding);
+  const sourceAccepted = encoded && codings.every(coding => encodingQuality(weights, coding) > 0);
+  // 已接受的编码仅在代理能解码且客户端明确更偏好其他编码时才转换。
+  if (sourceAccepted && (transformBlocked || !sourceCanDecode || (!preferIdentity && (codings.length > 1
+    || !outputEncoding || encodingQuality(weights, codings[0]) >= preferredQuality)))) return passthrough;
+  if (!outputEncoding && !identityAllowed) {
+    return { kind: 'reject', status: 406, message: '客户端不接受任何可用的内容编码' };
+  }
+  if (!encoded && !outputEncoding) return passthrough;
+  if (transformBlocked) {
+    if (!encoded && identityAllowed) return passthrough;
+    return { kind: 'reject', status: 502, message: '上游禁止转换或返回了部分压缩内容' };
+  }
+  if (encoded && !sourceCanDecode) return { kind: 'reject', status: 502, message: '上游返回了无法解码的内容编码' };
+  return {
+    kind: 'transform',
+    encoding: outputEncoding ?? 'identity',
+    ...(encoded ? { decode: upstreamEncoding } : {}),
+    ...(outputEncoding ? { encode: outputEncoding } : {}),
+  };
 }
