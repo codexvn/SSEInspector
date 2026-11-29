@@ -13,8 +13,9 @@ export class ToolCall {
   @Index('idx_tool_calls_req')
   request_id!: string;
 
-  /** 模型返回的 tool call id（OpenAI: tc.id, Anthropic: block.id） */
+  /** 模型返回的 tool call id，用于按调用标识回填结果。 */
   @Column('text')
+  @Index('idx_tool_calls_call_id')
   tool_call_id!: string;
 
   /** 函数名（OpenAI: tc.function.name, Anthropic: block.name） */
