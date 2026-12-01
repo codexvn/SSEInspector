@@ -1,11 +1,9 @@
 import type { ApiEndpoint } from './types'
 import { extractTextParts } from './protocol-content'
 import {
-  describeBlock,
   mediaFromAnthropicBlock,
   mediaFromContentPart,
   mediaFromImageGeneration,
-  serializeResultValue,
   type MediaBlockProps,
 } from './media-block'
 
@@ -14,7 +12,7 @@ export type ResponseCardDescriptor =
   | { id: string; type: 'assistant_thinking'; text: string }
   | { id: string; type: 'assistant_refusal'; text: string }
   | { id: string; type: 'tool_call'; callId: string; name: string; arguments?: string; pairing?: boolean }
-  | { id: string; type: 'tool_result'; callId: string; name?: string; result: string; pairing?: boolean }
+  | { id: string; type: 'tool_result'; callId: string; name?: string; result: unknown; pairing?: boolean }
   | { id: string; type: 'media_block'; props: MediaBlockProps }
   | { id: string; type: 'raw_item'; title: string; value: unknown }
   | { id: string; type: 'finish_reason'; value: string }
@@ -91,7 +89,8 @@ function buildResponsesCards(response: Record<string, unknown>): ResponseCardDes
             }
           })
         }
-        if (result.length === before) result.push(rawCard(`responses-reasoning-${itemIndex}`, '推理上下文（加密）', describeBlock(item)))
+        // 可读摘要与密文可能同时存在，两个视图都保留。
+        if (result.length === before || item.encrypted_content !== undefined) result.push(rawCard(`responses-reasoning-${itemIndex}`, '推理上下文（加密）', item))
       } else if (type === 'function_call' || type === 'custom_tool_call') {
         result.push(toolCard(
           `responses-tool-${itemIndex}`,
@@ -109,14 +108,14 @@ function buildResponsesCards(response: Record<string, unknown>): ResponseCardDes
             type: 'tool_result',
             callId: stringValue(item.id) ?? `responses-web-results-${itemIndex}`,
             name: 'web_search',
-            result: serializeResultValue(item.results),
+            result: item.results,
             pairing: false,
           })
         }
       } else if (type === 'configuration_update') {
         result.push(rawCard(`responses-configuration-${itemIndex}`, '配置更新', item))
       } else if (type === 'compaction') {
-        result.push(rawCard(`responses-compaction-${itemIndex}`, '压缩上下文段（加密）', describeBlock(item)))
+        result.push(rawCard(`responses-compaction-${itemIndex}`, '压缩上下文段（加密）', item))
       } else {
         result.push(rawCard(`responses-item-${itemIndex}`, `Responses item: ${type}`, item))
       }
@@ -141,7 +140,7 @@ function buildAnthropicCards(response: Record<string, unknown>): ResponseCardDes
     const type = block.type
     if (type === 'text') pushText(result, `anthropic-text-${index}`, 'assistant_text', block.text)
     else if (type === 'thinking') pushText(result, `anthropic-thinking-${index}`, 'assistant_thinking', block.thinking)
-    else if (type === 'redacted_thinking') result.push(rawCard(`anthropic-redacted-${index}`, '脱敏思考块（加密数据）', describeBlock(block)))
+    else if (type === 'redacted_thinking') result.push(rawCard(`anthropic-redacted-${index}`, '脱敏思考块（加密数据）', block))
     else if (type === 'tool_use' || type === 'server_tool_use' || type === 'mcp_tool_use') {
       result.push(toolCard(`anthropic-tool-${index}`, block.id, block.name, block.input))
     }
@@ -168,7 +167,7 @@ function responseToolResultCard(id: string, block: Record<string, unknown>): Res
     type: 'tool_result',
     callId,
     name: stringValue(block.name),
-    result: serializeResultValue(block.content ?? block),
+    result: block.content ?? block,
     pairing: false,
   }
 }

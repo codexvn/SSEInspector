@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict'
 import { buildGroups } from '../src/message-flow'
+import { mediaFromContentPart, serializeResultValue } from '../src/media-block'
 import { buildResponseCards } from '../src/response-flow'
 
 const LONG_BASE64 = `${'A'.repeat(160)}=`
+const LONG_ENCRYPTED = 'x'.repeat(5476)
 
 // Anthropic 请求：图片与文档块渲染为多模态卡片，直接给出 base64 与体积。
 const anthropicGroups = buildGroups({
@@ -28,7 +30,7 @@ assert.equal(documentCard.kind, 'document')
 assert.equal(documentCard.filename, 'spec.pdf')
 assert.equal(documentCard.mediaType, 'application/pdf')
 
-// Anthropic 工具结果内含图片：文本保留，二进制在 JSON 视图中替换为占位，并追加图片卡片。
+// Anthropic 工具结果内含图片：完整保留数据，并追加图片卡片。
 const toolResultGroups = buildGroups({
   messages: [{
     role: 'user',
@@ -44,10 +46,10 @@ const toolResultGroups = buildGroups({
 }, 'anthropic-messages')
 const toolResultCards = toolResultGroups[1].cards
 assert.deepEqual(toolResultCards.map(card => card.type), ['tool_call_result', 'media_block'])
-const toolResultText = String(toolResultCards[0].props.result)
+const toolResultText = serializeResultValue(toolResultCards[0].props.result)
 assert.ok(toolResultText.includes('截图如下'))
-assert.ok(toolResultText.includes('<data 161 字符>'))
-assert.ok(!toolResultText.includes(LONG_BASE64))
+assert.ok(toolResultText.includes(LONG_BASE64))
+assert.equal(JSON.parse(toolResultText)[1].source.data, LONG_BASE64)
 
 // Anthropic 服务端工具与 MCP 块：请求与响应两侧都可识别。
 const mcpGroups = buildGroups({
@@ -61,21 +63,25 @@ const mcpGroups = buildGroups({
   }],
 }, 'anthropic-messages')
 assert.deepEqual(mcpGroups[1].cards.map(card => card.type), ['tool_call_request', 'tool_call_result', 'raw_json'])
-assert.ok(String(mcpGroups[1].cards[1].props.result).includes('正文'))
+assert.ok(serializeResultValue(mcpGroups[1].cards[1].props.result).includes('正文'))
 assert.equal(mcpGroups[1].cards[2].props.title, '脱敏思考块（加密数据）')
+assert.deepEqual(mcpGroups[1].cards[2].props.value, { type: 'redacted_thinking', data: 'opaque' })
 
-// Responses 请求：加密 reasoning 不展开密文，带摘要的 reasoning 渲染为思考卡片。
+// Responses 请求：完整显示密文；可读摘要与密文同时存在时，两者均保留。
 const reasoningGroups = buildGroups({
   input: [
-    { type: 'reasoning', id: 'rs_1', summary: [], encrypted_content: 'x'.repeat(4000) },
+    { type: 'reasoning', id: 'rs_1', content: [], summary: [], encrypted_content: LONG_ENCRYPTED },
     { type: 'reasoning', id: 'rs_2', summary: [{ type: 'summary_text', text: '推理摘要' }] },
+    { type: 'reasoning', id: 'rs_3', summary: [{ type: 'summary_text', text: '可读摘要' }], encrypted_content: LONG_ENCRYPTED },
   ],
 }, 'openai-responses')
 const reasoningCards = reasoningGroups.slice(1).flatMap(group => group.cards)
-assert.deepEqual(reasoningCards.map(card => card.type), ['raw_json', 'assistant_thinking'])
+assert.deepEqual(reasoningCards.map(card => card.type), ['raw_json', 'assistant_thinking', 'assistant_thinking', 'raw_json'])
 assert.equal(reasoningCards[0].props.title, '推理上下文（加密）')
-assert.ok(!JSON.stringify(reasoningCards[0].props).includes('x'.repeat(100)))
+assert.deepEqual(reasoningCards[0].props.value, { type: 'reasoning', id: 'rs_1', content: [], summary: [], encrypted_content: LONG_ENCRYPTED })
 assert.equal(reasoningCards[1].props.text, '推理摘要')
+assert.equal(reasoningCards[2].props.text, '可读摘要')
+assert.deepEqual(reasoningCards[3].props.value, { type: 'reasoning', id: 'rs_3', summary: [{ type: 'summary_text', text: '可读摘要' }], encrypted_content: LONG_ENCRYPTED })
 
 // Responses 图片输入：data URI 解析出媒体类型与体积。
 const imageInputGroups = buildGroups({
@@ -90,7 +96,7 @@ assert.equal(imageInputCards[0].props.mediaType, 'image/png')
 assert.equal(imageInputCards[0].props.sizeBytes, 5)
 assert.equal(imageInputCards[0].props.detail, 'auto')
 
-// Responses 代理消息与压缩上下文：文本可见，密文折叠为长度占位。
+// Responses 代理消息与压缩上下文：保留完整文本和密文。
 const agentGroups = buildGroups({
   input: [
     {
@@ -111,8 +117,20 @@ assert.deepEqual(agentCards.map(card => card.type), ['assistant_text', 'raw_json
 assert.equal(agentCards[0].props.text, '消息正文')
 assert.equal(agentCards[1].props.title, '加密内容段')
 assert.equal(agentCards[2].props.title, '压缩上下文段（加密）')
-assert.ok(!JSON.stringify(agentCards[2].props).includes('z'.repeat(100)))
+assert.deepEqual(agentCards[1].props.value, { type: 'encrypted_content', encrypted_content: 'y'.repeat(500) })
+assert.deepEqual(agentCards[2].props.value, { type: 'compaction', id: 'cmp_1', encrypted_content: 'z'.repeat(5000) })
 assert.equal(agentCards[3].props.title, '压缩触发标记')
+
+// 多模态结构信息与工具结果不得截断长字符串、数组或嵌套字段。
+const fullMedia = {
+  type: 'input_image',
+  image_url: 'data:image/png;base64,aGVsbG8=',
+  encrypted_content: LONG_ENCRYPTED,
+  nested: { one: { two: { three: { four: '深层内容' } } } },
+  items: Array.from({ length: 12 }, (_, index) => index),
+}
+assert.deepEqual(mediaFromContentPart(fullMedia)?.meta, fullMedia)
+assert.deepEqual(JSON.parse(serializeResultValue(fullMedia)), fullMedia)
 
 // Anthropic 响应：服务端工具调用与结果为独立卡片。
 const anthropicResponse = buildResponseCards({

@@ -2,10 +2,8 @@
 import type { ApiEndpoint } from './types'
 import { stableStringify } from './stable-value'
 import {
-  describeBlock,
   mediaFromAnthropicBlock,
   mediaFromContentPart,
-  serializeResultValue,
   type MediaBlockProps,
 } from './media-block'
 
@@ -173,7 +171,7 @@ function buildOpenAIResponsesGroups(body: Record<string, unknown>, markNewGroup:
     else if (type === 'agent_message') pushContentCards(cards, `responses-agent-${index}`, 'assistant_text', item.content)
     else if (type === 'web_search_call') cards.push(webSearchCallCard(`responses-web-search-${index}`, item))
     else if (type === 'configuration_update') cards.push(rawCard(`responses-configuration-${index}`, '配置更新', item))
-    else if (type === 'compaction') cards.push(rawCard(`responses-compaction-${index}`, '压缩上下文段（加密）', describeBlock(item)))
+    else if (type === 'compaction') cards.push(rawCard(`responses-compaction-${index}`, '压缩上下文段（加密）', item))
     else if (type === 'compaction_trigger') cards.push(rawCard(`responses-compaction-trigger-${index}`, '压缩触发标记', item))
     else if (typeof item.text === 'string') cards.push(textCard(`responses-text-${index}`, 'assistant_text', item.text))
     else if (typeof item.thinking === 'string') cards.push(textCard(`responses-thinking-${index}`, 'assistant_thinking', item.thinking))
@@ -224,7 +222,7 @@ function pushAnthropicBlocks(result: MessageFlowCardDescriptor[], prefix: string
     const type = String(block.type ?? '')
     if (type === 'text') result.push(textCard(`${prefix}-text-${index}`, fallbackType, stringifyContent(block.text)))
     else if (type === 'thinking') result.push(textCard(`${prefix}-thinking-${index}`, 'assistant_thinking', stringifyContent(block.thinking)))
-    else if (type === 'redacted_thinking') result.push(rawCard(`${prefix}-redacted-${index}`, '脱敏思考块（加密数据）', describeBlock(block)))
+    else if (type === 'redacted_thinking') result.push(rawCard(`${prefix}-redacted-${index}`, '脱敏思考块（加密数据）', block))
     else if (type === 'tool_use' || type === 'server_tool_use' || type === 'mcp_tool_use') result.push(toolRequestCard(`${prefix}-tool-request-${index}`, block))
     else if (type === 'tool_result') {
       result.push(toolResultCard(`${prefix}-tool-result-${index}`, block))
@@ -312,7 +310,7 @@ function serverToolResultCard(id: string, block: Record<string, unknown>): Messa
     props: {
       toolCallId,
       toolName: stringValue(block.name) ?? String(block.type ?? 'tool'),
-      result: serializeResultValue(block.content ?? block),
+      result: block.content ?? block,
       pairing: false,
     },
   }
@@ -324,7 +322,7 @@ function missingFileCard(id: string, block: Record<string, unknown>): MessageFlo
     kind: 'file',
     filename: fileId ?? '容器文件',
     detail: fileId ? `文件引用 ${fileId}` : '未附带文件数据',
-    meta: describeBlock(block),
+    meta: block,
   })
 }
 
@@ -344,7 +342,7 @@ function pushContentCards(result: MessageFlowCardDescriptor[], prefix: string, t
       else if (typeof block.input_text === 'string') result.push(textCard(`${prefix}-input-text-${index}`, type, block.input_text))
       else if (typeof block.output_text === 'string') result.push(textCard(`${prefix}-output-text-${index}`, type, block.output_text))
       else if (typeof block.refusal === 'string') result.push(textCard(`${prefix}-refusal-${index}`, 'assistant_text', block.refusal))
-      else if (blockType === 'encrypted_content') result.push(rawCard(`${prefix}-encrypted-${index}`, '加密内容段', describeBlock(block)))
+      else if (blockType === 'encrypted_content') result.push(rawCard(`${prefix}-encrypted-${index}`, '加密内容段', block))
       else {
         const media = mediaFromContentPart(block)
         if (media) result.push(mediaCard(`${prefix}-media-${index}`, media))
@@ -364,11 +362,11 @@ function pushResponsesReasoning(result: MessageFlowCardDescriptor[], prefix: str
       if (isRecord(part) && typeof part.text === 'string' && part.text) texts.push(part.text)
     }
   }
-  if (texts.length === 0) {
-    result.push(rawCard(prefix, '推理上下文（加密）', describeBlock(item)))
-    return
-  }
   texts.forEach((text, index) => result.push(textCard(`${prefix}-text-${index}`, 'assistant_thinking', text)))
+  // 有可读摘要时仍保留原始密文，便于检查和复制完整内容。
+  if (texts.length === 0 || item.encrypted_content !== undefined) {
+    result.push(rawCard(prefix, '推理上下文（加密）', item))
+  }
 }
 
 function webSearchCallCard(id: string, item: Record<string, unknown>): MessageFlowCardDescriptor {
@@ -530,7 +528,7 @@ function toolResultCard(id: string, source: Record<string, unknown>): MessageFlo
     props: {
       toolCallId,
       toolName: stringValue(source.name ?? source.tool_name),
-      result: serializeResultValue(result),
+      result,
     },
   }
 }

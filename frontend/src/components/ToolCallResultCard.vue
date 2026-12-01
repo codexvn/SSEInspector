@@ -1,13 +1,14 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { fetchToolCallPair } from '../api'
+import { serializeResultValue } from '../media-block'
 import JsonViewer from './JsonViewer.vue'
 import { formatErrorChain } from '../error'
 
 const props = withDefaults(defineProps<{
   toolCallId: string
   toolName?: string
-  result?: string
+  result?: unknown
   empty?: boolean
   /** 服务端工具结果没有对应的工具调用记录，关闭悬停配对查询 */
   pairing?: boolean
@@ -17,6 +18,7 @@ const props = withDefaults(defineProps<{
 
 const hoverData = ref<string | null>(null)
 const loading = ref(false)
+const resultText = computed(() => serializeResultValue(props.result ?? ''))
 // 组件可能被复用（:key 变化前的过渡窗口）：代际计数丢弃过期响应，
 // props 变化时重置悬停态，与 ToolCallCard 的防护对齐
 let generation = 0
@@ -61,7 +63,7 @@ function onLeave() {
       </div>
     </div>
     <div v-if="empty" class="empty-result">空结果</div>
-    <JsonViewer v-else :value="result ?? ''" />
+    <JsonViewer v-else :value="resultText" />
   </div>
 </template>
 

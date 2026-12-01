@@ -5,7 +5,7 @@ import type { MediaBlockKind } from '../media-block'
 
 /**
  * 多模态内容卡片：图片直接内联预览，音频提供播放器，文档与文件提供打开入口。
- * base64 本体不进入文本视图，结构信息经 detail 折叠区展示。
+ * 原始结构信息在用户展开后格式化，避免提前处理大型多模态数据。
  */
 const props = defineProps<{
   kind: MediaBlockKind
@@ -15,7 +15,7 @@ const props = defineProps<{
   base64?: string
   sizeBytes?: number
   detail?: string
-  meta?: string
+  meta?: Record<string, unknown>
 }>()
 
 const kindLabel: Record<MediaBlockKind, string> = {
@@ -36,6 +36,7 @@ const source = computed(() => {
 })
 const sizeLabel = computed(() => (props.sizeBytes === undefined ? undefined : formatBytes(props.sizeBytes)))
 const title = computed(() => props.filename ?? kindLabel[props.kind])
+const formattedMeta = computed(() => showMeta.value && props.meta ? JSON.stringify(props.meta, null, 2) : '')
 </script>
 
 <template>
@@ -78,7 +79,7 @@ const title = computed(() => props.filename ?? kindLabel[props.kind])
       <span class="media-hint">图片来源不可用，仅显示结构信息</span>
     </div>
 
-    <pre v-if="showMeta && meta" class="media-meta">{{ meta }}</pre>
+    <pre v-if="showMeta && meta" class="media-meta">{{ formattedMeta }}</pre>
   </div>
 </template>
 

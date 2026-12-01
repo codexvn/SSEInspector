@@ -45,6 +45,21 @@ assert.deepEqual(toolCard, {
   arguments: 'echo ok',
 })
 
+// 响应中的加密推理和压缩上下文保留原始值，包括同时存在的可读摘要。
+const encrypted = 'x'.repeat(5476)
+const rawReasoning = { type: 'reasoning', id: 'rs_1', content: [], encrypted_content: encrypted }
+const summarizedReasoning = { type: 'reasoning', summary: [{ type: 'summary_text', text: '可读摘要' }], encrypted_content: encrypted }
+const compaction = { type: 'compaction', encrypted_content: encrypted }
+const encryptedCards = buildResponseCards({ output: [rawReasoning, summarizedReasoning, compaction] }, 'openai-responses')
+assert.deepEqual(encryptedCards.map(card => card.type), ['raw_item', 'assistant_thinking', 'raw_item', 'raw_item'])
+assert.deepEqual(encryptedCards[0].type === 'raw_item' && encryptedCards[0].value, rawReasoning)
+assert.deepEqual(encryptedCards[2].type === 'raw_item' && encryptedCards[2].value, summarizedReasoning)
+assert.deepEqual(encryptedCards[3].type === 'raw_item' && encryptedCards[3].value, compaction)
+
+const redactedBlock = { type: 'redacted_thinking', data: encrypted }
+const redactedCards = buildResponseCards({ content: [redactedBlock] }, 'anthropic-messages')
+assert.deepEqual(redactedCards[0].type === 'raw_item' && redactedCards[0].value, redactedBlock)
+
 const fallbackCards = buildResponseCards({ output: [], output_text: 'fallback text', reasoning_text: 'fallback reasoning' }, 'openai-responses')
 assert.deepEqual(fallbackCards.map(card => card.type), ['assistant_thinking', 'assistant_text'])
 

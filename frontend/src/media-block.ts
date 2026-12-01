@@ -1,7 +1,7 @@
 /**
  * 多模态内容块（图片、文档、音频、视频、文件）的展示模型。
  * 从各协议的块结构中提取可预览来源：http(s) 地址或 base64 数据，
- * 并估算数据体积；二进制本体不进入「详细信息」文本。
+ * 并估算数据体积；结构信息保留原始字段，供用户按需查看。
  */
 
 export type MediaBlockKind = 'image' | 'document' | 'audio' | 'video' | 'file'
@@ -18,21 +18,9 @@ export interface MediaBlockProps {
   sizeBytes?: number
   /** 附加说明，如 OpenAI 的 detail 参数 */
   detail?: string
-  /** 去除二进制内容后的结构信息（格式化 JSON） */
-  meta?: string
+  /** 原始结构信息，在展开时格式化。 */
+  meta?: Record<string, unknown>
 }
-
-const BINARY_KEYS = new Set(['data', 'base64', 'file_data', 'encrypted_content', 'signature', 'result'])
-
-/** 结构信息展示上限：整体 JSON 字符数、单个字符串长度、递归深度与数组展示项数。 */
-const META_MAX_CHARS = 2000
-const META_MAX_STRING_CHARS = 160
-const META_MAX_DEPTH = 4
-const META_MAX_ARRAY_ITEMS = 8
-
-/** 二进制字段脱敏阈值：超过该长度的内容字段替换为长度占位。 */
-const REDACT_MIN_CHARS = 64
-const REDACT_MAX_DEPTH = 8
 
 function estimateBase64Bytes(base64: string): number {
   const compact = base64.replace(/\s+/g, '')
@@ -69,64 +57,13 @@ function stringValue(value: unknown): string | undefined {
   return typeof value === 'string' && value ? value : undefined
 }
 
-/** 结构信息：递归丢弃二进制字段，字符串截断，限制总长度。 */
-export function describeBlock(value: unknown): string {
-  const sanitized = sanitize(value, 0)
-  const text = JSON.stringify(sanitized, null, 2) ?? ''
-  return text.length > META_MAX_CHARS ? `${text.slice(0, META_MAX_CHARS)}\n…` : text
-}
-
-function sanitize(value: unknown, depth: number): unknown {
-  if (value === null || value === undefined) return value
-  if (typeof value === 'string') return value.length > META_MAX_STRING_CHARS ? `<${value.length} 字符>` : value
-  if (typeof value !== 'object') return value
-  if (Array.isArray(value)) {
-    if (depth >= META_MAX_DEPTH) return `<数组 ${value.length} 项>`
-    return value.slice(0, META_MAX_ARRAY_ITEMS).map(item => sanitize(item, depth + 1))
-  }
-  if (depth >= META_MAX_DEPTH) return '<对象>'
-  const out: Record<string, unknown> = {}
-  for (const [key, item] of Object.entries(value)) {
-    if (BINARY_KEYS.has(key)) {
-      out[key] = typeof item === 'string' ? `<${item.length} 字符>` : typeof item === 'object' ? '<对象>' : item
-      continue
-    }
-    out[key] = sanitize(item, depth + 1)
-  }
-  return out
-}
-
-/** 工具结果序列化：正文原样保留，内联二进制替换为长度占位。 */
+/** 工具结果保留完整字段和值，在卡片挂载时序列化。 */
 export function serializeResultValue(value: unknown): string {
   if (typeof value === 'string') return value
-  return JSON.stringify(containsInlineBinary(value) ? redactBinary(value) : value, null, 2)
+  return JSON.stringify(value, null, 2) ?? ''
 }
 
-function containsInlineBinary(value: unknown, depth = 0): boolean {
-  if (depth > 6 || value === null || typeof value !== 'object') return false
-  if (Array.isArray(value)) return value.some(item => containsInlineBinary(item, depth + 1))
-  const record = value as Record<string, unknown>
-  if (typeof record.file_data === 'string' || record.image_url !== undefined) return true
-  if (typeof record.data === 'string' && (record.type === 'image' || record.type === 'document' || record.media_type !== undefined)) return true
-  return Object.values(record).some(item => containsInlineBinary(item, depth + 1))
-}
-
-function redactBinary(value: unknown, depth = 0): unknown {
-  if (depth > REDACT_MAX_DEPTH || value === null || typeof value !== 'object') return value
-  if (Array.isArray(value)) return value.map(item => redactBinary(item, depth + 1))
-  const record = value as Record<string, unknown>
-  const out: Record<string, unknown> = {}
-  for (const [key, item] of Object.entries(record)) {
-    if (typeof item === 'string' && (key === 'data' || key === 'file_data' || key === 'encrypted_content') && item.length > REDACT_MIN_CHARS) {
-      out[key] = `<${key} ${item.length} 字符>`
-    } else {
-      out[key] = redactBinary(item, depth + 1)
-    }
-  }
-  return out
-}
-
-function dataUriMedia(uri: string, filename: string | undefined, kindHint: MediaBlockKind | undefined, meta: string, detail?: string): MediaBlockProps {
+function dataUriMedia(uri: string, filename: string | undefined, kindHint: MediaBlockKind | undefined, meta: Record<string, unknown>, detail?: string): MediaBlockProps {
   const parsed = parseDataUri(uri)
   if (parsed) {
     const mediaType = parsed.mediaType
@@ -159,7 +96,7 @@ export function mediaFromAnthropicBlock(block: Record<string, unknown>): MediaBl
   const kind: MediaBlockKind = type
   const mediaType = stringValue(source.media_type)
   const filename = stringValue(block.title)
-  const meta = describeBlock(block)
+  const meta = block
   if (source.type === 'base64' && typeof source.data === 'string' && source.data) {
     return {
       kind,
@@ -191,7 +128,7 @@ function mediaFromImageUrlPart(part: Record<string, unknown>): MediaBlockProps |
   const uri = stringValue(imageUrl?.url) ?? stringValue(part.image_url)
   if (!uri) return null
   const detail = stringValue(imageUrl?.detail)
-  return dataUriMedia(uri, stringValue(part.filename), 'image', describeBlock(part), detail)
+  return dataUriMedia(uri, stringValue(part.filename), 'image', part, detail)
 }
 
 /** OpenAI Chat / Responses 的 file 与 input_file 内容部分。 */
@@ -201,7 +138,7 @@ function mediaFromFilePart(part: Record<string, unknown>): MediaBlockProps | nul
   const filename = stringValue(source.filename) ?? stringValue(part.filename)
   const uri = stringValue(source.file_data) ?? stringValue(source.file_url)
   const fileId = stringValue(source.file_id)
-  const meta = describeBlock(part)
+  const meta = part
   if (uri) {
     if (parseDataUri(uri) || /^https?:/i.test(uri)) return dataUriMedia(uri, filename, undefined, meta)
     // 裸 base64 且无媒体类型：无法选择预览器，保留数据并标注体积
@@ -239,7 +176,7 @@ function mediaFromAudioPart(part: Record<string, unknown>): MediaBlockProps | nu
     mediaType,
     base64: data,
     sizeBytes: estimateBase64Bytes(data),
-    meta: describeBlock(part),
+    meta: part,
   }
 }
 
@@ -251,7 +188,7 @@ function mediaFromInputImagePart(part: Record<string, unknown>): MediaBlockProps
     : isRecord(rawUrl) ? stringValue(rawUrl.url) : undefined
   if (!uri) return null
   const detail = stringValue(part.detail) ?? (isRecord(rawUrl) ? stringValue(rawUrl.detail) : undefined)
-  return dataUriMedia(uri, stringValue(part.filename), 'image', describeBlock(part), detail)
+  return dataUriMedia(uri, stringValue(part.filename), 'image', part, detail)
 }
 
 /** Responses API 图片生成结果。标准形态的 result 为裸 base64，兼容网关也可能返回地址。 */
@@ -259,7 +196,7 @@ export function mediaFromImageGeneration(output: Record<string, unknown>): Media
   const data = stringValue(output.result)
   if (!data) return null
   if (/^(https?:|data:)/i.test(data)) {
-    return dataUriMedia(data, undefined, 'image', describeBlock(output), stringValue(output.status))
+    return dataUriMedia(data, undefined, 'image', output, stringValue(output.status))
   }
   return {
     kind: 'image',
@@ -267,7 +204,7 @@ export function mediaFromImageGeneration(output: Record<string, unknown>): Media
     base64: data,
     sizeBytes: estimateBase64Bytes(data),
     detail: stringValue(output.status),
-    meta: describeBlock(output),
+    meta: output,
   }
 }
 
