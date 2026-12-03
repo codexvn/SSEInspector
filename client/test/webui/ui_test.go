@@ -81,7 +81,7 @@ func TestHandlerUpdatesEditableConfigOnly(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.json")
 	original := `{"version":1,"mode":"direct_report","listen":"127.0.0.1:1234","target":"http://localhost:8080",
-"request_compression":"zstd","sync_url":"https://localhost:8443","ca_file":"","gpg_path":"gpg","gpg_home":"` + filepath.ToSlash(dir) + `",
+"request_compression":"zstd","sync_url":"https://localhost:8443","gpg_path":"gpg","gpg_home":"` + filepath.ToSlash(dir) + `",
 "fingerprint":"0123456789abcdef0123456789abcdef01234567","master_file":"` + filepath.ToSlash(dir) + `/master.gpg",
 "queue_file":"` + filepath.ToSlash(dir) + `/queue.db","generation":"keep-generation",
 "sync_token":{"version":1,"generation":"keep-generation","id":"sync-token","nonce":"AAECAwQFBgcICQoL","ciphertext":"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="},

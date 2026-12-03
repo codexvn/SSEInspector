@@ -35,22 +35,20 @@ type ModelAlias struct {
 
 // Config 描述内网直连服务的启动参数，不包含明文凭据。
 type Config struct {
-	Version            int    `json:"version"`
-	Mode               string `json:"mode"`
-	Listen             string `json:"listen"`
-	Target             string `json:"target"`
-	RequestCompression string `json:"request_compression"`
-	SyncURL            string `json:"sync_url"`
-	// CAFile 是可选的 PEM 文件，包含私有 CA 或自签证书；为空时只使用系统根证书。
-	CAFile       string       `json:"ca_file"`
-	GPGPath      string       `json:"gpg_path"`
-	GPGHome      string       `json:"gpg_home"`
-	Fingerprint  string       `json:"fingerprint"`
-	MasterFile   string       `json:"master_file"`
-	QueueFile    string       `json:"queue_file"`
-	Generation   string       `json:"generation"`
-	SyncToken    vault.Secret `json:"sync_token"`
-	ModelAliases []ModelAlias `json:"model_aliases"`
+	Version            int          `json:"version"`
+	Mode               string       `json:"mode"`
+	Listen             string       `json:"listen"`
+	Target             string       `json:"target"`
+	RequestCompression string       `json:"request_compression"`
+	SyncURL            string       `json:"sync_url"`
+	GPGPath            string       `json:"gpg_path"`
+	GPGHome            string       `json:"gpg_home"`
+	Fingerprint        string       `json:"fingerprint"`
+	MasterFile         string       `json:"master_file"`
+	QueueFile          string       `json:"queue_file"`
+	Generation         string       `json:"generation"`
+	SyncToken          vault.Secret `json:"sync_token"`
+	ModelAliases       []ModelAlias `json:"model_aliases"`
 }
 
 // Validate 在启动网络服务前拒绝开放监听、无效目标和未绑定的凭据。

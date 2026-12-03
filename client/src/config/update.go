@@ -21,7 +21,6 @@ type Editable struct {
 	Target             string       `json:"target"`
 	RequestCompression string       `json:"request_compression"`
 	SyncURL            string       `json:"sync_url"`
-	CAFile             string       `json:"ca_file"`
 	ModelAliases       []ModelAlias `json:"model_aliases"`
 }
 
@@ -33,7 +32,7 @@ func ReadEditable(path string) (Editable, error) {
 	}
 	return Editable{
 		Version: c.Version, Mode: c.Mode, Listen: c.Listen, Target: c.Target,
-		RequestCompression: c.RequestCompression, SyncURL: c.SyncURL, CAFile: c.CAFile,
+		RequestCompression: c.RequestCompression, SyncURL: c.SyncURL,
 		ModelAliases: c.ModelAliases,
 	}, nil
 }
@@ -53,7 +52,6 @@ func Update(path string, edit Editable) error {
 	current.Target = edit.Target
 	current.RequestCompression = edit.RequestCompression
 	current.SyncURL = edit.SyncURL
-	current.CAFile = edit.CAFile
 	current.ModelAliases = edit.ModelAliases
 	if err := current.Validate(); err != nil {
 		return &ValidationError{err.Error()}
