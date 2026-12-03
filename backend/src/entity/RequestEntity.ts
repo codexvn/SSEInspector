@@ -120,6 +120,20 @@ export class RequestEntity {
   @Column('integer', { nullable: true })
   response_start_ms?: number | null;
 
+  /** 以下四项仅在客户端上报记录中存在：本机测得的连接建立阶段耗时，HTTP 代理记录为 null */
+  @Column('integer', { nullable: true })
+  dns_ms?: number | null;
+
+  @Column('integer', { nullable: true })
+  connect_ms?: number | null;
+
+  @Column('integer', { nullable: true })
+  tls_ms?: number | null;
+
+  /** 连接是否复用；null 表示未知（代理记录或客户端未测得） */
+  @Column('integer', { nullable: true })
+  connection_reused?: number | null;
+
   /** 响应 chunk 总数（流式统计） */
   @Column('integer', { nullable: true })
   response_chunk_count?: number | null;

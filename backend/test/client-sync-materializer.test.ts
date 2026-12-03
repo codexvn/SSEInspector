@@ -19,7 +19,7 @@ function events(requestId: string, request: unknown, response: Buffer): ClientSy
     ['response.started', { status: 200, headers: { 'content-type': 'application/json' } }, Buffer.alloc(0)],
     ['response.body_chunk', {}, response],
     ['response.completed', {}, Buffer.alloc(0)],
-    ['metrics.completed', { total_ns: 2_000_000 }, Buffer.alloc(0)],
+    ['metrics.completed', { total_ns: 2_000_000, dns_ns: 1_000_000, connect_ns: 2_000_000, tls_ns: 3_000_000, connection_reused: false }, Buffer.alloc(0)],
   ];
   return parts.map(([kind, metadata, payload], sequence) => ({
     epoch: 'epoch', requestId, sequence, eventId: `${requestId}-${sequence}`, kind,
@@ -58,6 +58,8 @@ async function run(): Promise<void> {
     await commitClientSyncEvents(db, 'client-a', events('third', output, Buffer.from('{}')));
     await materializeNextClientSyncRequest(db);
     assert.equal((await db.query('SELECT result FROM tool_calls'))[0].result, 'result-b');
+    const timing = (await db.query('SELECT dns_ms, connect_ms, tls_ms, connection_reused FROM requests LIMIT 1'))[0];
+    assert.deepEqual(timing, { dns_ms: 1, connect_ms: 2, tls_ms: 3, connection_reused: 0 }, '连接阶段指标应随记录持久化');
     const binary = Buffer.from([0xff, 0x00, 0x80]);
     await commitClientSyncEvents(db, 'client-a', events('binary', {}, binary));
     await materializeNextClientSyncRequest(db);

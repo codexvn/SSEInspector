@@ -172,6 +172,8 @@ async function buildRecord(db: DataSource, identity: Identity): Promise<{ record
     requestBytes: requestBytes.length, responseBytes: responseBytes.length,
     responseChunkCount: events.filter(event => event.kind === 'response.body_chunk').length,
     requestSentMs: milliseconds(metrics.request_sent_ns), firstChunkMs: milliseconds(metrics.first_byte_ns),
+    dnsMs: milliseconds(metrics.dns_ns), connectMs: milliseconds(metrics.connect_ns), tlsMs: milliseconds(metrics.tls_ns),
+    connectionReused: typeof metrics.connection_reused === 'boolean' ? metrics.connection_reused : undefined,
     responseChars: responseText.length,
     sessionId: session?.value, sessionIdKey: session?.key,
     // 二进制响应可能不是 UTF-8；原始字节不能由展示文本反推。

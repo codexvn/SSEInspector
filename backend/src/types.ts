@@ -198,6 +198,10 @@ export interface RecordedRequest {
   firstChunkMs?: number;
   /** 响应头到达耗时（ms），与首字分开记录（JSON 单包响应两者几乎相等，SSE 场景头先到） */
   responseStartMs?: number;
+  dnsMs?: number;
+  connectMs?: number;
+  tlsMs?: number;
+  connectionReused?: boolean;
   /** 网络层累计字节（线上原始字节，压缩体按实际传输计）：请求方向 / 响应方向 */
   requestBytes?: number;
   responseBytes?: number;
@@ -244,6 +248,10 @@ export interface RecordSummary {
   requestSentMs?: number;
   firstChunkMs?: number;
   responseStartMs?: number;
+  dnsMs?: number;
+  connectMs?: number;
+  tlsMs?: number;
+  connectionReused?: boolean;
   /** 网络层累计字节（线上原始字节，压缩体按实际传输计） */
   requestBytes?: number;
   responseBytes?: number;

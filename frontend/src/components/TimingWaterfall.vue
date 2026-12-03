@@ -20,6 +20,11 @@ const props = defineProps<{
   method?: string
   requestSentMs?: number
   responseStartMs?: number
+  /** 以下四项仅客户端上报记录存在：本机测得的连接阶段，嵌套在「发送请求」段内 */
+  dnsMs?: number
+  connectMs?: number
+  tlsMs?: number
+  connectionReused?: boolean
   firstChunkMs?: number
   durationMs?: number
   requestBytes?: number
@@ -81,6 +86,10 @@ const segments = computed<Segment[]>(() => {
   const first = props.firstChunkMs
   if (first == null) return []
   const sentMs = props.requestSentMs ?? 0
+  // 连接阶段是发送段的子分段；三段都缺失时退回原有四段形态（HTTP 代理记录）。
+  const connectionMs = (props.dnsMs ?? 0) + (props.connectMs ?? 0) + (props.tlsMs ?? 0)
+  const hasConnectionStages = props.dnsMs != null || props.connectMs != null || props.tlsMs != null
+  const uploadMs = hasConnectionStages ? Math.max(0, sentMs - connectionMs) : sentMs
   // 响应头到达缺失时退回首字时刻（该段为 0 自动隐藏，段宽不失真）
   const headerAt = props.responseStartMs ?? first
   const headerMs = Math.max(0, headerAt - sentMs)
@@ -92,16 +101,24 @@ const segments = computed<Segment[]>(() => {
   const sendNotes: string[] = []
   if (props.requestBytes != null) sendNotes.push(formatBytes(props.requestBytes))
   if (uploadSpeed.value) sendNotes.push(uploadSpeed.value)
+  if (props.connectionReused === true) sendNotes.push('复用连接')
+  if (props.connectionReused === false) sendNotes.push('新建连接')
   const downloadNotes: string[] = []
   if (props.responseBytes != null) downloadNotes.push(formatBytes(props.responseBytes))
   if (throughput) downloadNotes.push(throughput)
   if (props.responseChunkCount != null) downloadNotes.push(`${props.responseChunkCount} chunk`)
   if (compressionRatio.value) downloadNotes.push(`压缩 ${compressionRatio.value}`)
+  const connectionSegments: Segment[] = [
+    { key: 'dns', label: 'DNS 解析', ms: props.dnsMs ?? 0, color: '#9aa0a6' },
+    { key: 'connect', label: '建立连接', ms: props.connectMs ?? 0, color: '#188038' },
+    { key: 'tls', label: 'TLS 握手', ms: props.tlsMs ?? 0, color: '#e94235' },
+  ].filter(seg => seg.ms > 0)
   return [
+    ...(hasConnectionStages ? connectionSegments : []),
     {
       key: 'send',
       label: '发送请求',
-      ms: sentMs,
+      ms: uploadMs,
       color: '#7b9af7',
       note: sendNotes.length > 0 ? sendNotes.join(' · ') : undefined,
     },
@@ -115,7 +132,7 @@ const segments = computed<Segment[]>(() => {
       note: downloadNotes.length > 0 ? downloadNotes.join(' · ') : undefined,
     },
     // 0ms 段隐藏（F12 同样只显示发生过的阶段）；等待首字保留（核心指标）
-  ].filter(seg => seg.ms > 0 || seg.key === 'wait')
+  ].filter(seg => seg.ms > 0 || seg.key === 'wait' || (hasConnectionStages && seg.key === 'send'))
 })
 
 const hasData = computed(() => segments.value.length > 0 && totalMs.value > 0)

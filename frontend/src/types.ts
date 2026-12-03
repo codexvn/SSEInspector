@@ -55,6 +55,10 @@ export interface RecordSummary {
   requestSentMs?: number
   firstChunkMs?: number
   responseStartMs?: number
+  dnsMs?: number
+  connectMs?: number
+  tlsMs?: number
+  connectionReused?: boolean
   /** 网络层累计字节（线上原始字节，压缩体按实际传输计） */
   requestBytes?: number
   responseBytes?: number
@@ -116,6 +120,10 @@ export interface RecordedRequest {
   requestSentMs?: number
   firstChunkMs?: number
   responseStartMs?: number
+  dnsMs?: number
+  connectMs?: number
+  tlsMs?: number
+  connectionReused?: boolean
   /** 网络层累计字节（线上原始字节，压缩体按实际传输计） */
   requestBytes?: number
   responseBytes?: number
