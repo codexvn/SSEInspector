@@ -7,18 +7,11 @@ import (
 	"fmt"
 	"net/http"
 	"os"
-	"time"
 )
 
-// 建连与等待响应头的上限；只约束握手和首字节前的等待，不限制流式响应总时长。
-const (
-	dialTimeout         = 10 * time.Second
-	tlsHandshakeTimeout = 10 * time.Second
-	responseHeaderWait  = 30 * time.Second
-)
-
-// NewHTTPClient 构造同步用的客户端。caFile 为空时沿用系统根证书；否则把 PEM 中的
-// 证书追加到系统根，既保留公网 CA 又能识别私有 CA 或自签证书。
+// NewHTTPClient 构造同步用的客户端。连接与握手沿用 http.DefaultTransport 的默认值，
+// Client.Timeout 保持为 0，因此不限制整体请求或流式响应时长。
+// caFile 为空时使用系统根证书；否则把 PEM 中的证书追加到系统根，公网 CA 仍然可用。
 func NewHTTPClient(caFile string) (*http.Client, error) {
 	roots, err := loadRoots(caFile)
 	if err != nil {
@@ -26,9 +19,7 @@ func NewHTTPClient(caFile string) (*http.Client, error) {
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.TLSClientConfig = &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
-	transport.ResponseHeaderTimeout = responseHeaderWait
-	transport.TLSHandshakeTimeout = tlsHandshakeTimeout
-	return &http.Client{Transport: transport, Timeout: 0}, nil
+	return &http.Client{Transport: transport}, nil
 }
 
 func loadRoots(caFile string) (*x509.CertPool, error) {

@@ -48,11 +48,11 @@ type manifest struct {
 	PayloadPart   string `json:"payload_part"`
 }
 
-// Send 使用 TLS 和流式 multipart 上传一个事件，成功返回前不修改本地队列。
+// Send 使用流式 multipart 上传一个事件；TLS 由配置的 scheme 决定，成功返回前不修改本地队列。
 func (s Sender) Send(ctx context.Context, epoch string, event queue.Event) (Receipt, error) {
 	base, err := url.Parse(s.BaseURL)
-	if err != nil || base.Scheme != "https" || base.Host == "" || base.User != nil || base.RawQuery != "" || base.Fragment != "" {
-		return Receipt{}, errors.New("同步服务地址必须是没有凭据和查询参数的 HTTPS 地址")
+	if err != nil || (base.Scheme != "https" && base.Scheme != "http") || base.Host == "" || base.User != nil || base.RawQuery != "" || base.Fragment != "" {
+		return Receipt{}, errors.New("同步服务地址必须是没有凭据和查询参数的 HTTP 或 HTTPS 地址")
 	}
 	if s.Client == nil || s.Token == "" || strings.ContainsAny(s.Token, "\r\n") ||
 		epoch == "" || event.RequestID == "" || event.EventID == "" || event.Sequence < 0 ||

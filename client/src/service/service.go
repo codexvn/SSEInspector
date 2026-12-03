@@ -30,7 +30,9 @@ type Service struct {
 	Headers          []routing.HeaderRule
 	ModelAliases     []routing.ModelAliasRule
 	CompressRequests bool
-	OnError          func(error)
+	// ConfigPath 供管理页面读写可编辑配置；为空时配置接口返回不可用。
+	ConfigPath string
+	OnError    func(error)
 }
 
 func requestID() (string, error) {
@@ -164,6 +166,7 @@ func (s Service) buildServer(recorder *capture.Recorder, retrySync chan struct{}
 			CompressRequests: s.CompressRequests, OnError: s.OnError}
 	}
 	management := webui.Handler{
+		Config: s.ConfigPath,
 		Load: func(ctx context.Context) (webui.Snapshot, error) {
 			stats, err := s.Queue.Stats(ctx)
 			return webui.Snapshot{Mode: mode, Target: s.Target.String(), SyncURL: s.Sender.BaseURL, Queue: stats}, err

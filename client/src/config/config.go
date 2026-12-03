@@ -64,11 +64,10 @@ func (c Config) Validate() error {
 	}
 	for _, entry := range []struct {
 		value string
-		tls   bool
-	}{{c.Target, false}, {c.SyncURL, true}} {
+	}{{c.Target}, {c.SyncURL}} {
 		u, err := url.Parse(entry.value)
 		if err != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" ||
-			(entry.tls && u.Scheme != "https") || (!entry.tls && u.Scheme != "http" && u.Scheme != "https") {
+			u.Scheme != "http" && u.Scheme != "https" {
 			return errors.New("目标或同步服务地址无效")
 		}
 	}

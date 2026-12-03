@@ -26,7 +26,7 @@ func TestValidate(t *testing.T) {
 	for _, change := range []func(*config.Config){
 		func(c *config.Config) { c.Listen = "0.0.0.0:1234" },
 		func(c *config.Config) { c.Listen = "127.0.0.1:invalid" },
-		func(c *config.Config) { c.SyncURL = "http://localhost:8443" },
+		func(c *config.Config) { c.SyncURL = "ftp://localhost:8443" },
 		func(c *config.Config) { c.Mode = "unknown" },
 		func(c *config.Config) { c.Mode = "through_sseinspector"; c.RequestCompression = "gzip" },
 		func(c *config.Config) { c.Target = "http://user:password@localhost" },
