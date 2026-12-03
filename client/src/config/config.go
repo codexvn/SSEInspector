@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strconv"
 
+	"sseinspector/client/src/routing"
 	"sseinspector/client/src/vault"
 )
 
@@ -26,29 +27,22 @@ func DefaultDirectory() (string, error) {
 	return filepath.Join(home, ".sseinspector-client"), nil
 }
 
-// ModelAlias 描述客户端模型名到上游模型名的转换规则。
-type ModelAlias struct {
-	Enabled      bool   `json:"enabled"`
-	ModelPattern string `json:"model_pattern"`
-	ModelRewrite string `json:"model_rewrite"`
-}
-
 // Config 描述内网直连服务的启动参数，不包含明文凭据。
 type Config struct {
-	Version            int          `json:"version"`
-	Mode               string       `json:"mode"`
-	Listen             string       `json:"listen"`
-	Target             string       `json:"target"`
-	RequestCompression string       `json:"request_compression"`
-	SyncURL            string       `json:"sync_url"`
-	GPGPath            string       `json:"gpg_path"`
-	GPGHome            string       `json:"gpg_home"`
-	Fingerprint        string       `json:"fingerprint"`
-	MasterFile         string       `json:"master_file"`
-	QueueFile          string       `json:"queue_file"`
-	Generation         string       `json:"generation"`
-	SyncToken          vault.Secret `json:"sync_token"`
-	ModelAliases       []ModelAlias `json:"model_aliases"`
+	Version            int            `json:"version"`
+	Mode               string         `json:"mode"`
+	Listen             string         `json:"listen"`
+	Target             string         `json:"target"`
+	RequestCompression string         `json:"request_compression"`
+	SyncURL            string         `json:"sync_url"`
+	GPGPath            string         `json:"gpg_path"`
+	GPGHome            string         `json:"gpg_home"`
+	Fingerprint        string         `json:"fingerprint"`
+	MasterFile         string         `json:"master_file"`
+	QueueFile          string         `json:"queue_file"`
+	Generation         string         `json:"generation"`
+	SyncToken          vault.Secret   `json:"sync_token"`
+	Rules              []routing.Rule `json:"rules"`
 }
 
 // Validate 在启动网络服务前拒绝开放监听、无效目标和未绑定的凭据。
@@ -83,9 +77,25 @@ func (c Config) Validate() error {
 	if mode == "through_sseinspector" && compression != "zstd" && compression != "identity" {
 		return errors.New("客户端请求压缩设置无效")
 	}
-	for _, rule := range c.ModelAliases {
-		if rule.Enabled && (rule.ModelPattern == "" || rule.ModelRewrite == "") {
-			return errors.New("模型别名规则无效")
+	for _, rule := range c.Rules {
+		if err := rule.Validate(); err != nil {
+			return err
+		}
+		if rule.Target != "" {
+			u, err := url.Parse(rule.Target)
+			if err != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" ||
+				u.Scheme != "http" && u.Scheme != "https" {
+				return errors.New("规则目标地址无效")
+			}
+		}
+		for _, header := range rule.Headers {
+			if header.Secret != "" {
+				var secret vault.Secret
+				if json.Unmarshal([]byte(header.Secret), &secret) != nil || secret.Version != 1 ||
+					secret.Generation != c.Generation || secret.ID == "" || len(secret.Nonce) != 12 || len(secret.Ciphertext) < 16 {
+					return errors.New("请求头密文与当前密钥代不匹配")
+				}
+			}
 		}
 	}
 	if c.Version != 1 || c.GPGPath == "" || !filepath.IsAbs(c.GPGHome) || !filepath.IsAbs(c.MasterFile) ||

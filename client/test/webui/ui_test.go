@@ -43,6 +43,44 @@ func putJSON(t *testing.T, url string, body any) (*http.Response, string) {
 	return response, string(payload)
 }
 
+// 加密接口把明文交给注入的密封函数并返回密文；未配置时拒绝服务，响应不回显明文。
+func TestHandlerSealsHeader(t *testing.T) {
+	handler := newHandler(t, "")
+	handler.SealHeader = func(_ context.Context, index, position int, name string, plaintext []byte) (string, error) {
+		if index != 1 || position != 2 || name != "Authorization" || string(plaintext) != "secret-value" {
+			t.Errorf("密封函数收到错误参数: %d %d %s %q", index, position, name, plaintext)
+		}
+		return `{"version":1}`, nil
+	}
+	server := httptest.NewServer(handler)
+	defer server.Close()
+	request, _ := http.NewRequest(http.MethodPost, server.URL+"/api/seal",
+		strings.NewReader(`{"rule_index":1,"header_index":2,"name":"Authorization","value":"secret-value"}`))
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload, _ := io.ReadAll(response.Body)
+	response.Body.Close()
+	if response.StatusCode != http.StatusOK || !strings.Contains(string(payload), `"secret":"{\"version\":1}"`) ||
+		strings.Contains(string(payload), "secret-value") {
+		t.Fatalf("加密接口响应不正确: %d %s", response.StatusCode, payload)
+	}
+
+	missing := newHandler(t, "")
+	missingServer := httptest.NewServer(missing)
+	defer missingServer.Close()
+	request, _ = http.NewRequest(http.MethodPost, missingServer.URL+"/api/seal", strings.NewReader(`{"rule_index":0,"header_index":0,"name":"X","value":"v"}`))
+	response, err = http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response.Body.Close()
+	if response.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("未配置密封函数时应返回 503: %d", response.StatusCode)
+	}
+}
+
 // 管理页面只返回非敏感状态，并允许显式唤醒同步。
 func TestHandlerServesStatusAndRetry(t *testing.T) {
 	server := httptest.NewServer(newHandler(t, ""))
@@ -85,7 +123,7 @@ func TestHandlerUpdatesEditableConfigOnly(t *testing.T) {
 "fingerprint":"0123456789abcdef0123456789abcdef01234567","master_file":"` + filepath.ToSlash(dir) + `/master.gpg",
 "queue_file":"` + filepath.ToSlash(dir) + `/queue.db","generation":"keep-generation",
 "sync_token":{"version":1,"generation":"keep-generation","id":"sync-token","nonce":"AAECAwQFBgcICQoL","ciphertext":"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="},
-"model_aliases":[]}`
+"rules":[]}`
 	if err := os.WriteFile(path, []byte(original), 0600); err != nil {
 		t.Fatal(err)
 	}

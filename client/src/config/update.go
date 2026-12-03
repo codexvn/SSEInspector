@@ -5,6 +5,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+
+	"sseinspector/client/src/routing"
 )
 
 // ValidationError 表示用户提交的配置内容不合法，文案可以直接展示给操作者。
@@ -15,13 +17,13 @@ func (e *ValidationError) Error() string { return e.Message }
 // Editable 是管理页面允许修改的字段；密钥、队列路径、凭据和 GPG 设置不在此列，
 // 它们只能在初始化时写入或由运维直接编辑配置文件。
 type Editable struct {
-	Version            int          `json:"version"`
-	Mode               string       `json:"mode"`
-	Listen             string       `json:"listen"`
-	Target             string       `json:"target"`
-	RequestCompression string       `json:"request_compression"`
-	SyncURL            string       `json:"sync_url"`
-	ModelAliases       []ModelAlias `json:"model_aliases"`
+	Version            int            `json:"version"`
+	Mode               string         `json:"mode"`
+	Listen             string         `json:"listen"`
+	Target             string         `json:"target"`
+	RequestCompression string         `json:"request_compression"`
+	SyncURL            string         `json:"sync_url"`
+	Rules              []routing.Rule `json:"rules"`
 }
 
 // ReadEditable 返回当前配置中可编辑的部分，不包含任何密文或密钥信息。
@@ -33,7 +35,7 @@ func ReadEditable(path string) (Editable, error) {
 	return Editable{
 		Version: c.Version, Mode: c.Mode, Listen: c.Listen, Target: c.Target,
 		RequestCompression: c.RequestCompression, SyncURL: c.SyncURL,
-		ModelAliases: c.ModelAliases,
+		Rules: c.Rules,
 	}, nil
 }
 
@@ -52,7 +54,7 @@ func Update(path string, edit Editable) error {
 	current.Target = edit.Target
 	current.RequestCompression = edit.RequestCompression
 	current.SyncURL = edit.SyncURL
-	current.ModelAliases = edit.ModelAliases
+	current.Rules = edit.Rules
 	if err := current.Validate(); err != nil {
 		return &ValidationError{err.Error()}
 	}

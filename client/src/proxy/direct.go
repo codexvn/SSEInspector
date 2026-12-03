@@ -24,7 +24,7 @@ type Direct struct {
 	Target    *url.URL
 	Transport *http.Transport
 	Recorder  *capture.Recorder
-	Headers   []routing.HeaderRule
+	Rules     []routing.Rule
 	NewID     func() (string, error)
 	OnError   func(error)
 }
@@ -70,9 +70,21 @@ func (d Direct) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, "此代理暂不支持 WebSocket", http.StatusNotImplemented)
 		return
 	}
-	_, err := routing.ApplyHeaders(req.Header, d.Headers, nil)
+	model, body, err := readModel(req, d.Rules)
 	if err != nil {
-		http.Error(w, "请求头配置无效", http.StatusBadRequest)
+		http.Error(w, "请求模型或正文无效", http.StatusBadRequest)
+		return
+	}
+	selection := routing.Resolve(model, d.Rules)
+	target := d.Target
+	if selection.Target != "" {
+		if target, err = url.Parse(selection.Target); err != nil {
+			http.Error(w, "规则目标地址无效", http.StatusBadRequest)
+			return
+		}
+	}
+	if err := applyModelAlias(req, body, model, selection.UpstreamModel); err != nil {
+		http.Error(w, "请求模型或正文无效", http.StatusBadRequest)
 		return
 	}
 	id, err := d.NewID()
@@ -95,7 +107,7 @@ func (d Direct) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	}
 	record("request.started", map[string]any{
 		"method": req.Method, "path": req.URL.RequestURI(), "timestamp": time.Now().UTC().Format(time.RFC3339Nano),
-		"upstream": d.Target.String(), "headers": req.Header, "mode": "direct_report",
+		"upstream": target.String(), "headers": req.Header, "mode": "direct_report",
 	}, nil)
 	if req.Body != nil && req.Body != http.NoBody && req.ContentLength != 0 {
 		req.Body = observedBody{ReadCloser: req.Body, onRead: func(bytes []byte) { record("request.body_chunk", struct{}{}, bytes) }, onEnd: func(err error) {
@@ -135,9 +147,9 @@ func (d Direct) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		}),
 		FlushInterval: -1,
 		Rewrite: func(out *httputil.ProxyRequest) {
-			out.SetURL(d.Target)
+			out.SetURL(target)
 			// ReverseProxy 已删除逐跳头，再应用规则，不能把原始逐跳头加回去。
-			out.Out.Header, rewriteErr = routing.ApplyHeaders(out.Out.Header, d.Headers, nil)
+			out.Out.Header, rewriteErr = routing.ApplyHeaders(out.Out.Header, selection.Headers)
 			for _, value := range out.In.Header.Values("Connection") {
 				for _, name := range strings.Split(value, ",") {
 					out.Out.Header.Del(strings.TrimSpace(name))

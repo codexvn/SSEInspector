@@ -22,16 +22,18 @@ import (
 
 // Service 使用调用方创建的加密队列和监听器；队列的关闭仍由调用方负责。
 type Service struct {
-	Listener         net.Listener
-	Mode             string
-	Target           *url.URL
-	Queue            *queue.Queue
-	Sender           syncclient.Sender
-	Headers          []routing.HeaderRule
-	ModelAliases     []routing.ModelAliasRule
+	Listener net.Listener
+	Mode     string
+	Target   *url.URL
+	Queue    *queue.Queue
+	Sender   syncclient.Sender
+	// Rules 是已解密的运行时规则；其中可能含明文凭据，不得写入日志或接口响应。
+	Rules            []routing.Rule
 	CompressRequests bool
 	// ConfigPath 供管理页面读写可编辑配置；为空时配置接口返回不可用。
 	ConfigPath string
+	// SealHeader 供管理页面加密请求头规则值；为空时加密接口返回不可用。
+	SealHeader func(ctx context.Context, index, position int, name string, plaintext []byte) (string, error)
 	OnError    func(error)
 }
 
@@ -158,15 +160,20 @@ func (s Service) buildServer(recorder *capture.Recorder, retrySync chan struct{}
 	default:
 		return nil, nil
 	case "direct_report":
-		proxyHandler = proxy.Direct{Target: s.Target, Transport: transport, Recorder: recorder, Headers: s.Headers,
+		proxyHandler = proxy.Direct{Target: s.Target, Transport: transport, Recorder: recorder, Rules: s.Rules,
 			NewID: requestID, OnError: s.OnError}
 	case "through_sseinspector":
-		proxyHandler = proxy.Through{Target: s.Target, Transport: transport, Headers: s.Headers,
-			ModelAliases: s.ModelAliases, ClientToken: s.Sender.Token,
+		proxyHandler = proxy.Through{Target: s.Target, Transport: transport, Rules: s.Rules, ClientToken: s.Sender.Token,
 			CompressRequests: s.CompressRequests, OnError: s.OnError}
 	}
 	management := webui.Handler{
 		Config: s.ConfigPath,
+		SealHeader: func(ctx context.Context, index, position int, name string, plaintext []byte) (string, error) {
+			if s.SealHeader == nil {
+				return "", errors.New("加密接口未配置")
+			}
+			return s.SealHeader(ctx, index, position, name, plaintext)
+		},
 		Load: func(ctx context.Context) (webui.Snapshot, error) {
 			stats, err := s.Queue.Stats(ctx)
 			return webui.Snapshot{Mode: mode, Target: s.Target.String(), SyncURL: s.Sender.BaseURL, Queue: stats}, err

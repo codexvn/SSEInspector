@@ -15,7 +15,6 @@ import (
 
 	"sseinspector/client/src/config"
 	"sseinspector/client/src/queue"
-	"sseinspector/client/src/routing"
 	"sseinspector/client/src/service"
 	"sseinspector/client/src/syncclient"
 	"sseinspector/client/src/vault"
@@ -56,14 +55,17 @@ func run(ctx context.Context, path string) (result error) {
 		return fmt.Errorf("本地代理监听失败: %w", err)
 	}
 	defer listener.Close()
-	aliases := make([]routing.ModelAliasRule, 0, len(cfg.ModelAliases))
-	for _, rule := range cfg.ModelAliases {
-		aliases = append(aliases, routing.ModelAliasRule{Enabled: rule.Enabled, ModelPattern: rule.ModelPattern, ModelRewrite: rule.ModelRewrite})
+	rules, err := config.RuntimeRules(cfg, master)
+	if err != nil {
+		return fmt.Errorf("解密请求头规则失败: %w", err)
 	}
 	client := syncclient.NewHTTPClient()
 	return (service.Service{Listener: listener, Mode: cfg.Mode, Target: target, Queue: q,
-		Sender:       syncclient.Sender{Client: client, BaseURL: cfg.SyncURL, Token: string(token)},
-		ModelAliases: aliases, CompressRequests: cfg.RequestCompression != "identity", ConfigPath: path,
+		Sender: syncclient.Sender{Client: client, BaseURL: cfg.SyncURL, Token: string(token)},
+		Rules:  rules, CompressRequests: cfg.RequestCompression != "identity", ConfigPath: path,
+		SealHeader: func(ctx context.Context, index, position int, name string, plaintext []byte) (string, error) {
+			return config.SealHeader(ctx, index, position, name, plaintext, cfg, master, q)
+		},
 		OnError: func(err error) { fmt.Fprintln(os.Stderr, err) }}).Run(ctx)
 }
 

@@ -21,8 +21,7 @@ import (
 type Through struct {
 	Target           *url.URL
 	Transport        *http.Transport
-	Headers          []routing.HeaderRule
-	ModelAliases     []routing.ModelAliasRule
+	Rules            []routing.Rule
 	ClientToken      string
 	CompressRequests bool
 	OnError          func(error)
@@ -40,7 +39,20 @@ func (p Through) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, "此代理暂不支持 WebSocket", http.StatusNotImplemented)
 		return
 	}
-	if err := applyModelAlias(req, p.ModelAliases); err != nil {
+	model, body, err := readModel(req, p.Rules)
+	if err != nil {
+		http.Error(w, "请求模型或正文无效", http.StatusBadRequest)
+		return
+	}
+	selection := routing.Resolve(model, p.Rules)
+	target := p.Target
+	if selection.Target != "" {
+		if target, err = url.Parse(selection.Target); err != nil {
+			http.Error(w, "规则目标地址无效", http.StatusBadRequest)
+			return
+		}
+	}
+	if err := applyModelAlias(req, body, model, selection.UpstreamModel); err != nil {
 		http.Error(w, "请求模型或正文无效", http.StatusBadRequest)
 		return
 	}
@@ -55,9 +67,9 @@ func (p Through) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		Transport:     p.Transport,
 		FlushInterval: -1,
 		Rewrite: func(out *httputil.ProxyRequest) {
-			out.SetURL(p.Target)
+			out.SetURL(target)
 			// 逐跳头已由 ReverseProxy 删除，配置规则不能把它们重新加入。
-			out.Out.Header, rewriteErr = routing.ApplyHeaders(out.Out.Header, p.Headers, nil)
+			out.Out.Header, rewriteErr = routing.ApplyHeaders(out.Out.Header, selection.Headers)
 			for _, value := range out.In.Header.Values("Connection") {
 				for _, name := range strings.Split(value, ",") {
 					out.Out.Header.Del(strings.TrimSpace(name))
@@ -79,31 +91,39 @@ func (p Through) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	proxy.ServeHTTP(w, req)
 }
 
-func applyModelAlias(req *http.Request, rules []routing.ModelAliasRule) error {
+// readModel 读取 JSON 正文并返回顶层 model。没有规则、或正文不允许改写时不读取，保持请求原样；
+// 读取后无法识别模型时返回空模型和已读出的正文，由调用方决定是否改写，不因此拒绝转发。
+func readModel(req *http.Request, rules []routing.Rule) (string, []byte, error) {
 	if len(rules) == 0 || req.Body == nil || req.Body == http.NoBody || req.ContentLength == 0 ||
 		!routing.CanRewriteBody(req.Header) ||
 		!strings.Contains(strings.ToLower(req.Header.Get("Content-Type")), "json") ||
 		(req.Header.Get("Content-Encoding") != "" && !strings.EqualFold(req.Header.Get("Content-Encoding"), "identity")) {
-		return nil
+		return "", nil, nil
 	}
 	body, err := io.ReadAll(req.Body)
 	closeErr := req.Body.Close()
 	if err = errors.Join(err, closeErr); err != nil {
-		return err
+		return "", nil, err
 	}
-	model, rewritten, err := routing.RewriteModel(body, "")
+	// 无论是否改写，正文都已经消费，必须放回请求供后续压缩和转发读取。
+	req.Body = io.NopCloser(bytes.NewReader(body))
+	req.ContentLength = int64(len(body))
+	req.Header.Set("Content-Length", strconv.FormatInt(req.ContentLength, 10))
+	model, _, err := routing.RewriteModel(body, "")
+	if err != nil {
+		return "", body, nil
+	}
+	return model, body, nil
+}
+
+// applyModelAlias 在 replacement 非空且与原模型不同时改写正文中的 model 字段。
+func applyModelAlias(req *http.Request, body []byte, model, replacement string) error {
+	if replacement == "" || replacement == model {
+		return nil
+	}
+	_, rewritten, err := routing.RewriteModel(body, replacement)
 	if err != nil {
 		return err
-	}
-	replacement, err := routing.ApplyModelAlias(model, rules)
-	if err != nil {
-		return err
-	}
-	if replacement != model {
-		_, rewritten, err = routing.RewriteModel(body, replacement)
-		if err != nil {
-			return err
-		}
 	}
 	req.Body = io.NopCloser(bytes.NewReader(rewritten))
 	req.ContentLength = int64(len(rewritten))

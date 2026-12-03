@@ -137,7 +137,7 @@ func TestThroughAppliesFirstMatchingModelAlias(t *testing.T) {
 	transport.DisableCompression = true
 	defer transport.CloseIdleConnections()
 	server := httptest.NewServer(proxy.Through{Target: target, Transport: transport, ClientToken: "token",
-		ModelAliases: []routing.ModelAliasRule{
+		Rules: []routing.Rule{
 			{Enabled: true, ModelPattern: "glm-*", ModelRewrite: "upstream-model"},
 			{Enabled: true, ModelPattern: "*", ModelRewrite: "too-late"},
 		}, OnError: func(error) { t.Error("代理报告失败") }})

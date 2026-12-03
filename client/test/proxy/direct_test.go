@@ -74,8 +74,10 @@ func TestDirectPreservesEncodedBodiesAndRecordsEvents(t *testing.T) {
 	defer transport.CloseIdleConnections()
 	var captureError error
 	handler := proxy.Direct{Target: target, Transport: transport, Recorder: recorder,
-		Headers: []routing.HeaderRule{{Name: "Authorization", Mode: "set", Value: "Bearer replacement"},
-			{Name: "X-Internal-Hop", Mode: "set", Value: "configured"}},
+		Rules: []routing.Rule{{Enabled: true, ModelPattern: "*", Headers: []routing.HeaderRule{
+			{Name: "Authorization", Mode: "set", Value: "Bearer replacement"},
+			{Name: "X-Internal-Hop", Mode: "set", Value: "configured"},
+		}}},
 		NewID: func() (string, error) { return "request", nil }, OnError: func(err error) { captureError = err }}
 	served := make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

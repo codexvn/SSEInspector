@@ -8,33 +8,58 @@ import (
 	"sseinspector/client/src/routing"
 )
 
-func TestSelect(t *testing.T) {
+func TestResolve(t *testing.T) {
 	rules := []routing.Rule{
-		{Enabled: false, ModelPattern: "*", TargetID: "disabled"},
-		{Enabled: true, ModelPattern: "provider/*", TargetID: "first", ModelRewrite: "actual"},
-		{Enabled: true, ModelPattern: "*", TargetID: "second"},
+		{Enabled: false, ModelPattern: "*", Target: "disabled"},
+		{Enabled: true, ModelPattern: "provider/*", Target: "first", ModelRewrite: "actual", Headers: []routing.HeaderRule{{Name: "Authorization", Mode: "set", Value: "token"}}},
+		{Enabled: true, ModelPattern: "*", Target: "second"},
 	}
-	got, err := routing.Select("provider/model", "", rules)
-	if err != nil || got.TargetID != "first" || got.UpstreamModel != "actual" || got.OriginalModel != "provider/model" {
-		t.Fatalf("模型路由不正确: %+v, %v", got, err)
+	got := routing.Resolve("provider/model", rules)
+	if got.Target != "first" || got.UpstreamModel != "actual" || len(got.Headers) != 1 {
+		t.Fatalf("模型路由不正确: %+v", got)
 	}
-	got, err = routing.Select("other", "default", rules)
-	if err != nil || got.TargetID != "second" {
-		t.Fatalf("通配规则不正确: %+v, %v", got, err)
+	if got = routing.Resolve("other", rules); got.Target != "second" || got.UpstreamModel != "" || got.Headers != nil {
+		t.Fatalf("通配规则不正确: %+v", got)
 	}
-	if _, err = routing.Select("unknown", "", nil); err == nil {
-		t.Fatal("未命中且没有默认目标应返回错误")
+	// 未命中任何启用规则时，沿用默认上游、原始模型和原始请求头。
+	if got = routing.Resolve("anything", rules[1:2]); got.Target != "" || got.UpstreamModel != "" || got.Headers != nil {
+		t.Fatalf("未命中时应返回空结果: %+v", got)
 	}
 }
 
-func TestHeaderPrecedenceAndValidation(t *testing.T) {
+func TestRuleValidate(t *testing.T) {
+	valid := []routing.Rule{
+		{Enabled: true, ModelPattern: "a", Target: "http://127.0.0.1:1"},
+		{Enabled: true, ModelPattern: "a", ModelRewrite: "b"},
+		{Enabled: true, ModelPattern: "a", Headers: []routing.HeaderRule{{Name: "X-Test", Mode: "set", Value: "v"}}},
+		{Enabled: true, ModelPattern: "a", Headers: []routing.HeaderRule{{Name: "X-Test", Mode: "set", Secret: "cipher"}}},
+		{Enabled: true, ModelPattern: "a", Headers: []routing.HeaderRule{{Name: "X-Test", Mode: "remove"}}},
+	}
+	for _, rule := range valid {
+		if err := rule.Validate(); err != nil {
+			t.Fatalf("规则不应被拒绝: %+v %v", rule, err)
+		}
+	}
+	for _, rule := range []routing.Rule{
+		{Enabled: true, ModelPattern: "a"},
+		{Enabled: true, Target: "http://127.0.0.1:1"},
+		{Enabled: true, ModelPattern: "a", Headers: []routing.HeaderRule{{Name: "Content-Length", Mode: "set", Value: "1"}}},
+		{Enabled: true, ModelPattern: "a", Headers: []routing.HeaderRule{{Name: "Bad Header", Mode: "set", Value: "v"}}},
+		{Enabled: true, ModelPattern: "a", Headers: []routing.HeaderRule{{Name: "X-Test", Mode: "unknown", Value: "v"}}},
+	} {
+		if err := rule.Validate(); err == nil {
+			t.Fatalf("无效规则未被拒绝: %+v", rule)
+		}
+	}
+}
+
+func TestApplyHeadersPrecedenceAndValidation(t *testing.T) {
 	input := http.Header{"Authorization": {"original"}, "X-Multi": {"a", "b"}}
-	target := []routing.HeaderRule{{Name: "authorization", Mode: "set", Value: "target"}}
-	model := []routing.HeaderRule{
+	rules := []routing.HeaderRule{
 		{Name: "Authorization", Mode: "set", Value: "model"},
 		{Name: "X-Added", Mode: "set_if_missing", Value: "value"},
 	}
-	got, err := routing.ApplyHeaders(input, target, model)
+	got, err := routing.ApplyHeaders(input, rules)
 	if err != nil || got.Get("Authorization") != "model" || got.Get("X-Added") != "value" {
 		t.Fatalf("请求头覆盖不正确: %v", err)
 	}
@@ -46,25 +71,24 @@ func TestHeaderPrecedenceAndValidation(t *testing.T) {
 		{Name: "Bad Header", Mode: "set", Value: "v"},
 		{Name: "X-Test", Mode: "set", Value: "bad\r\nvalue"},
 		{Name: "X-Test", Mode: "set", Value: "bad\x00value"},
+		{Name: "X-Test", Mode: "unknown", Value: "v"},
 	} {
-		if _, err := routing.ApplyHeaders(input, []routing.HeaderRule{rule}, nil); err == nil {
+		if _, err := routing.ApplyHeaders(input, []routing.HeaderRule{rule}); err == nil {
 			t.Fatalf("非法请求头规则未被拒绝: %s", rule.Name)
 		}
 	}
-	if _, err := routing.ApplyHeaders(http.Header{"authorization": {"a"}, "Authorization": {"b"}}, nil, nil); err == nil {
-		t.Fatal("冲突认证头未被拒绝")
-	}
 }
 
-func TestCredentialHeadersRejectAmbiguousValues(t *testing.T) {
+// 显式覆盖后多个同名认证头被合并为单个值，原始请求不受影响。
+func TestApplyHeadersOverrideReplacesAllValues(t *testing.T) {
 	for _, name := range []string{"Authorization", "X-Api-Key", "Api-Key", "X-Goog-Api-Key"} {
 		t.Run(name, func(t *testing.T) {
 			original := http.Header{name: {"first", "second"}}
-			if _, err := routing.ApplyHeaders(original, nil, nil); err == nil {
-				t.Fatal("多个认证值应被拒绝")
+			if got, err := routing.ApplyHeaders(original, nil); err != nil || len(got.Values(name)) != 2 {
+				t.Fatalf("无规则时应原样透传多个认证头: %v", err)
 			}
 			override := []routing.HeaderRule{{Name: name, Mode: "set", Value: "replacement"}}
-			headers, err := routing.ApplyHeaders(original, override, nil)
+			headers, err := routing.ApplyHeaders(original, override)
 			if err != nil || !reflect.DeepEqual(headers.Values(name), []string{"replacement"}) {
 				t.Fatalf("显式覆盖后的认证头无效: %v", err)
 			}
