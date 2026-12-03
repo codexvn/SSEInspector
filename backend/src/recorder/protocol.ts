@@ -1,4 +1,5 @@
 import { ApiEndpoint, ApiType, RequestListFilter } from '../types';
+import type { ClientSyncEvent } from './client-sync-journal';
 
 export interface CaptureMetadata {
   id: string;
@@ -20,6 +21,13 @@ export interface CaptureMetadata {
 }
 
 export type RecorderRpcMethod =
+  | 'client-sync.begin'
+  | 'client-sync.append'
+  | 'client-sync.finish'
+  | 'client-sync.abort'
+  | 'client-sync.commit'
+  | 'client-sync.status'
+  | 'client-sync.retry-failed'
   | 'requests.list'
   | 'credentials.list'
   | 'credentials.setAlias'
@@ -42,6 +50,13 @@ export type RecorderRpcMethod =
   | 'web-auth.destroy';
 
 export interface RecorderRpcArgs {
+  'client-sync.begin': [string, string];
+  'client-sync.append': [string, Uint8Array];
+  'client-sync.finish': [string];
+  'client-sync.abort': [string];
+  'client-sync.commit': [string, ClientSyncEvent[]];
+  'client-sync.status': [];
+  'client-sync.retry-failed': [string];
   'requests.list': [number | undefined, number | undefined, RequestListFilter, string | undefined, string | undefined];
   'credentials.list': [];
   'credentials.setAlias': [string, string];
@@ -84,6 +99,7 @@ export type WsCaptureCloseReason = 'downstream_closed' | 'upstream_closed' | 'up
  * 排除延迟投递队列的排队延迟对耗时统计的扭曲；Worker 一律以 at 为准。
  */
 export type MainToRecorderMessage =
+  | { type: 'client-sync.materialize' }
   | { type: 'capture.start'; metadata: CaptureMetadata }
   | { type: 'capture.request_chunk'; id: string; chunk: Uint8Array }
   | { type: 'capture.request_end'; id: string; at: number }

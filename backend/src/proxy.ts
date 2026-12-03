@@ -2,7 +2,8 @@ import { Request, Response } from 'express';
 import crypto from 'crypto';
 import type { IncomingHttpHeaders, IncomingMessage, ServerResponse } from 'http';
 import type { ProxyServer } from 'httpxy' with { 'resolution-mode': 'import' };
-import { Duplex, Transform } from 'stream';
+import { Duplex, Readable, Transform } from 'stream';
+import { createZstdDecompress } from 'node:zlib';
 import { pipeline } from 'node:stream';
 import { EndpointDefinition } from './endpoints';
 import { formatErrorChain, getLogger, serializeError } from './logger';
@@ -75,7 +76,26 @@ async function forward(req: Request, res: Response, endpointDefinition?: Endpoin
   }
   const proxy = await getProxyServer();
 
-  const requestEncoding = firstHeader(req.headers['content-encoding'])?.trim().toLowerCase();
+  const transportEncoding = firstHeader(req.headers['x-ssei-transport-encoding'])?.trim().toLowerCase();
+  const transportToken = firstHeader(req.headers['x-ssei-client-token']);
+  delete req.headers['x-ssei-transport-encoding'];
+  delete req.headers['x-ssei-client-token'];
+  if (transportEncoding !== undefined && (!transportToken || transportEncoding !== 'zstd')) {
+    // 中间件已经认证令牌；此处再次校验组合，避免单独伪造传输编码进入解析路径。
+    res.status(400).json({ error: '客户端传输编码无效' });
+    return;
+  }
+  const transportRequest = transportEncoding === 'zstd';
+  if (transportRequest && firstHeader(req.headers['content-encoding'])?.trim().toLowerCase() !== 'zstd') {
+    res.status(400).json({ error: '客户端传输编码与请求头不一致' });
+    return;
+  }
+  // 外层 zstd 只减少客户端到 S 的流量，记录和上游看到的是调用方原始正文。
+  const requestEncoding = transportRequest ? undefined : firstHeader(req.headers['content-encoding'])?.trim().toLowerCase();
+  if (transportRequest) {
+    delete req.headers['content-encoding'];
+    delete req.headers['content-length'];
+  }
   const requestAlgorithm = resolved.compression?.request;
   const configuredResponseAlgorithms = resolved.compression?.response ?? (resolved.upstreamCompression ? ['gzip'] : []);
   const clientAcceptEncoding = firstHeader(req.headers['accept-encoding']);
@@ -156,7 +176,20 @@ async function forward(req: Request, res: Response, endpointDefinition?: Endpoin
 
   const requestTap = createRequestCaptureTap(id, context);
   context.requestTap = requestTap;
-  req.pipe(requestTap);
+  let requestSource: Readable = req;
+  let transportDecoder: Transform | undefined;
+  if (transportRequest) {
+    transportDecoder = createZstdDecompress();
+    transportDecoder.once('error', error => {
+      finalizeFailure(context, error, 'client_transport_error');
+      if (!res.headersSent) res.status(400).json({ error: '客户端请求压缩数据无效' });
+      else res.destroy(error);
+      rejectRemainingUpload(req, res);
+    });
+    req.pipe(transportDecoder);
+    requestSource = transportDecoder;
+  }
+  requestSource.pipe(requestTap);
   let requestStream: Transform = requestTap;
   if (compressRequest && requestAlgorithm) {
     const encoder = createEncoder(requestAlgorithm);
@@ -431,7 +464,7 @@ function finalizeClosed(
 function finalizeFailure(
   context: ProxyContext,
   error: unknown,
-  reason: 'upstream_aborted' | 'upstream_error' | 'not_acceptable',
+  reason: 'upstream_aborted' | 'upstream_error' | 'not_acceptable' | 'client_transport_error',
   responseStatus = context.responseStatus,
 ): void {
   if (context.finalized) return;

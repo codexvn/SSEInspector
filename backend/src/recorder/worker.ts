@@ -63,6 +63,11 @@ const wsConnections = new Map<string, WsConnectionCapture>();
 const activeUiStates = new Map<string, RecordedRequest['state']>();
 let shuttingDown = false;
 let messageChain = Promise.resolve();
+/** 同步接收日志按需初始化，避免未启用接入时修改现有数据库。 */
+let clientSyncJournalReady = false;
+let clientSyncIngress: import('./client-sync-ingress').ClientSyncIngress | null = null;
+let clientSyncMaterializeScheduled = false;
+let clientSyncMaterializeRetry: NodeJS.Timeout | null = null;
 let activeArchive: { worker: Worker; waiters: number[]; stagedPath: string; tempDir: string; finalPath: string; fileName: string; keepCount: number; progressPath: string; dataVersion: number; finished: boolean } | null = null;
 let archiveStatus: { state: 'idle' | 'running' | 'completed' | 'failed'; deleted?: number; archivedFile?: string; total?: number; error?: string } = { state: 'idle' };
 
@@ -91,8 +96,25 @@ async function initialize(): Promise<void> {
       },
     });
   });
+  const existing: Array<{ name: string }> = await db.AppDataSource.query(
+    "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'client_sync_events'",
+  );
+  if (existing.length) {
+    const journal = require('./client-sync-journal') as typeof import('./client-sync-journal');
+    await db.AppDataSource.query('PRAGMA synchronous = FULL');
+    await journal.initializeClientSyncJournal(db.AppDataSource);
+    clientSyncJournalReady = true;
+  }
   parentPort!.on('message', enqueueMessage);
   send({ type: 'ready' });
+  if (clientSyncJournalReady) scheduleClientSyncMaterialization();
+}
+
+/** 每次只恢复一个请求，让已经排队的录制消息有机会先执行。 */
+function scheduleClientSyncMaterialization(): void {
+  if (shuttingDown || clientSyncMaterializeScheduled) return;
+  clientSyncMaterializeScheduled = true;
+  enqueueMessage({ type: 'client-sync.materialize' });
 }
 
 /**
@@ -238,6 +260,23 @@ function startArchiveWorker(filePath: string, ids: string[], conf: { triggerCoun
 
 async function handleMessage(message: MainToRecorderMessage): Promise<void> {
   switch (message.type) {
+    case 'client-sync.materialize': {
+      clientSyncMaterializeScheduled = false;
+      try {
+        const { AppDataSource } = require('../db') as typeof import('../db');
+        const { materializeNextClientSyncRequest } = require('./client-sync-materializer') as typeof import('./client-sync-materializer');
+        if (await materializeNextClientSyncRequest(AppDataSource)) scheduleClientSyncMaterialization();
+      } catch (error) {
+        logger.error({ err: serializeError(error) }, 'client sync recovery failed');
+        if (!shuttingDown && !clientSyncMaterializeRetry) {
+          clientSyncMaterializeRetry = setTimeout(() => {
+            clientSyncMaterializeRetry = null;
+            scheduleClientSyncMaterialization();
+          }, 1000);
+        }
+      }
+      return;
+    }
     case 'capture.start':
       captures.set(message.metadata.id, {
         metadata: message.metadata,
@@ -363,6 +402,7 @@ async function handleMessage(message: MainToRecorderMessage): Promise<void> {
       return;
     case 'shutdown':
       shuttingDown = true;
+      if (clientSyncMaterializeRetry) clearTimeout(clientSyncMaterializeRetry);
       await shutdown();
       return;
   }
@@ -710,6 +750,69 @@ async function handleRpc(correlationId: number, method: RecorderRpcMethod, args:
     const store = require('../store') as typeof import('../store');
     let value: unknown;
     switch (method) {
+      case 'client-sync.retry-failed': {
+        if (!clientSyncJournalReady) {
+          value = 0;
+          break;
+        }
+        const { AppDataSource } = require('../db') as typeof import('../db');
+        const { retryClientSyncFailures } = require('./client-sync-journal') as typeof import('./client-sync-journal');
+        value = await retryClientSyncFailures(AppDataSource, String(args[0]));
+        if (value) scheduleClientSyncMaterialization();
+        break;
+      }
+      case 'client-sync.status': {
+        if (!clientSyncJournalReady) {
+          value = [];
+          break;
+        }
+        const { AppDataSource } = require('../db') as typeof import('../db');
+        const { clientSyncStatus } = require('./client-sync-journal') as typeof import('./client-sync-journal');
+        value = await clientSyncStatus(AppDataSource);
+        break;
+      }
+      case 'client-sync.begin': {
+        const { AppDataSource } = require('../db') as typeof import('../db');
+        if (!clientSyncJournalReady) {
+          const journal = require('./client-sync-journal') as typeof import('./client-sync-journal');
+          await AppDataSource.query('PRAGMA synchronous = FULL');
+          await journal.initializeClientSyncJournal(AppDataSource);
+          clientSyncJournalReady = true;
+        }
+        if (!clientSyncIngress) {
+          const { ClientSyncIngress } = require('./client-sync-ingress') as typeof import('./client-sync-ingress');
+          clientSyncIngress = new ClientSyncIngress(AppDataSource);
+        }
+        value = clientSyncIngress.begin(args[0] as string, args[1] as string);
+        break;
+      }
+      case 'client-sync.append':
+        if (!clientSyncIngress) throw new Error('同步上传未初始化');
+        await clientSyncIngress.append(args[0] as string, args[1] as Uint8Array);
+        break;
+      case 'client-sync.finish':
+        if (!clientSyncIngress) throw new Error('同步上传未初始化');
+        value = await clientSyncIngress.finish(args[0] as string);
+        scheduleClientSyncMaterialization();
+        break;
+      case 'client-sync.abort':
+        await clientSyncIngress?.abort(args[0] as string);
+        break;
+      case 'client-sync.commit': {
+        const { AppDataSource } = require('../db') as typeof import('../db');
+        const journal = require('./client-sync-journal') as typeof import('./client-sync-journal');
+        if (!clientSyncJournalReady) {
+          // 只有事务及其 WAL 已持久化后，确认值才允许返回接入端。
+          await AppDataSource.query('PRAGMA synchronous = FULL');
+          await journal.initializeClientSyncJournal(AppDataSource);
+          clientSyncJournalReady = true;
+        }
+        value = await journal.commitClientSyncEvents(
+          AppDataSource, args[0] as string, args[1] as import('./client-sync-journal').ClientSyncEvent[],
+        );
+        scheduleClientSyncMaterialization();
+        break;
+      }
       case 'web-auth.configure': {
         const auth = require('./web-auth-store') as typeof import('./web-auth-store');
         await auth.configureWebAuth(args[0] as string | null);

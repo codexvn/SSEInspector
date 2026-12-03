@@ -71,6 +71,21 @@ export interface CredentialOption {
   alias: string
 }
 
+/** 已授权上报的客户端，不包含认证令牌。 */
+export interface ClientSyncIdentity {
+  id: string
+  name: string
+  createdAt: string
+}
+
+/** 服务端已接收请求的处理数量；不包含客户端本地待发送队列。 */
+export interface ClientSyncStatus {
+  clientId: string
+  pending: number
+  completed: number
+  failed: number
+}
+
 export interface RecordedRequest {
   id: string
   timestamp: string

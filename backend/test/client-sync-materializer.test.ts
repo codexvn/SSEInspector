@@ -1,0 +1,89 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import 'reflect-metadata';
+import { DataSource } from 'typeorm';
+import { setConfig } from '../src/config';
+import { RequestEntity } from '../src/entity/RequestEntity';
+import { RawResponse } from '../src/entity/RawResponse';
+import { ToolCall } from '../src/entity/ToolCall';
+import { commitClientSyncEvents, initializeClientSyncJournal, retryClientSyncFailures, type ClientSyncEvent } from '../src/recorder/client-sync-journal';
+
+function events(requestId: string, request: unknown, response: Buffer): ClientSyncEvent[] {
+  const parts: Array<[string, object, Buffer]> = [
+    ['request.started', { mode: 'direct_report', method: 'POST', path: '/v1/messages', timestamp: '2026-01-01T00:00:00Z', upstream: 'http://localhost', headers: {} }, Buffer.alloc(0)],
+    ['request.body_chunk', {}, Buffer.from(JSON.stringify(request))],
+    ['request.body_completed', {}, Buffer.alloc(0)],
+    ['response.started', { status: 200, headers: { 'content-type': 'application/json' } }, Buffer.alloc(0)],
+    ['response.body_chunk', {}, response],
+    ['response.completed', {}, Buffer.alloc(0)],
+    ['metrics.completed', { total_ns: 2_000_000 }, Buffer.alloc(0)],
+  ];
+  return parts.map(([kind, metadata, payload], sequence) => ({
+    epoch: 'epoch', requestId, sequence, eventId: `${requestId}-${sequence}`, kind,
+    metadata: JSON.stringify(metadata), payload, payloadSha256: createHash('sha256').update(payload).digest('hex'),
+  }));
+}
+
+/** 验证物化事务、原始字节保存、重传以及不同客户端之间的工具结果隔离。 */
+async function run(): Promise<void> {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'ssei-materialize-test-'));
+  const database = path.join(dir, 'test.db');
+  setConfig({ dbPath: database });
+  const { materializeNextClientSyncRequest } = await import('../src/recorder/client-sync-materializer');
+  const db = new DataSource({ type: 'better-sqlite3', database, synchronize: true, entities: [RequestEntity, RawResponse, ToolCall] });
+  try {
+    await db.initialize();
+    await db.query('PRAGMA foreign_keys = ON');
+    await initializeClientSyncJournal(db);
+    const call = Buffer.from(JSON.stringify({ content: [{ type: 'tool_use', id: 'shared', name: 'test', input: {} }] }));
+    const first = events('first', { messages: [] }, call);
+    await commitClientSyncEvents(db, 'client-a', first);
+    await db.query("CREATE TRIGGER deny_test_insert BEFORE INSERT ON requests BEGIN SELECT RAISE(ABORT, 'test failure'); END");
+    await assert.rejects(materializeNextClientSyncRequest(db));
+    assert.equal((await db.query('SELECT COUNT(*) AS n FROM client_sync_materializations'))[0].n, 0);
+    assert.equal((await db.query('SELECT COUNT(*) AS n FROM requests'))[0].n, 0);
+    await db.query('DROP TRIGGER deny_test_insert');
+    assert.equal(await materializeNextClientSyncRequest(db), true);
+    assert.equal(await materializeNextClientSyncRequest(db), false);
+    assert.deepEqual((await db.query('SELECT body FROM raw_responses'))[0].body, call);
+    await commitClientSyncEvents(db, 'client-a', first);
+    assert.equal((await db.query('SELECT COUNT(*) AS n FROM requests'))[0].n, 1);
+    const output = { messages: [{ role: 'user', content: [{ type: 'tool_result', tool_use_id: 'shared', content: 'result-b' }] }] };
+    await commitClientSyncEvents(db, 'client-b', events('second', output, Buffer.from('{}')));
+    await materializeNextClientSyncRequest(db);
+    assert.equal((await db.query('SELECT result FROM tool_calls'))[0].result, null, '其他客户端不得回填工具结果');
+    await commitClientSyncEvents(db, 'client-a', events('third', output, Buffer.from('{}')));
+    await materializeNextClientSyncRequest(db);
+    assert.equal((await db.query('SELECT result FROM tool_calls'))[0].result, 'result-b');
+    const binary = Buffer.from([0xff, 0x00, 0x80]);
+    await commitClientSyncEvents(db, 'client-a', events('binary', {}, binary));
+    await materializeNextClientSyncRequest(db);
+    const rows = await db.query(`SELECT r.body FROM raw_responses r JOIN client_sync_materializations m ON m.record_id = r.request_id WHERE m.request_id = 'binary'`);
+    assert.deepEqual(rows[0].body, binary, '非 UTF-8 响应必须保留原始字节');
+    const invalid = events('invalid', {}, Buffer.from('{}'));
+    invalid[2].kind = 'request.started';
+    await commitClientSyncEvents(db, 'client-a', invalid);
+    await materializeNextClientSyncRequest(db);
+    assert.equal((await db.query("SELECT state FROM client_sync_materializations WHERE request_id = 'invalid'"))[0].state, 'failed');
+    assert.equal((await db.query("SELECT COUNT(*) AS n FROM requests r JOIN client_sync_materializations m ON m.record_id = r.id WHERE m.request_id = 'invalid'"))[0].n, 0);
+    assert.equal(await retryClientSyncFailures(db, 'client-b'), 0, '只能重试指定客户端的请求');
+    assert.equal(await retryClientSyncFailures(db, 'client-a'), 1);
+    assert.equal(await materializeNextClientSyncRequest(db), true);
+    assert.equal((await db.query("SELECT state FROM client_sync_materializations WHERE request_id = 'invalid'"))[0].state, 'failed');
+    await commitClientSyncEvents(db, 'client-a', events('damaged', {}, Buffer.from('{}')));
+    await db.query("UPDATE client_sync_events SET payload = ? WHERE client_id = ? AND request_id = 'damaged' AND kind = 'response.body_chunk'", [Buffer.from('damaged'), 'client-a']);
+    await commitClientSyncEvents(db, 'client-b', events('after-damaged', {}, Buffer.from('{}')));
+    assert.equal(await materializeNextClientSyncRequest(db), true);
+    assert.equal((await db.query("SELECT state FROM client_sync_materializations WHERE request_id = 'damaged'"))[0].state, 'failed');
+    assert.equal(await materializeNextClientSyncRequest(db), true, '损坏的请求不得阻塞其他客户端');
+    assert.equal((await db.query("SELECT state FROM client_sync_materializations WHERE request_id = 'after-damaged'"))[0].state, 'completed');
+  } finally {
+    if (db.isInitialized) await db.destroy();
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+}
+
+void run().catch(error => { process.stderr.write(`${error instanceof Error ? error.stack : String(error)}\n`); process.exitCode = 1; });

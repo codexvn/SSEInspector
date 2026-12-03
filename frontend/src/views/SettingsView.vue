@@ -4,10 +4,19 @@ import { onBeforeRouteLeave } from 'vue-router'
 import { deleteRetentionArchive, fetchCredentials, fetchRetention, fetchRetentionTask, fetchRouting, retentionArchiveUrl, runRetention, saveCredentialAlias, saveRetention, saveRouting } from '../api'
 import type { CompressionOptions, CredentialOption, RetentionArchiveEntry, RetentionConfig, RetentionTaskStatus, RoutingState, UpstreamRoute } from '../types'
 import CompressionSettings from '../components/CompressionSettings.vue'
+import ClientSyncClients from '../components/ClientSyncClients.vue'
 import { formatBytes } from '../format'
 import { formatErrorChain } from '../error'
 
-const settingsTab = ref<'routing' | 'credentials' | 'storage'>('routing')
+const settingsTab = ref<'routing' | 'credentials' | 'storage' | 'sync'>('routing')
+const syncTokenPending = ref(false)
+
+function switchSettingsTab(tab: typeof settingsTab.value): void {
+  if (settingsTab.value === 'sync' && tab !== 'sync' && syncTokenPending.value &&
+      !window.confirm('令牌关闭后无法再次查看。确定离开吗？')) return
+  if (settingsTab.value === 'sync' && tab !== 'sync') syncTokenPending.value = false
+  settingsTab.value = tab
+}
 
 const loading = ref(true)
 const error = ref('')
@@ -81,6 +90,7 @@ function normalizeRoutes(items: UpstreamRoute[]): UpstreamRoute[] {
 const dirty = computed(() => serializeDraft() !== loadedSnapshot.value)
 
 onBeforeRouteLeave(() => {
+  if (syncTokenPending.value && !window.confirm('令牌关闭后无法再次查看。确定离开吗？')) return false
   if (!dirty.value && !credentialsDirty.value && !retentionDirty.value) return true
   return window.confirm('还有未保存的设置。离开后，这些修改将丢失，确定离开吗？')
 })
@@ -340,7 +350,7 @@ async function downloadArchive(name: string): Promise<void> {
 <template>
   <div class="settings-page">
     <div class="settings-header">
-      <div><div class="eyebrow">管理 <span>/</span> 设置</div><h1>设置</h1><p>管理上游路由、凭据和归档策略。</p></div>
+      <div><div class="eyebrow">管理 <span>/</span> 设置</div><h1>设置</h1><p>管理上游路由、凭据、客户端和归档策略。</p></div>
       <div v-if="settingsTab === 'routing'" class="header-actions">
         <span v-if="dirty" class="dirty-hint">路由设置有未保存的修改</span>
         <button class="save-btn" :disabled="!dirty || saving" @click="onSave">{{ saving ? '保存中…' : '保存路由设置' }}</button>
@@ -353,11 +363,13 @@ async function downloadArchive(name: string): Promise<void> {
       <div class="settings-layout">
       <nav class="settings-nav" aria-label="设置分类">
         <span class="nav-caption">设置分类</span>
-        <button :class="{ active: settingsTab === 'routing' }" @click="settingsTab = 'routing'">上游与路由 <i v-if="dirty"></i></button>
-        <button :class="{ active: settingsTab === 'credentials' }" @click="settingsTab = 'credentials'">凭据别名 <i v-if="credentialsDirty"></i></button>
-        <button :class="{ active: settingsTab === 'storage' }" @click="settingsTab = 'storage'">数据与归档 <i v-if="retentionDirty"></i></button>
+        <button :class="{ active: settingsTab === 'routing' }" @click="switchSettingsTab('routing')">上游与路由 <i v-if="dirty"></i></button>
+        <button :class="{ active: settingsTab === 'credentials' }" @click="switchSettingsTab('credentials')">凭据别名 <i v-if="credentialsDirty"></i></button>
+        <button :class="{ active: settingsTab === 'sync' }" @click="switchSettingsTab('sync')">同步客户端</button>
+        <button :class="{ active: settingsTab === 'storage' }" @click="switchSettingsTab('storage')">数据与归档 <i v-if="retentionDirty"></i></button>
       </nav>
       <div class="settings-content">
+      <ClientSyncClients v-if="settingsTab === 'sync'" @token-pending="syncTokenPending = $event" />
       <section v-show="settingsTab === 'credentials'" class="card">
         <div class="section-label">凭据别名</div>
         <p class="hint">为已记录的凭据设置易于识别的名称。请求列表支持按密钥简写、哈希或别名筛选。</p>

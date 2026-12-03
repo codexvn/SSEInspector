@@ -33,6 +33,8 @@ import { RecorderUiEventBuffer } from './recorder/ui-event-buffer';
 import { RecorderUiEvent } from './recorder/protocol';
 import { getLogger, serializeError } from './logger';
 import { installWebAuth } from './web-auth';
+import { ClientSyncRegistry } from './client-sync-auth';
+import { installClientSyncRoutes } from './client-sync-routes';
 
 const serverLogger = getLogger('server');
 const apiLogger = getLogger('api');
@@ -137,6 +139,8 @@ async function start() {
 
   // JSON 解析只挂载在管理服务，代理服务保留原始请求字节。
   app.use('/api', express.json({ limit: '10mb' }));
+  const clientSyncRegistry = new ClientSyncRegistry(path.join(path.dirname(config.dbPath), 'client-sync.json'));
+  installClientSyncRoutes(app, proxyApp, clientSyncRegistry, recorderRpc);
 
   // ---- API 路由 ----
 
@@ -397,6 +401,9 @@ async function start() {
 
   // ---- 启动 ----
   server = proxyApp.listen(config.port, host);
+  // 同步批次和代理请求可能持续超过 Node 默认的完整请求接收时限；
+  // 请求头仍由 headersTimeout 约束，避免慢速发送请求头长期占用连接。
+  server.requestTimeout = 0;
   await new Promise<void>((resolve, reject) => {
     server!.once('listening', resolve);
     server!.once('error', reject);

@@ -4,6 +4,7 @@ import path from 'node:path'
 import os from 'node:os'
 import zlib from 'node:zlib'
 import { Worker } from 'node:worker_threads'
+import { createHash } from 'node:crypto'
 import type { RecorderToMainMessage } from '../src/recorder/protocol'
 import 'reflect-metadata'
 import { DataSource } from 'typeorm'
@@ -101,6 +102,28 @@ async function runWorker(dev: boolean): Promise<void> {
     streaming: 0,
     error: 0,
   })
+
+  // 通过真实 Worker 验证同步日志的写入与连续确认。
+  const syncPayload = Buffer.from('worker-sync')
+  worker.postMessage({
+    type: 'rpc', correlationId: 1001, method: 'client-sync.commit',
+    args: ['authenticated-client', [{
+      epoch: 'epoch', requestId: 'request', sequence: 0, eventId: 'event',
+      kind: 'request.body_chunk', metadata: '{}', payload: syncPayload,
+      payloadSha256: createHash('sha256').update(syncPayload).digest('hex'),
+    }]],
+  })
+  const syncResult = await waitForMessage(worker, message => message.type === 'rpc.result' && message.correlationId === 1001)
+  assert.equal(syncResult.type, 'rpc.result')
+  assert.equal(syncResult.ok, true)
+  if (syncResult.ok) assert.deepEqual(syncResult.value, [{
+    epoch: 'epoch', requestId: 'request', committedThrough: 0, missing: [],
+  }])
+  worker.postMessage({ type: 'rpc', correlationId: 1002, method: 'client-sync.status', args: [] })
+  const syncStatus = await waitForMessage(worker, message => message.type === 'rpc.result' && message.correlationId === 1002)
+  assert.equal(syncStatus.type, 'rpc.result')
+  assert.equal(syncStatus.ok, true)
+  if (syncStatus.ok) assert.deepEqual(syncStatus.value, [{ clientId: 'authenticated-client', pending: 1, completed: 0, failed: 0 }])
 
   const captureId = `${mode}-capture`
   const requestBody = Buffer.from(JSON.stringify({ model: 'unknown', input: 'hello' }))

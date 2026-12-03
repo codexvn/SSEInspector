@@ -1,4 +1,4 @@
-import type { ApiEndpoint, ApiType, RecordSummary, RecordedRequest, ListResult, StatsResult, GlobalNeighbors, ToolCallEntry, SSEEvent, RequestListFilter, RoutingState, RoutingSavePayload, UpstreamRoute, RetentionConfig, RetentionStatus, RetentionRunResult, RetentionTaskStatus, CredentialOption } from '../types'
+import type { ApiEndpoint, ApiType, RecordSummary, RecordedRequest, ListResult, StatsResult, GlobalNeighbors, ToolCallEntry, SSEEvent, RequestListFilter, RoutingState, RoutingSavePayload, UpstreamRoute, RetentionConfig, RetentionStatus, RetentionRunResult, RetentionTaskStatus, CredentialOption, ClientSyncIdentity, ClientSyncStatus } from '../types'
 import { formatErrorChain } from '../error'
 import { authFetch as fetch, authorizedUrl } from '../auth'
 
@@ -52,6 +52,55 @@ export async function saveCredentialAlias(hash: string, alias: string): Promise<
   const res = await fetch(`${BASE}/credentials/${encodeURIComponent(hash)}`, {
     method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ alias }),
   })
+  if (!res.ok) throw new Error(`HTTP ${res.status}`)
+}
+
+/** 管理客户端同步授权；令牌仅在创建时由服务端返回一次。 */
+export async function fetchSyncClients(): Promise<ClientSyncIdentity[]> {
+  const res = await fetch(`${BASE}/client-sync/clients`)
+  if (!res.ok) throw new Error(`HTTP ${res.status}`)
+  const data: unknown = await res.json()
+  if (!Array.isArray(data) || !data.every(item => item && typeof item.id === 'string' && typeof item.name === 'string' && typeof item.createdAt === 'string')) {
+    throw new Error('同步客户端列表响应结构非法')
+  }
+  return data as ClientSyncIdentity[]
+}
+
+export async function fetchSyncStatus(): Promise<ClientSyncStatus[]> {
+  const res = await fetch(`${BASE}/client-sync/status`)
+  if (!res.ok) throw new Error(`HTTP ${res.status}`)
+  const data: unknown = await res.json()
+  if (!Array.isArray(data) || !data.every(item => item && typeof item.clientId === 'string' &&
+    ['pending', 'completed', 'failed'].every(key => Number.isSafeInteger(item[key]) && item[key] >= 0))) {
+    throw new Error('同步状态响应结构非法')
+  }
+  return data as ClientSyncStatus[]
+}
+
+export async function createSyncClient(name: string): Promise<{ client: ClientSyncIdentity; token: string }> {
+  const res = await fetch(`${BASE}/client-sync/clients`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name }),
+  })
+  if (!res.ok) throw new Error(`HTTP ${res.status}`)
+  const data: unknown = await res.json()
+  if (!data || typeof data !== 'object' || typeof (data as { token?: unknown }).token !== 'string') {
+    throw new Error('同步客户端创建响应结构非法')
+  }
+  const result = data as { client?: ClientSyncIdentity; token: string }
+  if (!result.client || typeof result.client.id !== 'string' || typeof result.client.name !== 'string' || typeof result.client.createdAt !== 'string') {
+    throw new Error('同步客户端创建响应结构非法')
+  }
+  return { client: result.client, token: result.token }
+}
+
+export async function revokeSyncClient(id: string): Promise<void> {
+  const res = await fetch(`${BASE}/client-sync/clients/${encodeURIComponent(id)}`, { method: 'DELETE' })
+  if (!res.ok) throw new Error(`HTTP ${res.status}`)
+}
+
+/** 重新处理已接收但恢复失败的记录，不改变原始事件。 */
+export async function retrySyncClient(id: string): Promise<void> {
+  const res = await fetch(`${BASE}/client-sync/clients/${encodeURIComponent(id)}/retry`, { method: 'POST' })
   if (!res.ok) throw new Error(`HTTP ${res.status}`)
 }
 

@@ -4,7 +4,7 @@ import http from 'node:http';
 import { access, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { gzipSync } from 'node:zlib';
+import { gzipSync, zstdCompressSync } from 'node:zlib';
 import Database from 'better-sqlite3';
 
 /** 通过真实端口验证管理鉴权与代理字节转发的边界。 */
@@ -99,6 +99,51 @@ async function main(): Promise<void> {
     assert.deepEqual(await (await fetch(`${web}/api/server-info`, { headers })).json(), { proxyPort });
     assert.equal((await fetch(`${web}/api/requests`, { headers })).status, 200);
     assert.equal((await fetch(`${web}/api/credentials`)).status, 401);
+    assert.equal((await fetch(`${web}/api/client-sync/clients`)).status, 401);
+    assert.deepEqual(await (await fetch(`${web}/api/client-sync/clients`, { headers })).json(), []);
+    assert.equal((await fetch(`${web}/api/client-sync/status`)).status, 401);
+    assert.deepEqual(await (await fetch(`${web}/api/client-sync/status`, { headers })).json(), []);
+    const syncCreate = { method: 'POST', body: JSON.stringify({ name: '测试客户端' }) };
+    assert.equal((await fetch(`${web}/api/client-sync/clients`, {
+      ...syncCreate, headers: { ...headers, Origin: web, 'content-type': 'application/json' },
+    })).status, 403);
+    const createdSync = await fetch(`${web}/api/client-sync/clients`, {
+      ...syncCreate, headers: { ...mutationHeaders, 'content-type': 'application/json' },
+    });
+    assert.equal(createdSync.status, 201);
+    assert.equal(createdSync.headers.get('cache-control'), 'no-store');
+    const created = await createdSync.json() as { client: { id: string }; token: string };
+    assert.ok(created.token);
+    const clientRequestBody = Buffer.from('{"model":"client-transport"}');
+    const clientTransport = await fetch(`${proxy}/client-transport`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json', 'content-encoding': 'zstd',
+        'x-ssei-client-token': created.token, 'x-ssei-transport-encoding': 'zstd',
+      },
+      body: zstdCompressSync(clientRequestBody),
+    });
+    assert.equal(clientTransport.status, 200);
+    assert.deepEqual(Buffer.from(await clientTransport.arrayBuffer()), clientRequestBody);
+    assert.equal((await fetch(`${proxy}/client-transport`, {
+      method: 'POST', headers: { 'content-encoding': 'zstd', 'x-ssei-transport-encoding': 'zstd' },
+      body: zstdCompressSync(clientRequestBody),
+    })).status, 400);
+    const upstreamClientBody = await (await fetch(`${proxy}/client-transport`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-ssei-client-token': created.token },
+      body: clientRequestBody,
+    })).text();
+    assert.equal(upstreamClientBody, clientRequestBody.toString());
+    const syncList = await (await fetch(`${web}/api/client-sync/clients`, { headers })).text();
+    assert.ok(!syncList.includes(created.token));
+    const retryUrl = `${web}/api/client-sync/clients/${created.client.id}/retry`;
+    assert.equal((await fetch(retryUrl, { method: 'POST', headers: { Origin: web } })).status, 401);
+    assert.equal((await fetch(retryUrl, { method: 'POST', headers: { ...headers, Origin: web } })).status, 403);
+    assert.deepEqual(await (await fetch(retryUrl, { method: 'POST', headers: mutationHeaders })).json(), { count: 0 });
+    assert.equal((await fetch(`${web}/api/client-sync/clients/${created.client.id}`, {
+      method: 'DELETE', headers: mutationHeaders,
+    })).status, 204);
     await fetch(`${proxy}/credential-test`, { headers: { Authorization: 'Bearer dummy-credential-123456' } });
     let credential: { hash: string; hint: string; alias: string } | undefined;
     for (let i = 0; i < 50; i++) {

@@ -281,13 +281,36 @@ async function countListBuckets(repo: Repository<RequestEntity>): Promise<ListCo
 
 // ---- 公开 API ----
 
+/** 将记录映射为持久化字段，供代理录制与同步重放使用。 */
+function recordRow(r: RecordedRequest, summary: RecordSummary) {
+  const identity = resolveRecordIdentity({ path: r.path, apiType: r.apiType, apiEndpoint: r.apiEndpoint });
+  return {
+    id: r.id, timestamp: r.timestamp, model: summary.model, method: r.method, path: r.path,
+    upstream_url: r.upstreamUrl, api_type: identity.provider, api_endpoint: identity.endpoint,
+    status: r.responseStatus, streaming: r.streaming ? 1 : 0,
+    finished: r.finished ?? (r.state === 'done' || r.state === 'error' ? 'ok' : 'pending'),
+    error: r.error ?? undefined, duration_ms: r.durationMs, preview: summary.preview || null,
+    request_headers: r.requestHeaders ? JSON.stringify(r.requestHeaders) : undefined,
+    credential_hash: credentialIdentity(r.requestHeaders)?.hash ?? '',
+    upstream_request_encoding: r.upstreamRequestEncoding ?? null,
+    client_response_encoding: r.clientResponseEncoding ?? null,
+    request_body: r.requestBody == null ? undefined : JSON.stringify(r.requestBody),
+    response_headers: r.responseHeaders ? JSON.stringify(r.responseHeaders) : undefined,
+    response_content: r.responseContent ? JSON.stringify(r.responseContent) : undefined,
+    response_body: r.responseBody ?? undefined, response_chars: r.responseChars ?? null,
+    request_sent_ms: r.requestSentMs ?? null, first_chunk_ms: r.firstChunkMs ?? null,
+    response_start_ms: r.responseStartMs ?? null, request_bytes: r.requestBytes ?? null,
+    response_bytes: r.responseBytes ?? null, response_chunk_count: r.responseChunkCount ?? null,
+    response_chunk_timeline: r.responseChunkTimeline ? JSON.stringify(r.responseChunkTimeline) : null,
+    response_decoded_bytes: r.responseDecodedBytes ?? null, api_usage: r.apiUsage ?? null,
+    session_id: r.sessionId ?? null, session_id_key: r.sessionIdKey ?? null, stream_id: r.streamId ?? null,
+  };
+}
+
 /** 新增或更新请求记录 */
 export async function upsertRecord(r: RecordedRequest): Promise<void> {
-  const identity = resolveRecordIdentity({
-    path: r.path,
-    apiType: r.apiType,
-    apiEndpoint: r.apiEndpoint,
-  });
+  // 即使只是轻量流式更新，也必须校验协议身份。
+  resolveRecordIdentity({ path: r.path, apiType: r.apiType, apiEndpoint: r.apiEndpoint });
   // 流式文本缓冲
   if (r.state === 'streaming' && r.streamText != null) {
     streamBuf.set(r.id, r.streamText);
@@ -310,44 +333,7 @@ export async function upsertRecord(r: RecordedRequest): Promise<void> {
     });
   } else {
     // 全量写入（流式开始 / 流式完成 / 非流式 / 错误）
-    const row = {
-      id: r.id,
-      timestamp: r.timestamp,
-      model: summary.model,
-      method: r.method,
-      path: r.path,
-      upstream_url: r.upstreamUrl,
-      api_type: identity.provider,
-      api_endpoint: identity.endpoint,
-      status: r.responseStatus,
-      streaming: r.streaming ? 1 : 0,
-      finished: r.finished ?? (r.state === 'done' || r.state === 'error' ? 'ok' : 'pending'),
-      error: r.error ?? undefined,
-      duration_ms: r.durationMs,
-      preview: summary.preview || null,
-      request_headers: r.requestHeaders ? JSON.stringify(r.requestHeaders) : undefined,
-      credential_hash: credentialIdentity(r.requestHeaders)?.hash ?? '',
-      upstream_request_encoding: r.upstreamRequestEncoding ?? null,
-      client_response_encoding: r.clientResponseEncoding ?? null,
-      // null/undefined 不写；其余（含空字符串）JSON.stringify，便于 safeJsonParse 还原
-      request_body: r.requestBody == null ? undefined : JSON.stringify(r.requestBody),
-      response_headers: r.responseHeaders ? JSON.stringify(r.responseHeaders) : undefined,
-      response_content: r.responseContent ? JSON.stringify(r.responseContent) : undefined,
-      response_body: r.responseBody ?? undefined,
-      response_chars: r.responseChars ?? null,
-      request_sent_ms: r.requestSentMs ?? null,
-      first_chunk_ms: r.firstChunkMs ?? null,
-      response_start_ms: r.responseStartMs ?? null,
-      request_bytes: r.requestBytes ?? null,
-      response_bytes: r.responseBytes ?? null,
-      response_chunk_count: r.responseChunkCount ?? null,
-      response_chunk_timeline: r.responseChunkTimeline ? JSON.stringify(r.responseChunkTimeline) : null,
-      response_decoded_bytes: r.responseDecodedBytes ?? null,
-      api_usage: r.apiUsage ?? null,
-      session_id: r.sessionId ?? null,
-      session_id_key: r.sessionIdKey ?? null,
-      stream_id: r.streamId ?? null,
-    };
+    const row = recordRow(r, summary);
     if (r.responseRawBody !== undefined) {
       // 记录与压缩原文必须一起提交，避免页面显示成功但原始字节丢失。
       await AppDataSource.transaction(async manager => {
@@ -360,6 +346,35 @@ export async function upsertRecord(r: RecordedRequest): Promise<void> {
   }
 
   emitter.emit('update', summary);
+}
+
+/** 同步重放的记录、原始响应与工具调用必须由调用方的事务一起提交。 */
+export async function insertClientSyncRecord(
+  manager: import('typeorm').EntityManager, r: RecordedRequest, entries: ToolCallEntry[],
+  updates: Array<{ tool_call_id: string; result: string }>, source: { clientId: string; epoch: string },
+): Promise<void> {
+  await manager.getRepository(RequestEntity).insert(recordRow(r, toSummary(r)));
+  if (r.responseRawBody !== undefined) {
+    await manager.getRepository(RawResponse).insert({ request_id: r.id, body: r.responseRawBody });
+  }
+  if (entries.length) {
+    const createdAt = new Date().toISOString();
+    await manager.getRepository(ToolCall).insert(entries.map(entry => ({
+      request_id: r.id, tool_call_id: entry.tool_call_id, tool_name: entry.tool_name,
+      arguments: entry.arguments, result: entry.result, created_at: createdAt,
+    })));
+  }
+  for (const update of updates) {
+    // 上报客户端不能通过伪造工具 ID 修改其他来源的记录。
+    await manager.query(`UPDATE tool_calls SET result = ? WHERE tool_call_id = ? AND result IS NULL
+      AND request_id IN (SELECT record_id FROM client_sync_materializations WHERE client_id = ? AND epoch = ?)`,
+    [update.result, update.tool_call_id, source.clientId, source.epoch]);
+  }
+}
+
+/** 仅在重放事务提交之后向页面发布记录。 */
+export function publishClientSyncRecord(r: RecordedRequest): void {
+  emitter.emit('update', toSummary(r));
 }
 
 /** 分页列表 */
