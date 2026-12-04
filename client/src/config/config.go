@@ -144,6 +144,10 @@ func LoadTemplate(path string) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	// 模板描述的是即将创建的配置，版本由初始化决定；省略时按当前版本处理。
+	if c.Version == 0 {
+		c.Version = 1
+	}
 	if c.Generation != "" || c.SyncToken.Version != 0 || c.SyncToken.Generation != "" || c.SyncToken.ID != "" ||
 		len(c.SyncToken.Nonce) != 0 || len(c.SyncToken.Ciphertext) != 0 {
 		return Config{}, errors.New("初始化模板不能包含密钥代或凭据")

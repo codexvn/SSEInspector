@@ -105,3 +105,33 @@ func TestTemplateCannotContainCredentials(t *testing.T) {
 		t.Fatal("初始化模板不能包含凭据")
 	}
 }
+
+// 初始化模板可以省略 version；显式写出的其他版本不会被改写。
+func TestTemplateVersionDefault(t *testing.T) {
+	c := valid(t)
+	c.Version = 0
+	c.Generation = ""
+	c.SyncToken = vault.Secret{}
+	data, err := json.Marshal(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "template.json")
+	if err = os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := config.LoadTemplate(path)
+	if err != nil || loaded.Version != 1 {
+		t.Fatalf("模板缺少 version 时应补为 1: %d %v", loaded.Version, err)
+	}
+	c.Version = 7
+	if data, err = json.Marshal(c); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if loaded, err = config.LoadTemplate(path); err != nil || loaded.Version != 7 {
+		t.Fatalf("显式版本不应被改写: %d %v", loaded.Version, err)
+	}
+}
