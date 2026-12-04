@@ -104,6 +104,7 @@ const clientCases = computed(() => {
       </div>
 
       <p class="canvas-note">代理根据所选编码向上游协商，并根据客户端的 Accept-Encoding 处理响应。空请求头与未发送请求头的含义不同。</p>
+      <label class="mode" :class="{ selected: options.websocket }"><input v-model="options.websocket" type="checkbox" />WebSocket 消息压缩（permessage-deflate）</label>
     </div>
     <div class="delivery">
       <div class="delivery-head"><span class="delivery-title">不同客户端请求的处理方式</span></div>

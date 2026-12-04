@@ -60,7 +60,16 @@ func copyValue[T any](value *T) *T {
 
 // Context 安装连接回调；不推算其他机器的时间或模型内部耗时。
 func (r *Recorder) Context(ctx context.Context) context.Context {
-	return httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+	return httptrace.WithClientTrace(ctx, r.clientTrace(true))
+}
+
+// WebSocket 握手的首包和发送时间不代表消息轮次，故只采集连接阶段。
+func (r *Recorder) WebSocketContext(ctx context.Context) context.Context {
+	return httptrace.WithClientTrace(ctx, r.clientTrace(false))
+}
+
+func (r *Recorder) clientTrace(httpRequest bool) *httptrace.ClientTrace {
+	trace := &httptrace.ClientTrace{
 		DNSStart: func(httptrace.DNSStartInfo) { r.mu.Lock(); defer r.mu.Unlock(); r.dnsStart = time.Now() },
 		DNSDone: func(httptrace.DNSDoneInfo) {
 			r.mu.Lock()
@@ -109,7 +118,35 @@ func (r *Recorder) Context(ctx context.Context) context.Context {
 				r.firstByte = duration(r.started, time.Now())
 			}
 		},
-	})
+	}
+	if !httpRequest {
+		trace.WroteRequest = nil
+		trace.GotFirstResponseByte = nil
+	}
+	return trace
+}
+
+// WebSocket 连接复用由消息代理识别，单独标记以避免重复计算建连阶段。
+func (r *Recorder) ReusedConnection() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	reused := true
+	r.reused = &reused
+}
+
+// RequestWritten 与 FirstResponse 用于不经过 net/http Transport 的 WebSocket 消息。
+func (r *Recorder) RequestWritten() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.sent = duration(r.started, time.Now())
+}
+
+func (r *Recorder) FirstResponse() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.firstByte == nil {
+		r.firstByte = duration(r.started, time.Now())
+	}
 }
 
 type countingReader struct {

@@ -4,7 +4,7 @@ import http from 'node:http';
 import { access, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { gzipSync, zstdCompressSync } from 'node:zlib';
+import { brotliCompressSync, deflateSync, gzipSync, zstdCompressSync } from 'node:zlib';
 import Database from 'better-sqlite3';
 
 /** 通过真实端口验证管理鉴权与代理字节转发的边界。 */
@@ -115,20 +115,41 @@ async function main(): Promise<void> {
     const created = await createdSync.json() as { client: { id: string }; token: string };
     assert.ok(created.token);
     const clientRequestBody = Buffer.from('{"model":"client-transport"}');
-    const clientTransport = await fetch(`${proxy}/client-transport`, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json', 'content-encoding': 'zstd',
-        'x-ssei-client-token': created.token, 'x-ssei-transport-encoding': 'zstd',
-      },
-      body: zstdCompressSync(clientRequestBody),
-    });
-    assert.equal(clientTransport.status, 200);
-    assert.deepEqual(Buffer.from(await clientTransport.arrayBuffer()), clientRequestBody);
+    for (const [encoding, compress] of [
+      ['gzip', gzipSync], ['deflate', deflateSync], ['br', brotliCompressSync], ['zstd', zstdCompressSync],
+    ] as const) {
+      const clientTransport = await fetch(`${proxy}/client-transport`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json', 'content-encoding': encoding,
+          'x-ssei-client-token': created.token, 'x-ssei-transport-encoding': encoding,
+        },
+        body: compress(clientRequestBody),
+      });
+      assert.equal(clientTransport.status, 200);
+      assert.deepEqual(Buffer.from(await clientTransport.arrayBuffer()), clientRequestBody);
+    }
     assert.equal((await fetch(`${proxy}/client-transport`, {
       method: 'POST', headers: { 'content-encoding': 'zstd', 'x-ssei-transport-encoding': 'zstd' },
       body: zstdCompressSync(clientRequestBody),
     })).status, 400);
+    const correlationId = '1234567890abcdef1234567890abcdef';
+    const correlated = await fetch(`${proxy}/client-transport`, {
+      method: 'POST', headers: { 'x-ssei-client-token': created.token, 'x-ssei-client-request-id': correlationId }, body: clientRequestBody,
+    });
+    assert.equal(correlated.status, 200);
+    await correlated.arrayBuffer();
+    let correlatedRecord: unknown;
+    for (let attempt = 0; attempt < 50 && !correlatedRecord; attempt++) {
+      const database = new Database(path.join(directory, 'data.db'), { readonly: true });
+      correlatedRecord = database.prepare('SELECT id FROM requests WHERE id = ?').get(`client:${created.client.id}:${correlationId}`);
+      database.close();
+      if (!correlatedRecord) await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    assert.ok(correlatedRecord, '客户端请求标识应与服务端记录关联');
+    assert.equal((await fetch(`${proxy}/client-transport`, {
+      method: 'POST', headers: { 'x-ssei-client-request-id': correlationId }, body: clientRequestBody,
+    })).status, 400, '未认证客户端不能指定关联标识');
     const upstreamClientBody = await (await fetch(`${proxy}/client-transport`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-ssei-client-token': created.token },

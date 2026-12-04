@@ -13,7 +13,7 @@ import (
 	"sseinspector/client/src/vault"
 )
 
-// 页面生成的密文写入配置后，启动时能还原出原始头值；密文不能挪到其他规则位置或头名称下使用。
+// 密文只在命中规则转发时解密，不能挪到其他规则位置或头名称下使用。
 func TestSealHeaderAndRuntimeRulesRoundTrip(t *testing.T) {
 	c := valid(t)
 	master, err := vault.GenerateMaster()
@@ -48,8 +48,12 @@ func TestSealHeaderAndRuntimeRulesRoundTrip(t *testing.T) {
 	}
 	rules, err := config.RuntimeRules(c, master)
 	if err != nil || len(rules) != 1 || len(rules[0].Headers) != 1 ||
-		rules[0].Headers[0].Value != "Bearer plaintext" || rules[0].Headers[0].Secret != "" {
-		t.Fatalf("解密后的运行时规则不正确: %+v %v", rules, err)
+		rules[0].Headers[0].Value != "" || rules[0].Headers[0].Secret != sealed {
+		t.Fatalf("运行时规则应保留密文: %+v %v", rules, err)
+	}
+	headers, err := config.ResolveHeaders(c.Generation, master, 0, "", rules[0].Headers)
+	if err != nil || headers[0].Value != "Bearer plaintext" {
+		t.Fatalf("转发时解密请求头失败: %v", err)
 	}
 
 	// 同一密文挪到其他头名称下时，配置形状仍然合法，但身份不匹配，解密必须失败。
@@ -61,7 +65,7 @@ func TestSealHeaderAndRuntimeRulesRoundTrip(t *testing.T) {
 	if err := movedConfig.Validate(); err == nil {
 		t.Fatal("密文绑定位置变化后应在保存配置时被拒绝")
 	}
-	if _, err := config.RuntimeRules(movedConfig, master); err == nil {
+	if _, err := config.ResolveHeaders(c.Generation, master, 0, "", moved[0].Headers); err == nil {
 		t.Fatal("挪用的密文不应被解密")
 	}
 

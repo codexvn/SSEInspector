@@ -8,6 +8,7 @@ import (
 	"compress/gzip"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -21,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gorilla/websocket"
 	"sseinspector/client/src/capture"
 	"sseinspector/client/src/proxy"
 	"sseinspector/client/src/queue"
@@ -28,7 +30,147 @@ import (
 	"sseinspector/client/src/vault"
 )
 
-// 内网代理保留客户端编码与原始字节，逐跳头不发送给上游。
+// 中转 WebSocket 以连接标识和轮次上报指标，避免与服务端记录重复。
+func TestWebSocketThroughRecordsLinkedMetrics(t *testing.T) {
+	const connectionID = "1234567890abcdef1234567890abcdef"
+	seen := make(chan http.Header, 1)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen <- r.Header.Clone()
+		conn, err := (&websocket.Upgrader{EnableCompression: true}).Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		if _, _, err := conn.ReadMessage(); err != nil {
+			return
+		}
+		_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.completed","response":{"model":"actual"}}`))
+		_, _, _ = conn.ReadMessage()
+	}))
+	defer upstream.Close()
+	target, _ := url.Parse(upstream.URL)
+	master, err := vault.GenerateMaster()
+	if err != nil {
+		t.Fatal(err)
+	}
+	q, err := queue.Open(context.Background(), filepath.Join(t.TempDir(), "queue.db"), master, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer q.Close()
+	recorder := capture.New(q)
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.DisableCompression = true
+	defer transport.CloseIdleConnections()
+	finished := make(chan struct{})
+	direct := proxy.Direct{Target: target, Transport: transport, Recorder: recorder, SSEInspectorToken: "test-token",
+		WebSocketCompression: true, NewID: func() (string, error) { return connectionID, nil },
+		OnError: func(err error) { t.Errorf("代理错误: %v", err) }}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { direct.ServeHTTP(w, r); close(finished) }))
+	defer server.Close()
+	client, _, err := (&websocket.Dialer{EnableCompression: true}).Dial("ws"+strings.TrimPrefix(server.URL, "http")+"/v1/responses", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"actual"}`)); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = client.ReadMessage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = client.Close()
+	<-finished
+	headers := <-seen
+	if headers.Get("X-SSEI-Client-Token") != "test-token" || headers.Get("X-SSEI-Client-Connection-ID") != connectionID {
+		t.Fatal("中转握手缺少关联信息")
+	}
+	recorder.CloseInput()
+	if err := recorder.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	id := connectionID + ":1"
+	first, err := q.Next(context.Background())
+	if err != nil || first.RequestID != id || first.Kind != "request.started" || !strings.Contains(first.Metadata, `"through_sseinspector"`) {
+		t.Fatalf("关联事件错误: %+v %v", first, err)
+	}
+	if err := q.Acknowledge(context.Background(), id, first.Sequence); err != nil {
+		t.Fatal(err)
+	}
+	last, err := q.Next(context.Background())
+	if err != nil || last.RequestID != id || last.Kind != "metrics.completed" {
+		t.Fatalf("指标事件错误: %+v %v", last, err)
+	}
+}
+
+// 经 SSEInspector 转发时，只上报指标并使用相同标识关联服务端记录。
+func TestThroughRecordsLinkedMetrics(t *testing.T) {
+	const requestID = "1234567890abcdef1234567890abcdef"
+	seen := make(chan string, 1)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen <- r.Header.Get("X-SSEI-Client-Request-ID")
+		_, _ = io.Copy(io.Discard, r.Body)
+		_, _ = w.Write([]byte("response"))
+	}))
+	defer upstream.Close()
+	target, _ := url.Parse(upstream.URL)
+	master, err := vault.GenerateMaster()
+	if err != nil {
+		t.Fatal(err)
+	}
+	q, err := queue.Open(context.Background(), filepath.Join(t.TempDir(), "queue.db"), master, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer q.Close()
+	recorder := capture.New(q)
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.DisableCompression = true
+	defer transport.CloseIdleConnections()
+	server := httptest.NewServer(proxy.Through{Target: target, Transport: transport, ClientToken: "test-token", Recorder: recorder,
+		NewID: func() (string, error) { return requestID, nil }, OnError: func(err error) { t.Errorf("代理错误: %v", err) }})
+	defer server.Close()
+	response, err := server.Client().Post(server.URL+"/v1/responses", "application/json", strings.NewReader(`{"model":"test"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = io.Copy(io.Discard, response.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = response.Body.Close()
+	if got := <-seen; got != requestID {
+		t.Fatalf("关联标识错误: %s", got)
+	}
+	recorder.CloseInput()
+	if err := recorder.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	first, err := q.Next(context.Background())
+	if err != nil || first.Kind != "request.started" {
+		t.Fatalf("请求开始事件错误: %v", err)
+	}
+	if err := q.Acknowledge(context.Background(), requestID, first.Sequence); err != nil {
+		t.Fatal(err)
+	}
+	last, err := q.Next(context.Background())
+	if err != nil || last.Kind != "metrics.completed" {
+		t.Fatalf("指标事件错误: %v", err)
+	}
+	var metrics struct {
+		Total         int64 `json:"total_ns"`
+		RequestBytes  int64 `json:"request_bytes"`
+		ResponseBytes int64 `json:"response_bytes"`
+	}
+	if err := json.Unmarshal([]byte(last.Metadata), &metrics); err != nil {
+		t.Fatal(err)
+	}
+	if metrics.Total <= 0 || metrics.RequestBytes == 0 || metrics.ResponseBytes == 0 {
+		t.Fatalf("指标不完整: %+v", metrics)
+	}
+}
+
+// 代理保留请求和录制的原始字节，并根据客户端声明解压响应。
 func TestDirectPreservesEncodedBodiesAndRecordsEvents(t *testing.T) {
 	var compressed bytes.Buffer
 	writer := gzip.NewWriter(&compressed)
@@ -104,7 +246,7 @@ func TestDirectPreservesEncodedBodiesAndRecordsEvents(t *testing.T) {
 	if closeErr := response.Body.Close(); err == nil {
 		err = closeErr
 	}
-	if err != nil || !bytes.Equal(got, wire) || response.Header.Get("Content-Encoding") != "gzip" {
+	if err != nil || string(got) != "request body" || response.Header.Get("Content-Encoding") != "" {
 		t.Fatal("响应正文或编码发生变化")
 	}
 	<-served

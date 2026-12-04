@@ -15,29 +15,52 @@ type ValidationError struct{ Message string }
 
 func (e *ValidationError) Error() string { return e.Message }
 
+// HeaderName 返回配置文件中指定请求头的名称，不暴露其值。
+func HeaderBinding(path string, ruleIndex, headerIndex int) (string, string, string, error) {
+	c, err := read(path)
+	if err != nil {
+		return "", "", "", err
+	}
+	if ruleIndex < 0 || ruleIndex >= len(c.Rules) || headerIndex < 0 || headerIndex >= len(c.Rules[ruleIndex].Headers) {
+		return "", "", "", &ValidationError{"请求头规则已变化，请刷新后重试"}
+	}
+	rule := c.Rules[ruleIndex]
+	header := rule.Headers[headerIndex]
+	return header.Name, rule.ID, header.ID, nil
+}
+
 // Editable 是管理页面允许修改的字段；密钥、队列路径、凭据和 GPG 设置不在此列，
 // 它们只能在初始化时写入或由运维直接编辑配置文件。
 type Editable struct {
-	Version            int            `json:"version"`
-	Mode               string         `json:"mode"`
-	Listen             string         `json:"listen"`
-	Target             string         `json:"target"`
-	RequestCompression string         `json:"request_compression"`
-	SyncURL            string         `json:"sync_url"`
-	Rules              []routing.Rule `json:"rules"`
+	Version              int            `json:"version"`
+	Mode                 string         `json:"mode"`
+	Listen               string         `json:"listen"`
+	RequestCompression   string         `json:"request_compression"`
+	ResponseCompression  []string       `json:"response_compression"`
+	ReturnCompressed     bool           `json:"return_compressed"`
+	WebSocketCompression bool           `json:"websocket_compression"`
+	Upstreams            []Upstream     `json:"upstreams"`
+	Rules                []routing.Rule `json:"rules"`
 }
 
-// ReadEditable 返回当前配置中可编辑的部分，不包含明文凭据与主密钥；
-// 规则中的请求头密文原样返回，供页面编辑回显。
+// ReadEditable 返回可编辑配置，隐藏仅能通过配置文件管理的请求头。
 func ReadEditable(path string) (Editable, error) {
 	c, err := read(path)
 	if err != nil {
 		return Editable{}, err
 	}
+	rules := make([]routing.Rule, len(c.Rules))
+	for i, rule := range c.Rules {
+		rules[i] = rule
+		rules[i].SourceIndex = i + 1
+		rules[i].Headers = nil
+	}
 	return Editable{
-		Version: c.Version, Mode: c.Mode, Listen: c.Listen, Target: c.Target,
-		RequestCompression: c.RequestCompression, SyncURL: c.SyncURL,
-		Rules: c.Rules,
+		Version: c.Version, Mode: c.Mode, Listen: c.Listen,
+		RequestCompression:  c.RequestCompression,
+		ResponseCompression: c.ResponseCompression, ReturnCompressed: c.ReturnCompressed, WebSocketCompression: c.WebSocketCompression,
+		Upstreams: c.Upstreams,
+		Rules:     rules,
 	}, nil
 }
 
@@ -53,9 +76,45 @@ func Update(path string, edit Editable) error {
 	}
 	current.Mode = edit.Mode
 	current.Listen = edit.Listen
-	current.Target = edit.Target
 	current.RequestCompression = edit.RequestCompression
-	current.SyncURL = edit.SyncURL
+	current.ResponseCompression = edit.ResponseCompression
+	current.ReturnCompressed = edit.ReturnCompressed
+	current.WebSocketCompression = edit.WebSocketCompression
+	current.Upstreams = edit.Upstreams
+	currentByID := make(map[string]routing.Rule, len(current.Rules))
+	for _, rule := range current.Rules {
+		if rule.ID != "" {
+			currentByID[rule.ID] = rule
+		}
+	}
+	usedSources := make(map[int]bool, len(edit.Rules))
+	for ruleIndex := range edit.Rules {
+		editRule := &edit.Rules[ruleIndex]
+		previous, exists := routing.Rule{}, false
+		if editRule.SourceIndex > 0 && editRule.SourceIndex <= len(current.Rules) {
+			if usedSources[editRule.SourceIndex] {
+				return &ValidationError{"模型规则来源重复，请刷新后重试"}
+			}
+			usedSources[editRule.SourceIndex] = true
+			previous, exists = current.Rules[editRule.SourceIndex-1], true
+			if previous.ID != "" && previous.ID != editRule.ID {
+				return &ValidationError{"模型规则已变化，请刷新后重试"}
+			}
+		} else if editRule.SourceIndex != 0 {
+			return &ValidationError{"模型规则来源无效，请刷新后重试"}
+		} else {
+			previous, exists = currentByID[editRule.ID]
+		}
+		if !exists && editRule.ID == "" && ruleIndex < len(current.Rules) && current.Rules[ruleIndex].ID == "" {
+			previous, exists = current.Rules[ruleIndex], true
+		}
+		if exists {
+			editRule.Headers = append([]routing.HeaderRule(nil), previous.Headers...)
+		} else {
+			editRule.Headers = nil
+		}
+		editRule.SourceIndex = 0
+	}
 	current.Rules = edit.Rules
 	if err := current.Validate(); err != nil {
 		return &ValidationError{err.Error()}

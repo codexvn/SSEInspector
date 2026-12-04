@@ -1,8 +1,8 @@
 /**
  * WebSocket 升级接管与透明桥接（主线程数据面）。
  *
- * 职责边界：本模块只做传输层工作——升级请求路由、剥离逐跳压缩扩展、
- * 调用 httpxy 的 proxyUpgrade 建立双向管道、把两个方向的原始字节被动
+ * 职责边界：本模块只做传输层工作——升级请求路由、WebSocket 两侧压缩协商、
+ * 建立双向管道、把两个方向的原始字节被动
  * tee 给 Recorder（与 HTTP 数据面的 body tee 完全对称）。帧解析、信封
  * 拆解与 lane 记录全部在 Recorder Worker 内完成（见 ws-capture.ts），
  * 主线程不解析任何 JSON/SSE（AGENTS.md 代理数据面红线第 3 条）。
@@ -33,6 +33,7 @@ import { extractSessionId, filterHeaders, flattenHeaders } from './proxy-headers
 import { getLogger, serializeError } from './logger';
 
 import { removeWebSessionCookie } from './web-auth-cookie';
+import { bridgeCompressedWebSocket } from './ws-compression-bridge';
 
 const logger = getLogger('ws-proxy');
 
@@ -41,6 +42,8 @@ export interface UpgradeHandlerOptions {
   isDev: boolean;
   /** 挂载本处理器的 http.Server：非 WebSocket 升级需要桥接回普通请求管线 */
   server: Server;
+  /** 同步令牌仅用于关联客户端测得的每轮指标。 */
+  authenticateClient?: (token: string) => string | null;
 }
 
 /** 判定是否为真正的 WebSocket 升级：Upgrade 令牌含 websocket 且携带握手密钥 */
@@ -141,7 +144,24 @@ export function createUpgradeHandler(options: UpgradeHandlerOptions) {
       if (!options.isDev) socket.destroy();
       return;
     }
-    bridge(definition, req, socket, head, pathname, effectivePathname, resolved).catch(error => {
+    const internalNames = ['x-ssei-client-token', 'x-ssei-client-connection-id'];
+    const counts = internalNames.map(name => req.rawHeaders.filter((value, index) => index % 2 === 0 && value.toLowerCase() === name).length);
+    const token = req.headers['x-ssei-client-token'];
+    const connectionId = req.headers['x-ssei-client-connection-id'];
+    delete req.headers['x-ssei-client-token'];
+    delete req.headers['x-ssei-client-connection-id'];
+    delete req.headers['x-ssei-client-request-id'];
+    delete req.headers['x-ssei-transport-encoding'];
+    let captureId: string | undefined;
+    if (counts.some(Boolean)) {
+      const clientId = typeof token === 'string' && counts[0] === 1 ? options.authenticateClient?.(token) : null;
+      if (!clientId || counts[1] !== 1 || typeof connectionId !== 'string' || !/^[a-f0-9]{32}$/.test(connectionId)) {
+        socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+        return;
+      }
+      captureId = `client:${clientId}:${connectionId}`;
+    }
+    bridge(definition, req, socket, head, pathname, effectivePathname, resolved, captureId).catch(error => {
       logger.error({ path: pathname, err: serializeError(error) }, 'ws bridge failed');
       // 拨号失败时 httpxy 可能已回写错误响应；兜底销毁避免悬挂半开连接
       socket.destroy();
@@ -158,6 +178,7 @@ async function bridge(
   clientPathname: string,
   effectivePathname: string,
   resolved: ReturnType<typeof resolveUpstream>,
+  captureId?: string,
 ): Promise<void> {
   // 无上游可用时以 503 明确拒绝握手，让 WS 客户端拿到状态码而非裸重置。
   // 出网路径已由调用方按分流规则改写进 req.url；此处 origin 建连、req.url 带出
@@ -167,13 +188,15 @@ async function bridge(
     return;
   }
   const origin = new URL(resolved.upstream).origin;
-  const id = crypto.randomUUID();
+  const id = captureId ?? crypto.randomUUID();
   const startedAt = Date.now();
-  const target = `${origin}${effectivePathname}`;
+  const upstreamBase = new URL(resolved.upstream).pathname.replace(/\/$/, '');
+  const targetPath = `${upstreamBase}${effectivePathname}`;
+  const target = `${origin}${targetPath}`;
   const session = extractSessionId(req);
-  // permessage-deflate 是逐跳扩展：入口剥离请求头，两个方向帧均不压缩，
-  // Recorder 的帧解析器因此无需维护 inflate 上下文（代理逐跳重协商合法）
-  delete req.headers['sec-websocket-extensions'];
+  // 保留客户端的扩展协商，上游确认后两端可直接使用 permessage-deflate。
+  const wsCompressionOffered = /(?:^|,)\s*permessage-deflate(?:\s*;|\s*(?:,|$))/i
+    .test(req.headers['sec-websocket-extensions'] ?? '');
 
   logger.info({ requestId: id, method: 'WS', path: clientPathname, target }, 'ws connection started');
   beginWsCapture({
@@ -188,6 +211,7 @@ async function bridge(
     apiEndpoint: definition.endpoint,
     sessionId: session?.value,
     sessionIdKey: session?.key,
+    wsCompressionOffered: wsCompressionOffered || resolved.compression?.websocket === true,
   });
 
   let finished = false;
@@ -210,6 +234,15 @@ async function bridge(
   socket.once('end', () => finish('downstream_closed'));
   socket.once('error', error => finish('downstream_closed', error.message));
 
+  if (resolved.compression?.websocket) {
+    bridgeCompressedWebSocket({ req, socket, head, target: `${target}${new URL(req.url ?? '/', 'http://localhost').search}`,
+      onRequestChunk: chunk => wsCaptureChunk(id, 'request', chunk),
+      onResponseChunk: chunk => wsCaptureChunk(id, 'response', chunk), finish });
+    return;
+  }
+
+  // httpxy 只接收 origin；目标地址自带的路径需显式拼到请求路径之前。
+  req.url = targetPath + new URL(req.url ?? '/', 'http://localhost').search;
   const { proxyUpgrade } = await import('httpxy');
   const proxySocket = await proxyUpgrade(origin, req, socket, head, { changeOrigin: true, xfwd: false });
   socket.on('data', chunk => wsCaptureChunk(id, 'request', chunk));

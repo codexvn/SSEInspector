@@ -151,6 +151,12 @@ function addRoute(): void {
     addError.value = '前缀与上游均为必填'
     return
   }
+  const normalizedPrefix = prefix.startsWith('/') ? prefix.replace(/\/+$/, '') : `/${prefix.replace(/\/+$/, '')}`
+  const normalizedForReservedPath = normalizedPrefix.toLowerCase()
+  if (normalizedForReservedPath === '/client-sync' || normalizedForReservedPath.startsWith('/client-sync/')) {
+    addError.value = '/client-sync 是客户端同步接口的保留前缀，不能用于普通上游路由'
+    return
+  }
   addError.value = ''
   routes.value.push({
     id: crypto.randomUUID(),

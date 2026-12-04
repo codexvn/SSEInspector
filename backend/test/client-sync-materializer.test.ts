@@ -65,6 +65,36 @@ async function run(): Promise<void> {
     await materializeNextClientSyncRequest(db);
     const rows = await db.query(`SELECT r.body FROM raw_responses r JOIN client_sync_materializations m ON m.record_id = r.request_id WHERE m.request_id = 'binary'`);
     assert.deepEqual(rows[0].body, binary, '非 UTF-8 响应必须保留原始字节');
+    const wsResponse = Buffer.from('{"type":"response.completed","response":{"id":"resp-ws","model":"actual","status":"completed","output":[]}}\n');
+    const wsEvents = events('websocket', { type: 'response.create', model: 'alias' }, wsResponse);
+    wsEvents[0].metadata = JSON.stringify({ mode: 'direct_report', protocol: 'websocket', method: 'WS', path: '/v1/responses', timestamp: '2026-01-01T00:00:00Z', upstream: 'http://localhost', headers: {} });
+    wsEvents[3].metadata = JSON.stringify({ status: 101, headers: {} });
+    await commitClientSyncEvents(db, 'client-a', wsEvents);
+    await materializeNextClientSyncRequest(db);
+    const wsRow = (await db.query(`SELECT r.method, r.response_body, r.response_content, raw.body FROM requests r
+      JOIN client_sync_materializations m ON m.record_id = r.id JOIN raw_responses raw ON raw.request_id = r.id
+      WHERE m.request_id = 'websocket'`))[0];
+    assert.equal(wsRow.method, 'WS');
+    assert.equal(wsRow.response_body, wsResponse.toString());
+    assert.deepEqual(wsRow.body, wsResponse);
+    assert.ok(String(wsRow.response_content).includes('resp-ws'), 'WebSocket 原始消息应参与响应合并');
+    const correlationId = '1234567890abcdef1234567890abcdef';
+    const correlatedEvents = events(correlationId, {}, Buffer.alloc(0));
+    correlatedEvents[0].metadata = JSON.stringify({ mode: 'through_sseinspector' });
+    correlatedEvents[6].sequence = 1;
+    await commitClientSyncEvents(db, 'client-a', [correlatedEvents[0], correlatedEvents[6]]);
+    await materializeNextClientSyncRequest(db);
+    const linked = (await db.query('SELECT metrics FROM client_sync_linked_metrics WHERE record_id = ?', [`client:client-a:${correlationId}`]))[0];
+    assert.equal(JSON.parse(linked.metrics).total_ns, 2_000_000, '客户端指标应关联到服务端请求标识');
+    assert.equal((await db.query("SELECT COUNT(*) AS n FROM requests r JOIN client_sync_materializations m ON m.record_id = r.id WHERE m.request_id = ?", [correlationId]))[0].n, 0, '关联指标不能额外创建请求记录');
+    const wsCorrelationId = `${correlationId}:1`;
+    const wsMetrics = events(wsCorrelationId, {}, Buffer.alloc(0));
+    wsMetrics[0].metadata = JSON.stringify({ mode: 'through_sseinspector', protocol: 'websocket' });
+    wsMetrics[6].sequence = 1;
+    await commitClientSyncEvents(db, 'client-a', [wsMetrics[0], wsMetrics[6]]);
+    await materializeNextClientSyncRequest(db);
+    const linkedWs = (await db.query('SELECT metrics FROM client_sync_linked_metrics WHERE record_id = ?', [`client:client-a:${wsCorrelationId}`]))[0];
+    assert.equal(JSON.parse(linkedWs.metrics).total_ns, 2_000_000, 'WebSocket 每轮指标应关联服务端对应记录');
     const invalid = events('invalid', {}, Buffer.from('{}'));
     invalid[2].kind = 'request.started';
     await commitClientSyncEvents(db, 'client-a', invalid);

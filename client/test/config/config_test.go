@@ -17,7 +17,7 @@ func valid(t *testing.T) config.Config {
 		QueueFile: filepath.Join(dir, "queue.db"), Generation: "one", SyncToken: vault.Secret{Version: 1, ID: "sync-token", Generation: "one", Nonce: make([]byte, 12), Ciphertext: make([]byte, 16)}}
 }
 
-// 配置只接受回环监听、HTTPS 同步地址和身份一致的密文。
+// 配置要求回环监听、有效同步地址和身份一致的密文。
 func TestValidate(t *testing.T) {
 	c := valid(t)
 	if err := c.Validate(); err != nil {
@@ -28,7 +28,7 @@ func TestValidate(t *testing.T) {
 		func(c *config.Config) { c.Listen = "127.0.0.1:invalid" },
 		func(c *config.Config) { c.SyncURL = "ftp://localhost:8443" },
 		func(c *config.Config) { c.Mode = "unknown" },
-		func(c *config.Config) { c.Mode = "through_sseinspector"; c.RequestCompression = "gzip" },
+		func(c *config.Config) { c.Mode = "through_sseinspector"; c.RequestCompression = "snappy" },
 		func(c *config.Config) { c.Target = "http://user:password@localhost" },
 		func(c *config.Config) { c.SyncToken.Generation = "other" },
 		func(c *config.Config) { c.SyncToken.Ciphertext = nil },

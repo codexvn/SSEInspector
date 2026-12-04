@@ -450,7 +450,23 @@ export async function setCredentialAlias(hash: string, alias: string): Promise<v
 export async function getById(id: string): Promise<RecordedRequest | undefined> {
   const row = await reqRepo().findOneBy({ id });
   if (!row) return undefined;
-  return entityToRecord(row);
+  const record = entityToRecord(row);
+  if (id.startsWith('client:')) {
+    const items: Array<{ metrics: string }> = await AppDataSource.query('SELECT metrics FROM client_sync_linked_metrics WHERE record_id = ?', [id]);
+    if (items.length) {
+      const data = JSON.parse(items[0].metrics) as Record<string, unknown>;
+      const ms = (value: unknown): number | undefined => typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value / 1_000_000 : undefined;
+      const totalMs = ms(data.total_ns);
+      if (totalMs !== undefined) record.clientTiming = {
+        totalMs, dnsMs: ms(data.dns_ns), connectMs: ms(data.connect_ns), tlsMs: ms(data.tls_ns),
+        requestSentMs: ms(data.request_sent_ns), firstByteMs: ms(data.first_byte_ns),
+        requestBytes: typeof data.request_bytes === 'number' ? data.request_bytes : undefined,
+        responseBytes: typeof data.response_bytes === 'number' ? data.response_bytes : undefined,
+        connectionReused: typeof data.connection_reused === 'boolean' ? data.connection_reused : undefined,
+      };
+    }
+  }
+  return record;
 }
 
 /** 查询同一会话中指定请求的上一条请求（不限定完成状态，实时反映流式中的相邻请求） */

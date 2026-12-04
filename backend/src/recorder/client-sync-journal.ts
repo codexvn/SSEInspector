@@ -80,6 +80,10 @@ export async function initializeClientSyncJournal(db: DataSource): Promise<void>
     record_id TEXT, state TEXT NOT NULL, error TEXT,
     PRIMARY KEY (client_id, epoch, request_id)
   )`);
+  // 客户端与服务端各自使用单调时钟，指标按记录关联，不直接相减。
+  await db.query(`CREATE TABLE IF NOT EXISTS client_sync_linked_metrics (
+    record_id TEXT PRIMARY KEY, metrics TEXT NOT NULL
+  )`);
   // 空文件名的附加库仅属于当前连接，关闭时自动清理；不改动连接的 temp_store。
   const attached: Array<{ name: string }> = await db.query('PRAGMA database_list');
   if (!attached.some(database => database.name === 'client_sync_stage')) {

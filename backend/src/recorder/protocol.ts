@@ -18,6 +18,8 @@ export interface CaptureMetadata {
   sessionIdKey?: string;
   /** WebSocket 记录专属：Responses WS 模式下该 turn 的 stream_id（隐式默认 lane 省略时为空） */
   streamId?: string;
+  /** 客户端允许协商压缩；实际压缩消息由帧中的 RSV1 标记识别。 */
+  wsCompressionOffered?: boolean;
 }
 
 export type RecorderRpcMethod =

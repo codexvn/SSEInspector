@@ -27,14 +27,21 @@ type Service struct {
 	Target   *url.URL
 	Queue    *queue.Queue
 	Sender   syncclient.Sender
-	// Rules 是已解密的运行时规则；其中可能含明文凭据，不得写入日志或接口响应。
-	Rules            []routing.Rule
-	CompressRequests bool
+	// Rules 保留配置中的密文；命中规则后才由 ResolveHeaders 在转发请求时解密。
+	Rules                []routing.Rule
+	ResolveHeaders       func(selection routing.Resolved) ([]routing.HeaderRule, error)
+	CompressRequests     bool
+	RequestCompression   string
+	ResponseCompression  []string
+	ReturnCompressed     bool
+	WebSocketCompression bool
 	// ConfigPath 供管理页面读写可编辑配置；为空时配置接口返回不可用。
 	ConfigPath string
 	// SealHeader 供管理页面加密请求头规则值；为空时加密接口返回不可用。
 	SealHeader func(ctx context.Context, index, position int, name string, plaintext []byte) (string, error)
-	OnError    func(error)
+	// SealHeaderStable 为新规则使用稳定标识加密，避免规则重排使密文失效。
+	SealHeaderStable func(ctx context.Context, ruleID, headerID, name string, plaintext []byte) (string, error)
+	OnError          func(error)
 }
 
 func requestID() (string, error) {
@@ -160,11 +167,15 @@ func (s Service) buildServer(recorder *capture.Recorder, retrySync chan struct{}
 	default:
 		return nil, nil
 	case "direct_report":
-		proxyHandler = proxy.Direct{Target: s.Target, Transport: transport, Recorder: recorder, Rules: s.Rules,
+		proxyHandler = proxy.Direct{Target: s.Target, Transport: transport, Recorder: recorder, Rules: s.Rules, ResolveHeaders: s.ResolveHeaders,
+			RequestCompression: s.RequestCompression, ResponseCompression: s.ResponseCompression, ReturnCompressed: s.ReturnCompressed, WebSocketCompression: s.WebSocketCompression,
 			NewID: requestID, OnError: s.OnError}
 	case "through_sseinspector":
-		proxyHandler = proxy.Through{Target: s.Target, Transport: transport, Rules: s.Rules, ClientToken: s.Sender.Token,
-			CompressRequests: s.CompressRequests, OnError: s.OnError}
+		direct := proxy.Direct{Target: s.Target, Transport: transport, Recorder: recorder, Rules: s.Rules,
+			ResolveHeaders: s.ResolveHeaders, WebSocketCompression: s.WebSocketCompression, SSEInspectorToken: s.Sender.Token, NewID: requestID, OnError: s.OnError}
+		proxyHandler = proxy.Through{Target: s.Target, Transport: transport, Rules: s.Rules, ResolveHeaders: s.ResolveHeaders, ClientToken: s.Sender.Token,
+			Direct: direct, CompressRequests: s.CompressRequests, RequestCompression: s.RequestCompression,
+			ResponseCompression: s.ResponseCompression, ReturnCompressed: s.ReturnCompressed, Recorder: recorder, NewID: requestID, OnError: s.OnError}
 	}
 	management := webui.Handler{
 		Config: s.ConfigPath, OnError: s.OnError,
@@ -173,6 +184,12 @@ func (s Service) buildServer(recorder *capture.Recorder, retrySync chan struct{}
 				return "", errors.New("加密接口未配置")
 			}
 			return s.SealHeader(ctx, index, position, name, plaintext)
+		},
+		SealHeaderStable: func(ctx context.Context, ruleID, headerID, name string, plaintext []byte) (string, error) {
+			if s.SealHeaderStable == nil {
+				return "", errors.New("加密接口未配置")
+			}
+			return s.SealHeaderStable(ctx, ruleID, headerID, name, plaintext)
 		},
 		Load: func(ctx context.Context) (webui.Snapshot, error) {
 			stats, err := s.Queue.Stats(ctx)

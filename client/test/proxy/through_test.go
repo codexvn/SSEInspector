@@ -1,21 +1,137 @@
 package proxy_test
 
 import (
+	"bufio"
 	"bytes"
 	"compress/gzip"
+	"compress/zlib"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 
+	"github.com/andybalholm/brotli"
 	"github.com/klauspost/compress/zstd"
 
 	"sseinspector/client/src/proxy"
 	"sseinspector/client/src/routing"
 )
+
+// WebSocket 升级与双向数据应透传，不能返回 501 或修改消息。
+func TestThroughWebSocketUpgradePassthrough(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+			t.Error("升级头缺失")
+			return
+		}
+		if r.Header.Get("Sec-WebSocket-Extensions") != "" {
+			t.Error("不应向上游协商 WebSocket 压缩")
+		}
+		conn, rw, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer conn.Close()
+		_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+		_ = rw.Flush()
+		data := make([]byte, 6)
+		if _, err := io.ReadFull(rw, data); err == nil {
+			_, _ = rw.Write(data)
+			_ = rw.Flush()
+		}
+	}))
+	defer upstream.Close()
+	target, _ := url.Parse(upstream.URL)
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.DisableCompression = true
+	defer transport.CloseIdleConnections()
+	server := httptest.NewServer(proxy.Through{Target: target, Transport: transport, ClientToken: "token", OnError: func(error) { t.Error("代理报告失败") }})
+	defer server.Close()
+	serverURL, _ := url.Parse(server.URL)
+	conn, err := net.Dial("tcp", serverURL.Host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_, _ = io.WriteString(conn, "GET /v1/responses HTTP/1.1\r\nHost: "+serverURL.Host+"\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Extensions: permessage-deflate\r\n\r\n")
+	reader := bufio.NewReader(conn)
+	response, err := http.ReadResponse(reader, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("升级失败: %d", response.StatusCode)
+	}
+	_, _ = conn.Write([]byte("abcdef"))
+	actual := make([]byte, 6)
+	if _, err := io.ReadFull(reader, actual); err != nil || string(actual) != "abcdef" {
+		t.Fatalf("双向流不一致: %q %v", actual, err)
+	}
+}
+
+// 分流上游只收到标准内容编码，内部同步令牌与传输标识不能泄露到目标服务。
+func TestThroughCompressesRoutedUpstream(t *testing.T) {
+	for _, algorithm := range []string{"gzip", "deflate", "br", "zstd"} {
+		t.Run(algorithm, func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Content-Encoding") != algorithm || r.Header.Get("X-SSEI-Client-Token") != "" || r.Header.Get("X-SSEI-Transport-Encoding") != "" {
+					t.Error("上游请求编码或内部传输头不正确")
+					return
+				}
+				var reader io.ReadCloser
+				var err error
+				switch algorithm {
+				case "gzip":
+					reader, err = gzip.NewReader(r.Body)
+				case "deflate":
+					reader, err = zlib.NewReader(r.Body)
+				case "br":
+					reader = io.NopCloser(brotli.NewReader(r.Body))
+				case "zstd":
+					var decoder *zstd.Decoder
+					decoder, err = zstd.NewReader(r.Body)
+					if err == nil {
+						reader = decoder.IOReadCloser()
+					}
+				}
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				defer reader.Close()
+				body, err := io.ReadAll(reader)
+				if err != nil || string(body) != `{"model":"chosen","content":"payload"}` {
+					t.Error("压缩正文无法还原")
+				}
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			defer upstream.Close()
+			target, _ := url.Parse(upstream.URL)
+			transport := http.DefaultTransport.(*http.Transport).Clone()
+			transport.DisableCompression = true
+			defer transport.CloseIdleConnections()
+			handler := proxy.Through{Target: target, Transport: transport, ClientToken: "client-token", OnError: func(error) { t.Error("代理报告失败") }, Rules: []routing.Rule{{Enabled: true, ModelPattern: "chosen", Target: upstream.URL, RequestCompression: algorithm}}}
+			server := httptest.NewServer(handler)
+			defer server.Close()
+			request, _ := http.NewRequest(http.MethodPost, server.URL+"/v1/messages", strings.NewReader(`{"model":"chosen","content":"payload"}`))
+			request.Header.Set("Content-Type", "application/json")
+			response, err := server.Client().Do(request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			response.Body.Close()
+			if response.StatusCode != http.StatusNoContent {
+				t.Fatalf("状态码错误: %d", response.StatusCode)
+			}
+		})
+	}
+}
 
 func TestThroughCompressesIdentityRequestBeforeSSEInspector(t *testing.T) {
 	seen := make(chan struct{}, 1)
@@ -74,6 +190,136 @@ func TestThroughCompressesIdentityRequestBeforeSSEInspector(t *testing.T) {
 		t.Fatal("客户端响应不一致")
 	}
 	<-seen
+}
+
+// 响应回填只替换协议模型字段，保留工具内容，并支持流式压缩响应。
+func TestThroughRestoresResponseModel(t *testing.T) {
+	for _, compressed := range []bool{false, true} {
+		t.Run(strconv.FormatBool(compressed), func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				var output io.Writer = w
+				var encoder *gzip.Writer
+				if compressed {
+					w.Header().Set("Content-Encoding", "gzip")
+					encoder = gzip.NewWriter(w)
+					output = encoder
+				}
+				_, _ = io.WriteString(output, "data: {\"model\":\"actual-version\",\"text\":\"actual\"}\n\ndata: {\"response\":{\"model\":\"actual\"}}\n\nevent: message\ndata: {\ndata: \"model\":\"actual\"}\n\ndata: [DONE]\n\n")
+				if encoder != nil {
+					_ = encoder.Close()
+				}
+			}))
+			defer upstream.Close()
+			target, _ := url.Parse(upstream.URL)
+			transport := http.DefaultTransport.(*http.Transport).Clone()
+			transport.DisableCompression = true
+			defer transport.CloseIdleConnections()
+			handler := proxy.Through{Target: target, Transport: transport, ClientToken: "token", OnError: func(error) { t.Error("代理报告失败") }, Rules: []routing.Rule{{Enabled: true, ModelPattern: "alias", ModelRewrite: "actual", RestoreResponseModel: true}}}
+			server := httptest.NewServer(handler)
+			defer server.Close()
+			request, _ := http.NewRequest(http.MethodPost, server.URL+"/v1/responses", strings.NewReader(`{"model":"alias"}`))
+			request.Header.Set("Content-Type", "application/json")
+			request.Header.Set("Accept-Encoding", "gzip")
+			response, err := server.Client().Do(request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer response.Body.Close()
+			var reader io.Reader = response.Body
+			if response.Header.Get("Content-Encoding") == "gzip" {
+				decoder, decodeErr := gzip.NewReader(response.Body)
+				if decodeErr != nil {
+					t.Fatal(decodeErr)
+				}
+				defer decoder.Close()
+				reader = decoder
+			}
+			body, err := io.ReadAll(reader)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := "data: {\"model\":\"alias\",\"text\":\"actual\"}\n\ndata: {\"response\":{\"model\":\"alias\"}}\n\nevent: message\ndata: {\ndata: \"model\":\"alias\"}\n\ndata: [DONE]\n\n"
+			if string(body) != want {
+				t.Fatalf("响应不一致: %s", body)
+			}
+		})
+	}
+}
+
+// 回填不能改写响应中的其他文本，并应尊重上游禁止转换的声明。
+func TestThroughRestoresJSONModelAndRespectsNoTransform(t *testing.T) {
+	for _, forbidden := range []bool{false, true} {
+		t.Run(strconv.FormatBool(forbidden), func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if forbidden {
+					w.Header().Set("Cache-Control", "no-transform")
+				}
+				_, _ = io.WriteString(w, `{"model":"actual","content":{"model":"actual"}}`)
+			}))
+			defer upstream.Close()
+			target, _ := url.Parse(upstream.URL)
+			transport := http.DefaultTransport.(*http.Transport).Clone()
+			transport.DisableCompression = true
+			defer transport.CloseIdleConnections()
+			handler := proxy.Through{Target: target, Transport: transport, ClientToken: "token", OnError: func(error) {}, Rules: []routing.Rule{{Enabled: true, ModelPattern: "alias", ModelRewrite: "actual", RestoreResponseModel: true}}}
+			server := httptest.NewServer(handler)
+			defer server.Close()
+			request, _ := http.NewRequest(http.MethodPost, server.URL+"/v1/messages", strings.NewReader(`{"model":"alias"}`))
+			request.Header.Set("Content-Type", "application/json")
+			response, err := server.Client().Do(request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer response.Body.Close()
+			body, err := io.ReadAll(response.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if forbidden {
+				if response.StatusCode != http.StatusBadGateway {
+					t.Fatalf("应拒绝转换: %d", response.StatusCode)
+				}
+			} else if string(body) != `{"model":"alias","content":{"model":"actual"}}` {
+				t.Fatalf("响应字段被错误修改: %s", body)
+			}
+		})
+	}
+}
+
+// Brotli 响应回填后仍保持客户端接收的 br 编码。
+func TestThroughRestoresBrotliResponse(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Encoding", "br")
+		encoder := brotli.NewWriter(w)
+		_, _ = io.WriteString(encoder, `{"model":"actual","content":"unchanged"}`)
+		_ = encoder.Close()
+	}))
+	defer upstream.Close()
+	target, _ := url.Parse(upstream.URL)
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.DisableCompression = true
+	defer transport.CloseIdleConnections()
+	handler := proxy.Through{Target: target, Transport: transport, ClientToken: "token", OnError: func(error) { t.Error("代理报告失败") }, Rules: []routing.Rule{{Enabled: true, ModelPattern: "alias", ModelRewrite: "actual", RestoreResponseModel: true}}}
+	server := httptest.NewServer(handler)
+	defer server.Close()
+	request, _ := http.NewRequest(http.MethodPost, server.URL+"/v1/messages", strings.NewReader(`{"model":"alias"}`))
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Accept-Encoding", "br")
+	response, err := server.Client().Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	if response.Header.Get("Content-Encoding") != "br" {
+		t.Fatal("响应编码发生变化")
+	}
+	body, err := io.ReadAll(brotli.NewReader(response.Body))
+	if err != nil || string(body) != `{"model":"alias","content":"unchanged"}` {
+		t.Fatalf("响应不一致: %s %v", body, err)
+	}
 }
 
 func TestThroughDoesNotDoubleCompressEncodedRequest(t *testing.T) {

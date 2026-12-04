@@ -4,12 +4,13 @@
  * 职责定位：主线程对 WS 连接只做原始字节 tee（与 HTTP 数据面的 body tee 对称），
  * 帧边界切分、掩码解除、分片重组全部在 Recorder Worker 内由本模块完成。
  *
- * 前提约束：升级请求进入代理时已剥离 sec-websocket-extensions 请求头
- * （permessage-deflate 是逐跳扩展，代理逐跳重协商在 RFC 7692 语义内合法），
- * 因此两个方向都不会出现压缩帧；RSV 位非零即视为协议错误。
+ * 允许协商 permessage-deflate 时，在 Worker 中按消息解压并维护滑动字典；
+ * 主线程仍只转发和采集原始帧。
  * 控制帧（ping/pong/close）仅做观察提取，字节层由 httpxy 管道原样透传，
  * 本模块不产生任何转发动作。
  */
+
+import { constants, inflateRawSync } from 'node:zlib';
 
 export const WS_OPCODE_CONTINUATION = 0x0;
 export const WS_OPCODE_TEXT = 0x1;
@@ -49,17 +50,18 @@ export interface WsFrameParser {
   push(bytes: Uint8Array): WsFrame[];
 }
 
-/** 单帧字节数上限：防御性护栏，正常 Responses 事件帧远小于该值 */
-const MAX_FRAME_BYTES = 256 * 1024 * 1024;
-
 export function createWebSocketFrameParser(options?: {
   onProtocolError?: (message: string) => void;
+  allowCompression?: boolean;
 }): WsFrameParser {
   const reportError = options?.onProtocolError ?? (() => {});
   let buffer = Buffer.alloc(0);
   // 分片重组状态：正在累积的未完成消息（opcode 为首帧 opcode，parts 为已到分片）
   let messageOpcode: number | null = null;
   let messageParts: Buffer[] = [];
+  let messageCompressed = false;
+  // DEFLATE 的历史窗口最多 32 KiB，每个方向维护各自的上下文。
+  let dictionary = Buffer.alloc(0);
 
   function push(bytes: Uint8Array): WsFrame[] {
     if (bytes.length > 0) {
@@ -96,8 +98,9 @@ export function createWebSocketFrameParser(options?: {
       if (buffer.length < offset + 8) return null;
       const big = buffer.readBigUInt64BE(offset);
       offset += 8;
-      if (big > BigInt(MAX_FRAME_BYTES)) {
-        reportError(`帧长度 ${big} 超过护栏上限，丢弃后续全部缓冲`);
+      // JavaScript 无法精确表示更大的长度，不能安全计算后续帧边界。
+      if (big > BigInt(Number.MAX_SAFE_INTEGER)) {
+        reportError('帧长度无法精确表示，丢弃后续全部缓冲');
         buffer = Buffer.alloc(0);
         resetFragmentation();
         return null;
@@ -115,13 +118,13 @@ export function createWebSocketFrameParser(options?: {
       // 客户端→服务端帧必带掩码；XOR 解除后即为明文载荷
       for (let i = 0; i < payload.length; i++) payload[i] ^= maskKey[i & 3];
     }
-    if (rsv !== 0) {
-      // 压缩扩展已在入口剥离，RSV 非零说明对端未遵守协商。
+    const compressed = (rsv & 0x40) !== 0;
+    if ((rsv & 0x30) !== 0 || (compressed && (!options?.allowCompression || opcode === WS_OPCODE_CONTINUATION || opcode >= 0x8))) {
       // 必须完整消费该帧（含载荷）后再丢弃，否则残留字节会使后续解析失步。
       reportError(`RSV 位非零（rsv=0x${rsv.toString(16)}），丢弃 1 帧`);
-      return { opcode, fin, masked, payload: Buffer.alloc(0), dropped: true };
+      return { opcode, fin, masked, payload: Buffer.alloc(0), dropped: true, compressed: false };
     }
-    return { opcode, fin, masked, payload, dropped: false };
+    return { opcode, fin, masked, payload, dropped: false, compressed };
   }
 
   /** 控制帧直接交付；数据帧处理分片重组，完整消息（fin）才对外交付 */
@@ -138,6 +141,10 @@ export function createWebSocketFrameParser(options?: {
       }
       if (frame.opcode === WS_OPCODE_CLOSE) {
         if (frame.payload.length === 0) return { opcode: WS_OPCODE_CLOSE };
+        if (frame.payload.length === 1) {
+          reportError('close 帧状态码不完整');
+          return null;
+        }
         const code = frame.payload.readUInt16BE(0);
         const reason = frame.payload.length > 2 ? frame.payload.subarray(2).toString('utf8') : undefined;
         return { opcode: WS_OPCODE_CLOSE, code, reason };
@@ -162,9 +169,10 @@ export function createWebSocketFrameParser(options?: {
       return null;
     }
     if (frame.fin) {
-      return { opcode: frame.opcode as WsDataFrame['opcode'], fin: true, payload: frame.payload };
+      return decodeMessage(frame.opcode as WsDataFrame['opcode'], frame.payload, frame.compressed);
     }
     messageOpcode = frame.opcode;
+    messageCompressed = frame.compressed;
     messageParts = [frame.payload];
     return null;
   }
@@ -172,13 +180,30 @@ export function createWebSocketFrameParser(options?: {
   function assembleMessage(): WsFrame | null {
     const opcode = messageOpcode as WsDataFrame['opcode'];
     const payload = messageParts.length === 1 ? messageParts[0] : Buffer.concat(messageParts);
+    const compressed = messageCompressed;
     resetFragmentation();
-    return { opcode, fin: true, payload };
+    return decodeMessage(opcode, payload, compressed);
+  }
+
+  function decodeMessage(opcode: WsDataFrame['opcode'], payload: Buffer, compressed: boolean): WsDataFrame | null {
+    if (!compressed) return { opcode, fin: true, payload };
+    try {
+      const decoded = inflateRawSync(Buffer.concat([payload, Buffer.from([0, 0, 255, 255])]), {
+        finishFlush: constants.Z_SYNC_FLUSH,
+        ...(dictionary.length ? { dictionary } : {}),
+      });
+      dictionary = Buffer.concat([dictionary, decoded]).subarray(-32768);
+      return { opcode, fin: true, payload: decoded };
+    } catch {
+      reportError('WebSocket 压缩消息解码失败');
+      return null;
+    }
   }
 
   function resetFragmentation(): void {
     messageOpcode = null;
     messageParts = [];
+    messageCompressed = false;
   }
 
   return { push };
@@ -190,4 +215,5 @@ interface ParsedFrame {
   masked: boolean;
   payload: Buffer;
   dropped: boolean;
+  compressed: boolean;
 }

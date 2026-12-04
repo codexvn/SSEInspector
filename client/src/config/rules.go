@@ -12,49 +12,65 @@ import (
 	"sseinspector/client/src/vault"
 )
 
-// RuntimeRules 把配置中的密文请求头解密为明文，供代理在转发时直接使用。
-// 主密钥只在启动阶段用于此处的解密，之后由调用方清除；返回的规则持有明文，不应被序列化或记录。
+// RuntimeRules 返回规则快照，保留密文直到代理命中规则并准备转发请求。
 func RuntimeRules(c Config, master []byte) ([]routing.Rule, error) {
-	if len(c.Rules) == 0 {
-		return nil, nil
-	}
-	// Secret 以 ID 绑定密钥代和字段，这里的 ID 由规则位置和头名称确定，
-	// 因此同一段密文不能被移动到另一个规则或另一个头名称下重放。
-	out := make([]routing.Rule, 0, len(c.Rules))
-	for index, rule := range c.Rules {
-		resolved := rule
-		if !rule.Enabled {
-			out = append(out, resolved)
-			continue
-		}
-		if len(rule.Headers) > 0 {
-			resolved.Headers = make([]routing.HeaderRule, len(rule.Headers))
-			copy(resolved.Headers, rule.Headers)
-			for position, header := range resolved.Headers {
-				if header.Secret == "" {
-					continue
+	_ = master
+	out := make([]routing.Rule, len(c.Rules))
+	copy(out, c.Rules)
+	for i := range out {
+		out[i].Headers = append([]routing.HeaderRule(nil), c.Rules[i].Headers...)
+		if out[i].UpstreamID != "" {
+			for _, upstream := range c.Upstreams {
+				if upstream.ID == out[i].UpstreamID {
+					out[i].Target = upstream.URL
+					out[i].ForceCompression = upstream.RequestCompression == "zstd"
+					out[i].RequestCompression = upstream.RequestCompression
+					out[i].ResponseCompression = append([]string(nil), upstream.ResponseCompression...)
+					out[i].ReturnCompressed = upstream.ReturnCompressed
+					out[i].WebSocketCompression = upstream.WebSocketCompression
+					break
 				}
-				id := SecretID(index, position, header.Name)
-				var secret vault.Secret
-				if err := json.Unmarshal([]byte(header.Secret), &secret); err != nil {
-					return nil, errors.New("请求头密文格式无效")
-				}
-				plaintext, err := vault.Open(master, c.Generation, id, secret)
-				if err != nil {
-					return nil, err
-				}
-				resolved.Headers[position] = routing.HeaderRule{Name: header.Name, Mode: header.Mode, Value: string(plaintext)}
-				clear(plaintext)
 			}
 		}
-		out = append(out, resolved)
 	}
 	return out, nil
+}
+
+// ResolveHeaders 只在已命中规则准备转发时解密其请求头值，并清理临时明文字节。
+func ResolveHeaders(generation string, master []byte, ruleIndex int, ruleID string, headers []routing.HeaderRule) ([]routing.HeaderRule, error) {
+	resolved := make([]routing.HeaderRule, len(headers))
+	copy(resolved, headers)
+	for position := range resolved {
+		header := &resolved[position]
+		if header.Secret == "" {
+			continue
+		}
+		var secret vault.Secret
+		if err := json.Unmarshal([]byte(header.Secret), &secret); err != nil {
+			return nil, errors.New("请求头密文格式无效")
+		}
+		id := SecretID(ruleIndex, position, header.Name)
+		if ruleID != "" && header.ID != "" {
+			id = SecretIDFor(ruleID, header.ID, header.Name)
+		}
+		plaintext, err := vault.Open(master, generation, id, secret)
+		if err != nil {
+			return nil, err
+		}
+		header.Value = string(plaintext)
+		clear(plaintext)
+	}
+	return resolved, nil
 }
 
 // SecretID 把凭据身份绑定到规则位置和头名称，防止密文被挪用到其他字段。
 func SecretID(index, position int, name string) string {
 	return "rule-header:" + strconv.Itoa(index) + ":" + strconv.Itoa(position) + ":" + http.CanonicalHeaderKey(name)
+}
+
+// SecretIDFor 为稳定标识创建密文绑定，规则排序和增删不会改变请求头密文的归属。
+func SecretIDFor(ruleID, headerID, name string) string {
+	return routing.SecretIDFor(ruleID, headerID, name)
 }
 
 // HeaderSealer 持有请求头密封所需的密钥代、主密钥和 nonce 队列；主密钥生命周期由调用方管理。
@@ -73,6 +89,16 @@ func NewHeaderSealer(generation string, master []byte, q *queue.Queue) HeaderSea
 // 调用方负责从请求中读取明文，并在调用后清除明文；nonce 在加密前已持久化到队列。
 func (s HeaderSealer) SealHeader(ctx context.Context, index, position int, name string, plaintext []byte) (string, error) {
 	secret, err := vault.Seal(ctx, s.master, s.generation, SecretID(index, position, name), plaintext, s.queue)
+	return encodeSecret(secret, err)
+}
+
+// SealHeaderFor 使用规则与请求头的稳定标识加密凭据，使配置排序变化不影响密文解封。
+func (s HeaderSealer) SealHeaderFor(ctx context.Context, ruleID, headerID, name string, plaintext []byte) (string, error) {
+	secret, err := vault.Seal(ctx, s.master, s.generation, SecretIDFor(ruleID, headerID, name), plaintext, s.queue)
+	return encodeSecret(secret, err)
+}
+
+func encodeSecret(secret vault.Secret, err error) (string, error) {
 	if err != nil {
 		return "", err
 	}

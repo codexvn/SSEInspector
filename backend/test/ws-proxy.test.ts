@@ -5,7 +5,7 @@
  * 真实 httpxy 数据面。mock 上游为裸 http.Server 的 'upgrade' 处理器
  * （手写 101 回写 + 帧解析器读客户端帧 + 按脚本写未掩码信封帧）；
  * 客户端用 http.request 的 upgrade 事件手工对话（帧构造见 ws-helpers），
- * 以便精确携带 sec-websocket-extensions 头验证剥离行为。
+ * 以便精确携带 sec-websocket-extensions 头验证协商透传。
  *
  * 场景顺序说明：轻场景（开发模式让位、生产模式销毁、h2c 拒绝桥接）放在
  * 进程状态干净的最前面执行；完整桥接场景放在最后，收尾立即清理并显式退出——
@@ -19,6 +19,7 @@ import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { constants, deflateRawSync } from 'node:zlib';
 import type { IncomingHttpHeaders } from 'node:http';
 import type { CaptureMetadata } from '../src/recorder/protocol';
 import { createWebSocketFrameParser, WS_OPCODE_TEXT } from '../src/recorder/ws-frames';
@@ -37,6 +38,15 @@ const observation: WsObservation = { opens: [], chunks: [], closes: [] };
 
 /** 场景 E：h2c 拒绝桥接后经普通 request 管线收到的请求 */
 const httpEvents: Array<{ method?: string; url?: string; upgradeHeader?: string; body: string }> = [];
+
+function compressedJsonFrame(value: unknown, mask: boolean): Buffer {
+  const payload = deflateRawSync(Buffer.from(JSON.stringify(value)), {
+    flush: constants.Z_SYNC_FLUSH, finishFlush: constants.Z_SYNC_FLUSH,
+  }).subarray(0, -4);
+  const frame = buildFrame(OP_TEXT, payload, { mask });
+  frame[0] |= 0x40;
+  return frame;
+}
 
 const recorderMock = {
   beginWsCapture: (metadata: CaptureMetadata) => observation.opens.push(metadata),
@@ -103,7 +113,7 @@ function dial(port: number, requestPath: string, extraHeaders: Record<string, st
         messages: [],
         send: payload => socket.write(payload),
       };
-      const parser = createWebSocketFrameParser();
+      const parser = createWebSocketFrameParser({ allowCompression: true });
       socket.on('data', chunk => {
         for (const frame of parser.push(chunk)) {
           if (frame.opcode === WS_OPCODE_TEXT) {
@@ -141,7 +151,7 @@ function concatDir(dir: 'request' | 'response'): Buffer {
 
 /** 把一个方向的 tee 字节解析回文本帧 JSON（验证录制的是完整可解析的原始字节流） */
 function parseTextEvents(bytes: Buffer): unknown[] {
-  const parser = createWebSocketFrameParser();
+  const parser = createWebSocketFrameParser({ allowCompression: true });
   return parser
     .push(bytes)
     .filter(frame => frame.opcode === WS_OPCODE_TEXT)
@@ -157,27 +167,31 @@ async function main(): Promise<void> {
   upstream.on('upgrade', (req, socket) => {
     upstreamHeaders = req.headers;
     upstreamUrlSeen = req.url ?? '';
+    const compressed = (req.headers['sec-websocket-extensions'] ?? '').includes('permessage-deflate');
     socket.write(
       'HTTP/1.1 101 Switching Protocols\r\n'
       + 'Upgrade: websocket\r\nConnection: Upgrade\r\n'
-      + `Sec-WebSocket-Accept: ${String(req.headers['sec-websocket-key'] ?? '')}\r\n\r\n`,
+      + `Sec-WebSocket-Accept: ${String(req.headers['sec-websocket-key'] ?? '')}\r\n`
+      + (compressed ? 'Sec-WebSocket-Extensions: permessage-deflate; server_no_context_takeover; client_no_context_takeover\r\n' : '') + '\r\n',
     );
-    const parser = createWebSocketFrameParser();
+    const parser = createWebSocketFrameParser({ allowCompression: compressed });
     socket.on('data', chunk => {
       for (const frame of parser.push(chunk)) {
         if (frame.opcode !== WS_OPCODE_TEXT) continue;
         const event = JSON.parse(frame.payload.toString('utf8')) as { type: string; stream_id?: string };
         if (event.type === 'response.create') {
-          socket.write(serverJsonFrame({
+          const created = {
             type: 'message',
             stream_id: event.stream_id,
             message: { type: 'response.created', response: { id: 'resp_ws_1' } },
-          }));
-          socket.write(serverJsonFrame({
+          };
+          const completed = {
             type: 'message',
             stream_id: event.stream_id,
             message: { type: 'response.completed', response: { id: 'resp_ws_1', usage: { total_tokens: 3 } } },
-          }));
+          };
+          socket.write(compressed ? compressedJsonFrame(created, false) : serverJsonFrame(created));
+          socket.write(compressed ? compressedJsonFrame(completed, false) : serverJsonFrame(completed));
         }
       }
     });
@@ -335,7 +349,7 @@ async function main(): Promise<void> {
     'sec-websocket-extensions': 'permessage-deflate; client_max_window_bits',
     cookie: 'first=1; X-Inspector-Session-3001=secret; second=2',
   });
-  client.send(clientJsonFrame({ type: 'response.create', stream_id: 't1', model: 'gpt-test' }));
+  client.send(compressedJsonFrame({ type: 'response.create', stream_id: 't1', model: 'gpt-test' }, true));
 
   const messages = await waitFor(() => (client.messages.length >= 2 ? client.messages : undefined));
   assert.deepEqual(messages, [
@@ -343,16 +357,17 @@ async function main(): Promise<void> {
     { type: 'message', stream_id: 't1', message: { type: 'response.completed', response: { id: 'resp_ws_1', usage: { total_tokens: 3 } } } },
   ]);
 
-  // 上游看到的请求：路径含查询串、鉴权头透传、压缩扩展已被剥离
+  // 上游看到的请求：路径含查询串、鉴权头及压缩协商透传。
   assert.ok(upstreamHeaders);
   assert.equal(upstreamUrlSeen, '/v1/responses?x=1');
   assert.equal(upstreamHeaders.authorization, 'Bearer test-token');
   assert.equal(upstreamHeaders.cookie, 'first=1; second=2');
-  assert.ok(!('sec-websocket-extensions' in upstreamHeaders));
+  assert.equal(upstreamHeaders['sec-websocket-extensions'], 'permessage-deflate; client_max_window_bits');
 
   // 录制：连接级 ws_open 元数据正确（按路径排除场景 F 的分流连接）
   assert.equal(observation.opens.filter(open => open.path === '/v1/responses').length, 1);
   const open = observation.opens.find(o => o.path === '/v1/responses')!;
+  assert.equal(open.wsCompressionOffered, true);
   assert.equal(open.requestHeaders.cookie, 'first=1; second=2');
   assert.equal(open.method, 'WS');
   assert.equal(open.path, '/v1/responses');

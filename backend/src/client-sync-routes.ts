@@ -63,17 +63,22 @@ export function installClientSyncRoutes(
   proxyApp.use((req, res, next) => {
     const tokenCount = headerCount(req, 'x-ssei-client-token');
     const transportCount = headerCount(req, 'x-ssei-transport-encoding');
-    if (tokenCount === 0 && transportCount === 0) {
+    const requestIdCount = headerCount(req, 'x-ssei-client-request-id');
+    if (tokenCount === 0 && transportCount === 0 && requestIdCount === 0) {
       next();
       return;
     }
     const token = tokenCount === 1 ? req.headers['x-ssei-client-token'] as string | undefined : undefined;
     const transport = transportCount === 1 ? req.headers['x-ssei-transport-encoding'] as string | undefined : undefined;
-    if (tokenCount !== 1 || !token || !registry.authenticateToken(token) || transportCount > 1 ||
-        (transportCount === 1 && transport !== 'zstd')) {
+    const clientId = token ? registry.authenticateToken(token) : null;
+    const requestId = requestIdCount === 1 ? req.headers['x-ssei-client-request-id'] as string | undefined : undefined;
+    if (tokenCount !== 1 || !clientId || transportCount > 1 || requestIdCount > 1 ||
+        (requestIdCount === 1 && !/^[a-f0-9]{32}$/.test(requestId ?? '')) ||
+        (transportCount === 1 && !['gzip', 'deflate', 'br', 'zstd'].includes(transport ?? ''))) {
       res.status(400).json({ error: '客户端代理认证或编码无效' });
       return;
     }
+    res.locals.sseiClientId = clientId;
     next();
   });
 

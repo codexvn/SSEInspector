@@ -7,6 +7,7 @@
  * 坏 JSON 帧与迟到信封的防御性跳过、response.steer 不记录、分片 create 重组。
  */
 import assert from 'node:assert/strict';
+import { constants, deflateRawSync } from 'node:zlib';
 import { createWsConnectionCapture } from '../src/recorder/ws-capture';
 import type { CaptureMetadata, MainToRecorderMessage } from '../src/recorder/protocol';
 import { buildFrame, clientJsonFrame, serverJsonFrame, OP_TEXT } from './ws-helpers';
@@ -254,6 +255,22 @@ function testUnknownServerFrameWarns(): void {
   assert.ok(h.warnings.some(text => text.includes('未知 WS 服务端帧类型')));
 }
 
+function testCompressedTurn(): void {
+  const h = createHarness(testMetadata({ wsCompressionOffered: true }));
+  const frame = (event: unknown, mask: boolean): Buffer => {
+    const compressed = deflateRawSync(Buffer.from(JSON.stringify(event)), {
+      flush: constants.Z_SYNC_FLUSH, finishFlush: constants.Z_SYNC_FLUSH,
+    }).subarray(0, -4);
+    const result = buildFrame(OP_TEXT, compressed, { mask });
+    result[0] |= 0x40;
+    return result;
+  };
+  h.feed('request', frame({ type: 'response.create', model: 'gpt-test' }, true));
+  h.feed('response', frame({ type: 'response.completed', response: { model: 'gpt-test' } }, false));
+  assert.deepEqual(signature(h.dispatched), ['start', 'request_chunk', 'request_end', 'response_start', 'response_chunk', 'complete']);
+  assert.equal(h.warnings.length, 0);
+}
+
 function main(): void {
   testFullTurnLifecycle();
   testImplicitDefaultLane();
@@ -266,6 +283,7 @@ function main(): void {
   testNativeResponsesEvents();
   testEnvelopeLaneLearning();
   testUnknownServerFrameWarns();
+  testCompressedTurn();
   console.log('ws-capture tests passed');
 }
 

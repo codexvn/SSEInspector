@@ -3,7 +3,6 @@ import crypto from 'crypto';
 import type { IncomingHttpHeaders, IncomingMessage, ServerResponse } from 'http';
 import type { ProxyServer } from 'httpxy' with { 'resolution-mode': 'import' };
 import { Duplex, Readable, Transform } from 'stream';
-import { createZstdDecompress } from 'node:zlib';
 import { pipeline } from 'node:stream';
 import { EndpointDefinition } from './endpoints';
 import { formatErrorChain, getLogger, serializeError } from './logger';
@@ -65,7 +64,11 @@ export async function initializeProxy(): Promise<void> {
 async function forward(req: Request, res: Response, endpointDefinition?: EndpointDefinition): Promise<void> {
   removeWebSessionCookie(req);
   const label = endpointDefinition ? 'proxy' : 'passthrough';
-  const id = crypto.randomUUID();
+  const clientRequestId = firstHeader(req.headers['x-ssei-client-request-id']);
+  delete req.headers['x-ssei-client-request-id'];
+  // 仅认证客户端可以指定关联标识；客户端身份前缀防止不同客户端互相覆盖。
+  const id = typeof res.locals.sseiClientId === 'string' && clientRequestId
+    ? `client:${res.locals.sseiClientId}:${clientRequestId}` : crypto.randomUUID();
   // 分流解析：规则命中或默认上游二选一；两者皆无时明确拒绝（请求未离开本机，
   // 不产生录制记录），由调用语义保证客户端拿到可理解的错误而不是超时
   const resolved = resolveUpstream(req.path);
@@ -80,17 +83,17 @@ async function forward(req: Request, res: Response, endpointDefinition?: Endpoin
   const transportToken = firstHeader(req.headers['x-ssei-client-token']);
   delete req.headers['x-ssei-transport-encoding'];
   delete req.headers['x-ssei-client-token'];
-  if (transportEncoding !== undefined && (!transportToken || transportEncoding !== 'zstd')) {
+  if (transportEncoding !== undefined && (!transportToken || !['gzip', 'deflate', 'br', 'zstd'].includes(transportEncoding))) {
     // 中间件已经认证令牌；此处再次校验组合，避免单独伪造传输编码进入解析路径。
     res.status(400).json({ error: '客户端传输编码无效' });
     return;
   }
-  const transportRequest = transportEncoding === 'zstd';
-  if (transportRequest && firstHeader(req.headers['content-encoding'])?.trim().toLowerCase() !== 'zstd') {
+  const transportRequest = transportEncoding !== undefined;
+  if (transportRequest && firstHeader(req.headers['content-encoding'])?.trim().toLowerCase() !== transportEncoding) {
     res.status(400).json({ error: '客户端传输编码与请求头不一致' });
     return;
   }
-  // 外层 zstd 只减少客户端到 S 的流量，记录和上游看到的是调用方原始正文。
+  // 外层传输编码只减少客户端到服务端的流量，记录和上游看到的是调用方原始正文。
   const requestEncoding = transportRequest ? undefined : firstHeader(req.headers['content-encoding'])?.trim().toLowerCase();
   if (transportRequest) {
     delete req.headers['content-encoding'];
@@ -177,9 +180,13 @@ async function forward(req: Request, res: Response, endpointDefinition?: Endpoin
   const requestTap = createRequestCaptureTap(id, context);
   context.requestTap = requestTap;
   let requestSource: Readable = req;
-  let transportDecoder: Transform | undefined;
+  let transportDecoder: Duplex | undefined;
   if (transportRequest) {
-    transportDecoder = createZstdDecompress();
+    transportDecoder = createContentDecoder(transportEncoding);
+    if (!transportDecoder) {
+      res.status(400).json({ error: '客户端传输编码无效' });
+      return;
+    }
     transportDecoder.once('error', error => {
       finalizeFailure(context, error, 'client_transport_error');
       if (!res.headersSent) res.status(400).json({ error: '客户端请求压缩数据无效' });

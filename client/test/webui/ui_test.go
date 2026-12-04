@@ -44,9 +44,19 @@ func putJSON(t *testing.T, url string, body any) (*http.Response, string) {
 	return response, string(payload)
 }
 
+// 加密接口按配置中的现有请求头绑定密文，测试使用独立配置文件。
+func headerConfig(t *testing.T, contents string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(path, []byte(contents), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
 // 加密接口把明文交给注入的密封函数并返回密文；未配置时拒绝服务，响应不回显明文。
 func TestHandlerSealsHeader(t *testing.T) {
-	handler := newHandler(t, "")
+	handler := newHandler(t, headerConfig(t, `{"rules":[{}, {"headers":[{}, {}, {"name":"Authorization"}]}]}`))
 	handler.SealHeader = func(_ context.Context, index, position int, name string, plaintext []byte) (string, error) {
 		if index != 1 || position != 2 || name != "Authorization" || string(plaintext) != "secret-value" {
 			t.Errorf("密封函数收到错误参数: %d %d %s %q", index, position, name, plaintext)
@@ -107,7 +117,7 @@ func TestHandlerSealRejectsTrailingJSON(t *testing.T) {
 // 密文生成失败会留下不含明文或底层错误信息的诊断记录。
 func TestHandlerSealFailureReportsSafeError(t *testing.T) {
 	var logged string
-	handler := newHandler(t, "")
+	handler := newHandler(t, headerConfig(t, `{"rules":[{"headers":[{"name":"Authorization"}]}]}`))
 	handler.SealHeader = func(context.Context, int, int, string, []byte) (string, error) {
 		return "", errors.New("sensitive-value")
 	}
@@ -153,8 +163,8 @@ func TestHandlerServesStatusAndRetry(t *testing.T) {
 	}
 	body, err := io.ReadAll(page.Body)
 	page.Body.Close()
-	if err != nil || !strings.Contains(string(body), "代理控制台") ||
-		!strings.Contains(string(body), "直连目标服务") || !strings.Contains(string(body), "经 SSEInspector 转发") ||
+	if err != nil || !strings.Contains(string(body), "SSEInspector 客户端") ||
+		!strings.Contains(string(body), "上游服务") || !strings.Contains(string(body), "模型路由") ||
 		strings.Contains(string(body), "内网直连上报") || strings.Contains(string(body), "经 SSEInspector 中转") || strings.Contains(string(body), "token") {
 		t.Fatal("管理页面内容无效")
 	}
@@ -208,7 +218,11 @@ func TestHandlerUpdatesEditableConfigOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	edit["target"] = "http://127.0.0.1:9999"
-	edit["sync_url"] = "http://127.0.0.1:3000"
+	if response, _ := putJSON(t, server.URL+"/api/config", edit); response.StatusCode != http.StatusBadRequest {
+		t.Fatal("配置文件专属字段不应由页面修改")
+	}
+	delete(edit, "target")
+	edit["listen"] = "127.0.0.1:9999"
 	if response, payload := putJSON(t, server.URL+"/api/config", edit); response.StatusCode != http.StatusNoContent {
 		t.Fatalf("更新配置失败: %d %s", response.StatusCode, payload)
 	}
@@ -216,8 +230,9 @@ func TestHandlerUpdatesEditableConfigOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(saved), `"target": "http://127.0.0.1:9999"`) ||
-		!strings.Contains(string(saved), `"sync_url": "http://127.0.0.1:3000"`) ||
+	if !strings.Contains(string(saved), `"target": "http://localhost:8080"`) ||
+		!strings.Contains(string(saved), `"sync_url": "https://localhost:8443"`) ||
+		!strings.Contains(string(saved), `"listen": "127.0.0.1:9999"`) ||
 		!strings.Contains(string(saved), "keep-generation") || !strings.Contains(string(saved), "sync-token") {
 		t.Fatalf("更新丢失了密钥或凭据字段: %s", saved)
 	}
@@ -225,7 +240,6 @@ func TestHandlerUpdatesEditableConfigOnly(t *testing.T) {
 	if response, _ := putJSON(t, server.URL+"/api/config", edit); response.StatusCode != http.StatusBadRequest {
 		t.Fatal("未知字段应被拒绝")
 	}
-	edit["target"] = "http://0.0.0.0:1"
 	delete(edit, "unexpected")
 	edit["listen"] = "0.0.0.0:1234"
 	if response, _ := putJSON(t, server.URL+"/api/config", edit); response.StatusCode != http.StatusBadRequest {

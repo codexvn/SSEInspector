@@ -443,7 +443,8 @@ async function start() {
     if (socket.writable) socket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
   });
 
-  activeServer.on('upgrade', createUpgradeHandler({ isDev: false, server: activeServer }));
+  activeServer.on('upgrade', createUpgradeHandler({ isDev: false, server: activeServer,
+    authenticateClient: token => clientSyncRegistry.authenticateToken(token) }));
 }
 
 async function shutdown(signal: string): Promise<void> {

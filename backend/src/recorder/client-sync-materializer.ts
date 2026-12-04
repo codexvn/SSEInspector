@@ -148,10 +148,18 @@ async function buildRecord(db: DataSource, identity: Identity): Promise<{ record
     : /^[a-z0-9_-]*$/.test(encoding) ? decompressBuffer(responseBytes, encoding)
       : { ok: false as const, error: '响应编码无效' };
   const responseText = decoded.ok ? decoded.buffer.toString('utf8') : '';
-  const streaming = (responseHeaders['content-type'] ?? '').toLowerCase().includes('text/event-stream');
+  const websocket = initial.protocol === 'websocket';
+  const streaming = websocket || (responseHeaders['content-type'] ?? '').toLowerCase().includes('text/event-stream');
   let content: MergedContent | null = null;
   try {
-    if (streaming && endpoint) content = mergeChunks(parseSSE(responseText), endpoint.endpoint);
+    if (streaming && endpoint) {
+      // WebSocket 上报保留原始 JSON 消息；只在合并展示时转为 SSE 数据行。
+      const text = websocket ? responseText.split('\n').filter(Boolean).map(line => {
+        const frame = JSON.parse(line) as { type?: string; message?: unknown };
+        return `data: ${JSON.stringify(frame.type === 'message' && frame.message ? frame.message : frame)}\n\n`;
+      }).join('') : responseText;
+      content = mergeChunks(parseSSE(text), endpoint.endpoint);
+    }
     else if (!streaming && responseText) content = JSON.parse(responseText) as MergedContent;
   } catch {
     logger.warn({ clientId: identity.client_id }, 'client sync response parsing failed');
@@ -198,6 +206,28 @@ export async function materializeNextClientSyncRequest(db: DataSource): Promise<
   if (!identity) return false;
   const keys = [identity.client_id, identity.epoch, identity.request_id];
   try {
+    const summary: Event[] = await db.query(`SELECT sequence, kind, metadata FROM client_sync_events
+      WHERE client_id = ? AND epoch = ? AND request_id = ? ORDER BY sequence`, keys);
+    const initial = summary[0] && parseMetadata(summary[0].metadata);
+    if (initial?.mode === 'through_sseinspector') {
+      const recovered = summary.length === 3 && summary[1].kind === 'capture.incomplete';
+      // HTTP 使用单个请求标识；WebSocket 以连接标识和该连接内的轮次关联。
+      if (!/^[a-f0-9]{32}(?::[1-9][0-9]*)?$/.test(identity.request_id) || (summary.length !== 2 && !recovered) ||
+          summary[0].sequence !== 0 || summary[0].kind !== 'request.started' ||
+          summary.some((event, index) => event.sequence !== index) || summary.at(-1)?.kind !== 'metrics.completed') {
+        throw new InvalidSyncEvent('客户端链路指标事件无效');
+      }
+      const metrics = parseMetadata(summary.at(-1)!.metadata);
+      if (milliseconds(metrics.total_ns) === undefined) throw new InvalidSyncEvent('客户端链路耗时无效');
+      const recordId = `client:${identity.client_id}:${identity.request_id}`;
+      await db.transaction(async manager => {
+        if (!recovered) await manager.query('INSERT OR REPLACE INTO client_sync_linked_metrics (record_id, metrics) VALUES (?, ?)', [recordId, JSON.stringify(metrics)]);
+        await manager.query(`INSERT INTO client_sync_materializations (client_id, epoch, request_id, record_id, state)
+          VALUES (?, ?, ?, ?, 'completed') ON CONFLICT (client_id, epoch, request_id)
+          DO UPDATE SET record_id = excluded.record_id, state = excluded.state, error = NULL`, [...keys, recordId]);
+      });
+      return true;
+    }
     const { record, entries, updates } = await buildRecord(db, identity);
     await db.transaction(async manager => {
       await insertClientSyncRecord(manager, record, entries.map(entry => ({

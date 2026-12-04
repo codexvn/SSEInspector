@@ -29,20 +29,35 @@ func DefaultDirectory() (string, error) {
 
 // Config 描述本机代理的启动参数，不包含明文凭据。
 type Config struct {
-	Version            int            `json:"version"`
-	Mode               string         `json:"mode"`
-	Listen             string         `json:"listen"`
-	Target             string         `json:"target"`
-	RequestCompression string         `json:"request_compression"`
-	SyncURL            string         `json:"sync_url"`
-	GPGPath            string         `json:"gpg_path"`
-	GPGHome            string         `json:"gpg_home"`
-	Fingerprint        string         `json:"fingerprint"`
-	MasterFile         string         `json:"master_file"`
-	QueueFile          string         `json:"queue_file"`
-	Generation         string         `json:"generation"`
-	SyncToken          vault.Secret   `json:"sync_token"`
-	Rules              []routing.Rule `json:"rules"`
+	Version              int            `json:"version"`
+	Mode                 string         `json:"mode"`
+	Listen               string         `json:"listen"`
+	Target               string         `json:"target"`
+	RequestCompression   string         `json:"request_compression"`
+	ResponseCompression  []string       `json:"response_compression,omitempty"`
+	ReturnCompressed     bool           `json:"return_compressed,omitempty"`
+	WebSocketCompression bool           `json:"websocket_compression,omitempty"`
+	SyncURL              string         `json:"sync_url"`
+	GPGPath              string         `json:"gpg_path"`
+	GPGHome              string         `json:"gpg_home"`
+	Fingerprint          string         `json:"fingerprint"`
+	MasterFile           string         `json:"master_file"`
+	QueueFile            string         `json:"queue_file"`
+	Generation           string         `json:"generation"`
+	SyncToken            vault.Secret   `json:"sync_token"`
+	Upstreams            []Upstream     `json:"upstreams,omitempty"`
+	Rules                []routing.Rule `json:"rules"`
+}
+
+// Upstream 是可由多条模型规则共同引用的目标服务。
+type Upstream struct {
+	ID                   string   `json:"id"`
+	Name                 string   `json:"name"`
+	URL                  string   `json:"url"`
+	RequestCompression   string   `json:"request_compression,omitempty"`
+	ResponseCompression  []string `json:"response_compression,omitempty"`
+	ReturnCompressed     bool     `json:"return_compressed,omitempty"`
+	WebSocketCompression bool     `json:"websocket_compression,omitempty"`
 }
 
 // Validate 在启动网络服务前拒绝开放监听、无效目标和未绑定的凭据。
@@ -74,8 +89,32 @@ func (c Config) Validate() error {
 	if compression == "" {
 		compression = "zstd"
 	}
-	if mode == "through_sseinspector" && compression != "zstd" && compression != "identity" {
+	if compression != "zstd" && compression != "identity" && compression != "gzip" && compression != "deflate" && compression != "br" {
 		return errors.New("客户端请求压缩设置无效")
+	}
+	for _, algorithm := range c.ResponseCompression {
+		if algorithm != "gzip" && algorithm != "deflate" && algorithm != "br" && algorithm != "zstd" {
+			return errors.New("默认上游响应编码无效")
+		}
+	}
+	upstreams := make(map[string]Upstream, len(c.Upstreams))
+	for _, upstream := range c.Upstreams {
+		if upstream.ID == "" || upstream.Name == "" || upstreams[upstream.ID].ID != "" {
+			return errors.New("上游标识或名称无效")
+		}
+		u, err := url.Parse(upstream.URL)
+		if err != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Scheme != "http" && u.Scheme != "https") {
+			return errors.New("上游地址无效")
+		}
+		if upstream.RequestCompression != "" && upstream.RequestCompression != "identity" && upstream.RequestCompression != "gzip" && upstream.RequestCompression != "deflate" && upstream.RequestCompression != "br" && upstream.RequestCompression != "zstd" {
+			return errors.New("上游请求压缩方式无效")
+		}
+		for _, algorithm := range upstream.ResponseCompression {
+			if algorithm != "gzip" && algorithm != "deflate" && algorithm != "br" && algorithm != "zstd" {
+				return errors.New("上游响应编码无效")
+			}
+		}
+		upstreams[upstream.ID] = upstream
 	}
 	for ruleIndex, rule := range c.Rules {
 		if !rule.Enabled {
@@ -83,6 +122,9 @@ func (c Config) Validate() error {
 		}
 		if err := rule.Validate(); err != nil {
 			return err
+		}
+		if rule.UpstreamID != "" && upstreams[rule.UpstreamID].ID == "" {
+			return errors.New("模型规则引用的上游不存在")
 		}
 		if rule.Target != "" {
 			u, err := url.Parse(rule.Target)
@@ -98,7 +140,11 @@ func (c Config) Validate() error {
 					secret.Generation != c.Generation || secret.ID == "" || len(secret.Nonce) != 12 || len(secret.Ciphertext) < 16 {
 					return errors.New("请求头密文与当前密钥代不匹配")
 				}
-				if secret.ID != SecretID(ruleIndex, headerIndex, header.Name) {
+				secretID := SecretID(ruleIndex, headerIndex, header.Name)
+				if rule.ID != "" && header.ID != "" {
+					secretID = routing.SecretIDFor(rule.ID, header.ID, header.Name)
+				}
+				if secret.ID != secretID {
 					return errors.New("请求头密文绑定的位置或名称已变化，请重新加密")
 				}
 			}

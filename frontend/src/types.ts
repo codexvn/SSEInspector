@@ -124,6 +124,8 @@ export interface RecordedRequest {
   connectMs?: number
   tlsMs?: number
   connectionReused?: boolean
+  /** 客户端至 SSEInspector 这一段的单调时钟指标。 */
+  clientTiming?: { totalMs: number; dnsMs?: number; connectMs?: number; tlsMs?: number; requestSentMs?: number; firstByteMs?: number; requestBytes?: number; responseBytes?: number; connectionReused?: boolean }
   /** 网络层累计字节（线上原始字节，压缩体按实际传输计） */
   requestBytes?: number
   responseBytes?: number
@@ -187,6 +189,7 @@ export interface CompressionOptions {
   request: CompressionAlgorithm | null
   response: CompressionAlgorithm[]
   returnCompressed: boolean
+  websocket?: boolean
 }
 
 export interface UpstreamRoute {

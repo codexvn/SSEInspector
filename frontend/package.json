@@ -5,7 +5,8 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "vue-tsc -b && vite build",
+    "build": "vue-tsc -b && vite build && npm run build:client-compression",
+    "build:client-compression": "vite build --config vite.client.config.ts",
     "preview": "vite preview"
   },
   "dependencies": {

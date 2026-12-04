@@ -8,29 +8,29 @@ SSEInspector 是 OpenAI / Anthropic API 的透明代理检查器：客户端把�
 
 `client/` 是独立的 Go 模块，源码放在 `client/src/`，黑盒测试放在 `client/test/`。`client/src/main.go` 加密配置并启动本机代理、后台同步与管理页面；`init` 命令使用已有 GPG 密钥创建配置、主密钥文件和队列，从标准输入读取同步令牌。队列以 `libsqlite3` 构建标签链接 SQLCipher，打开队列前验证加密能力，拒绝以普通 SQLite 创建明文队列。
 
-客户端有两个运行模式。`direct_report` 模式由本地代理访问目标服务，并在旁路录制请求、响应与指标，再通过后台任务同步记录；`through_sseinspector` 模式把请求发往 SSEInspector 代理端口，由服务端继续访问模型目标，本地负责压缩与转发。两种模式共用同一份加密配置、模型规则与同步令牌，通过 `mode` 字段切换；`request_compression` 在中转模式下取 `zstd` 或 `identity`，前者压缩未压缩的请求正文，已压缩的请求保持原样。
+客户端有两个运行模式。`direct_report` 模式由本地代理访问目标服务，并在旁路录制请求、响应与指标，再通过后台任务同步记录；`through_sseinspector` 模式把请求发往 SSEInspector 代理端口，由服务端继续访问模型目标，本地负责压缩与转发。两种模式共用同一份加密配置、模型规则与同步令牌，通过 `mode` 字段切换；`request_compression` 在中转模式下取 `zstd` 或 `identity`，前者压缩未压缩的 HTTP 请求正文，已压缩的请求保持原样。
 
 ### 模型规则与凭据
 
-配置的 `rules` 数组按顺序匹配请求正文中的顶层 `model` 字段，第一条启用且匹配的规则生效，未命中时沿用默认上游、原始模型名和原始请求头。每条规则包含 `enabled`、`model_pattern`（`*` 匹配包括斜线在内的任意字符）、可选的 `target`（规则专属上游地址）、可选的 `model_rewrite`（发给上游的模型名）和可选的 `headers`。两种运行模式使用同一套规则，直连模式同样能按模型切换上游和改写模型名。
+配置的 `rules` 数组按顺序匹配请求正文中的顶层 `model` 字段，第一条启用且匹配的规则生效，未命中时沿用默认上游、原始模型名和原始请求头。每条规则必填 `enabled` 与 `model_pattern`（`*` 匹配包括斜线在内的任意字符），其余字段可选：`target` 是规则专属上游地址，`target_alias` 是页面显示用的目标名称，`model_rewrite` 是上游模型名，`rewrite_model` 控制是否把别名写入请求正文，`force_compression` 控制中转模式是否强制压缩未压缩的 HTTP 请求，`headers` 存放请求头规则。两种运行模式使用同一套规则，直连模式同样能按模型切换上游和改写模型名。HTTP 请求在转发前读取正文中的模型名；Responses WebSocket 连接按每一轮 `response.create` 消息中的模型名选路，同一连接上不同模型的轮次分别发往各自上游，响应中的模型名按同一规则回填。
 
-`headers` 中的每项包含 `name`、`mode` 和值。`mode` 取 `set`、`set_if_missing` 或 `remove`；`Connection`、`Content-Length`、`Host`、`Transfer-Encoding` 等由协议层管理的请求头不能写入规则。值有两种形式：`value` 是明文，`secret` 是 `vault.Secret` 的 JSON 文本，启动时用主密钥解密后替换 `value`。密文身份绑定到规则序号、请求头序号和规范化后的请求头名称，同一段密文挪到其他位置无法解密。
+`headers` 中的每项包含 `name`、`mode` 和加密后的 `secret`。`mode` 取 `set`、`set_if_missing` 或 `remove`；`Connection`、`Content-Length`、`Host`、`Transfer-Encoding` 等由协议层管理的请求头不能写入规则。客户端在规则命中并准备转发时才解密 `secret`，不会在启动时预先解密所有请求头。新建规则和请求头使用稳定 ID 绑定密文身份，规则排序或增删不会改变已有密文归属；未设置 ID 的配置仍按规则与请求头位置绑定。
 
-请求头值的加密在管理页面完成，密文写入配置文件，页面不保存明文。操作者在「请求头凭据」区域选择路由规则和请求头并输入明文；客户端调用 `vault.Seal` 后将密文写回路由规则 JSON，同时复制到剪贴板。保存配置并重启客户端后生效。密文身份绑定到规则序号、请求头序号和请求头名称；移动规则或请求头、修改名称后，原密文解密会失败，需要在页面对新位置重新生成。加密前随机数先持久化到队列的 `credential_nonces` 表，该表记录不能随事件确认删除；旧队列缺少此表时加密失败，不会自动创建空的随机数记录。此机制只对连续使用的同一数据库生效，不能单凭本地状态检测整套备份回滚或多个副本并行使用同一主密钥；备份恢复和密钥换代尚未实现。
+请求头规则只在配置文件中编辑，密文存放在 `secret` 字段。页面不读取或写入请求头覆盖与认证值。稳定 ID 密文不受规则排序变化影响；未设置 ID 的密文仍绑定规则与请求头位置。加密前随机数先持久化到队列的 `credential_nonces` 表，该表记录不能随事件确认删除；旧队列缺少此表时加密失败，不会自动创建空的随机数记录。此机制只对连续使用的同一数据库生效，不能单凭本地状态检测整套备份回滚或多个副本并行使用同一主密钥；备份恢复和密钥换代尚未实现。
 
 正文带 `Content-MD5`、`Digest`、`Signature` 等校验头、SigV4 签名或 `Cache-Control: no-transform` 时，客户端跳过模型改写和压缩，正文原样传输。正文不是合法 JSON 对象、无法识别 `model` 字段或请求本身没有正文时，客户端按未命中规则处理并继续转发，不会因此拒绝请求。直连模式下模型名被改写后，观测数据录制的是调用方发出的原始正文，与记录的原始请求头保持同一视图。
 
 ### 中转压缩
 
-中转模式的压缩由两个请求头协商。`X-SSEI-Client-Token` 使用管理页面签发的客户端令牌认证本机客户端；`X-SSEI-Transport-Encoding: zstd` 声明外层传输编码，服务端校验它与 `Content-Encoding` 一致后在代理入口流式解压。两个请求头在进入录制和上游前被移除，模型凭据与 `Accept-Encoding` 不受影响。服务端按现有压缩规则决定是否向上游再次压缩，录制保留调用方原始字节。
+中转 HTTP 请求的压缩由两个请求头协商。`X-SSEI-Client-Token` 使用管理页面签发的客户端令牌认证本机客户端；`X-SSEI-Transport-Encoding: zstd` 声明外层传输编码，服务端校验它与 `Content-Encoding` 一致后在代理入口流式解压。两个请求头在进入录制和上游前被移除，模型凭据与 `Accept-Encoding` 不受影响。WebSocket 没有可按 HTTP 正文压缩的内容，因此不携带这两个请求头。服务端按现有压缩规则决定是否向上游再次压缩，录制保留调用方原始字节。
 
 ### 同步与管理页面
 
 同步失败采用退避重试，默认单次间隔不超过 30 秒，不限制重试次数和总持续时间。服务端返回 400、409、422 或报告序号缺口时只阻塞对应请求并保留其事件；返回其他 4xx 时同步停止并在日志中报告，这类错误通常是令牌无效或同步地址路径配置错误，需要修正配置后重启。
 
-本机管理页面位于 `/__ssei/`，提供运行模式、目标地址、记录服务地址、待同步队列数量和重试发送。页面可编辑 `mode`、`listen`、`target`、`sync_url`、`request_compression` 和 `rules`，保存时写回配置文件，重启后生效；GPG 设置、队列路径和同步令牌不在页面修改范围内。页面与接口只返回非敏感字段，访问受回环地址与来源校验限制。客户端启动时先为上次异常退出遗留的未完成请求补写终态：已有完整响应的请求只补写指标，其余请求标记为采集不完整。
+本机管理页面位于 `/__ssei/`，提供运行模式、配置文件中的转发目标与同步服务地址、待同步队列数量和重试发送。页面可编辑 `mode`、`listen`、`request_compression` 和模型规则；SSEInspector 接入地址、同步服务地址、凭据、请求头覆盖及主密钥只从配置文件读取，不通过页面修改，页面只展示前两类地址的状态。规则页面支持模型匹配、目标别名、模型别名及是否写回请求，以及中转 HTTP 请求压缩；WebSocket 不使用 HTTP 正文压缩。路径路由校验把 `/client-sync` 及其子路径和大小写变体保留给客户端同步接口，禁止将其配置为普通上游前缀。配置保存后重启客户端生效；页面与接口只返回非敏感字段，访问受回环地址与来源校验限制。客户端启动时先为上次异常退出遗留的未完成请求补写终态：已有完整响应的请求只补写指标，其余请求标记为采集不完整。
 
-`client/src/capture/` 提供事件的异步写入器：调用方将事件交给内存缓冲后即可继续处理流量，写入器按顺序提交 SQLCipher 队列，并在失败时报告和重试。内存缓冲中的事件尚未持久化，进程异常可能丢失；调用方关闭输入后须等待写入器排空，再关闭数据库。`client/src/service/` 协调代理、录制与同步的退出顺序；WebSocket 采集尚未实现，两种模式遇到 Upgrade 请求都返回 501。
+`client/src/capture/` 提供事件的异步写入器：调用方将事件交给内存缓冲后即可继续处理流量，写入器按顺序提交 SQLCipher 队列，并在失败时报告和重试。内存缓冲中的事件尚未持久化，进程异常可能丢失；调用方关闭输入后须等待写入器排空，再关闭数据库。`client/src/service/` 协调代理、录制与同步的退出顺序。Responses WebSocket 连接由消息级代理处理：每一轮 `response.create` 单独选路、改写模型名并记录一轮的耗时与字节数；其他路径的 WebSocket 连接由反向代理透明转发并采集双向原始帧字节。WebSocket 不走 HTTP 正文压缩；开启压缩时，客户端到代理、代理到上游两段分别协商 permessage-deflate。
 
 ### 初始化模板
 
@@ -204,9 +204,9 @@ Worker 按响应的 `Content-Encoding` 增量解压 gzip、deflate、br 和 zstd
 
 ### WebSocket 流量（Responses WS 模式）
 
-WebSocket 升级请求（`GET /v1/responses` 携带 `Upgrade: websocket` 头）不进入 Express——Node 将升级请求作为 `'upgrade'` 事件而非 `'request'` 事件分发，由 `ws-proxy.ts` 在 `http.Server` 上接管。命中注册表 `wsRoutePattern`（当前仅 `openai-responses`）的升级请求经 httpxy 自带的 `proxyUpgrade()` 建立上游 WebSocket（ws / wss，随上游 scheme 派生）桥接，101 回写与双向管道由 httpxy 完成；入口剥离 `sec-websocket-extensions` 请求头（permessage-deflate 是逐跳扩展，剥离后两个方向帧均不压缩），主线程对两个方向的原始字节做被动 tee，与 HTTP 数据面的 body tee 完全对称，不解析任何帧语义。字节 tee 必须在桥接建立之后挂载：提前挂 data 监听会把流切到 flowing 模式，拨号期间到达的帧会被 tee 独占消费而丢失转发。
+WebSocket 升级请求（`GET /v1/responses` 携带 `Upgrade: websocket` 头）不进入 Express——Node 将升级请求作为 `'upgrade'` 事件而非 `'request'` 事件分发，由 `ws-proxy.ts` 在 `http.Server` 上接管。命中注册表 `wsRoutePattern`（当前仅 `openai-responses`）的升级请求有两种桥接方式，由命中路由的压缩设置决定。未开启 WebSocket 压缩时，请求经 httpxy 自带的 `proxyUpgrade()` 建立上游 WebSocket（ws / wss，随上游 scheme 派生）桥接，101 回写与双向管道由 httpxy 完成，`sec-websocket-extensions` 原样透传，客户端与上游直接协商 permessage-deflate。开启 WebSocket 压缩时，`ws-compression-bridge.ts` 用 `ws` 分别终止两侧连接：先以上游身份完成握手，再向客户端确认升级，两段连接各自协商压缩与子协议，消息在代理内解压后重新压缩转发，上游握手失败时保留其 HTTP 状态与响应头返回客户端。两种方式下主线程都只对两个方向的原始字节做被动 tee，与 HTTP 数据面的 body tee 完全对称，不解析任何帧语义。字节 tee 必须在桥接建立之后挂载：提前挂 data 监听会把流切到 flowing 模式，拨号期间到达的帧会被 tee 独占消费而丢失转发。
 
-帧解析与 lane 记录全部在 Recorder Worker 内（lane 指同一 WS 连接内以 `stream_id` 区分的并发会话维度）：`ws-frames.ts` 纯函数解析器切分双向字节流（掩码解除、分片重组），`ws-capture.ts` 把每个 `response.create` 生命周期（一个 turn）翻译成合成的 capture.* 消息，经同一消息链复用全部既有管线——server 信封解开后内层事件序列化为 `data:` 行进入 responseText（live 推送、合并、终态判断三条路径直接复用），原始信封以 NDJSON 行存入 `response_body`。记录的 method 为 `WS`，新增可空 `stream_id` 列承载 lane 维度（隐式默认 lane 落库为 null），同一 `stream_id` 顺序多个 turn 产生多条记录，上一 turn 未结束时同 lane 收到新 `response.create` 则旧 turn 按错误收尾。请求级 `error` 信封终结对应 turn 且不关闭连接；连接断开（FIN 与 RST 均视为该侧离开）时，下游离开把未完成 turn 转译为 `capture.closed`（已有 terminal 事件则记为完成，否则部分保存），上游离开或出错转译为 `capture.failed`；坏 JSON 文本帧与终态后迟到的信封被跳过且原文不落任何记录（与 `response.steer` 同属当前版本的已知限制，后者仅透传不单独记录）。
+帧解析与 lane 记录全部在 Recorder Worker 内（lane 指同一 WS 连接内以 `stream_id` 区分的并发会话维度）：`ws-frames.ts` 纯函数解析器切分双向字节流（掩码解除、分片重组），`ws-capture.ts` 把每个 `response.create` 生命周期（一个 turn）翻译成合成的 capture.* 消息，经同一消息链复用全部既有管线——server 信封解开后内层事件序列化为 `data:` 行进入 responseText（live 推送、合并、终态判断三条路径直接复用），原始信封以 NDJSON 行存入 `response_body`。协商了 permessage-deflate 的连接上，帧解析器按消息解压并维护每个方向的滑动字典，落库的 `response_body` 与合并结果均为解压后的内容。记录的 method 为 `WS`，新增可空 `stream_id` 列承载 lane 维度（隐式默认 lane 落库为 null），同一 `stream_id` 顺序多个 turn 产生多条记录，上一 turn 未结束时同 lane 收到新 `response.create` 则旧 turn 按错误收尾。请求级 `error` 信封终结对应 turn 且不关闭连接；连接断开（FIN 与 RST 均视为该侧离开）时，下游离开把未完成 turn 转译为 `capture.closed`（已有 terminal 事件则记为完成，否则部分保存），上游离开或出错转译为 `capture.failed`；坏 JSON 文本帧与终态后迟到的信封被跳过且原文不落任何记录（与 `response.steer` 同属当前版本的已知限制，后者仅透传不单独记录）。
 
 升级处理器的分流判定先于路径注册表：只有 `Upgrade` 令牌为 `websocket` 且携带 `Sec-WebSocket-Key` 的请求才视为 WebSocket 升级。代理端口上未命中注册表的 WebSocket 升级连接会被销毁；开发模式的 Vite HMR 使用独立的管理端口。带升级语义但不是 WebSocket 的请求按 RFC 语义拒绝升级：处理器删除 `Upgrade` 与 `HTTP2-Settings` 头，从 `Connection` 头剥除对应令牌，再用 `req.rawHeaders` 重建请求字节，经 `server.emit('connection')` 进入普通 HTTP/1.1 请求管线。被剥离的都是逐跳头，上游收到的请求不变，仅记录中的请求头展示与线上原始字节存在此差异。桥接限制每个 socket 的拒绝次数，避免异常升级请求形成循环。
 
@@ -224,7 +224,7 @@ WebSocket 升级请求（`GET /v1/responses` 携带 `Upgrade: websocket` 头）�
 
 配置持久化在与 SQLite 同目录的 `routing.json`（数据卷内，随库备份），保存走整文档替换：校验通过后先写入临时文件并原子替换目标文件，再整体替换内存快照，因此保存即时生效、无需重启，在途请求继续读旧快照。默认上游有两个来源：CLI `--upstream`（可选参数）与设置页保存值；显式传入时以 CLI 传入值为准（仅本次运行生效，不回写文件），设置页会显示覆盖提示。
 
-启动时校验：生效默认上游与启用中的规则同时为空时，启动阶段即退出进程。上游地址必须使用 http(s) 协议，允许携带路径前缀（规则命中时与剥离前缀后的路径拼接，默认上游与完整请求路径拼接，与历史 `--upstream` 的拼接语义一致），不得携带 query、hash 或凭证；CLI 传入值与规则中的上游按同一规格校验，CLI 值非法时在启动阶段即终止进程。WebSocket 升级与 HTTP 同语义：分流解析先于路径注册表（带前缀的 `/easytier/v1/responses` 剥离后按 `/v1/responses` 命中注册表的 `wsRoutePattern`），发往上游的路径同样剥离前缀，录制记录保留客户端原始路径。
+启动时校验：生效默认上游与启用中的规则同时为空时，启动阶段即退出进程。上游地址必须使用 http(s) 协议，允许携带路径前缀（规则命中时与剥离前缀后的路径拼接，默认上游与完整请求路径拼接，与历史 `--upstream` 的拼接语义一致），不得携带 query、hash 或凭证；CLI 传入值与规则中的上游按同一规格校验，CLI 值非法时在启动阶段即终止进程。`/client-sync`、`/client-sync/...` 及其大小写变体是客户端同步接口的保留路径，设置页和配置保存校验都拒绝将其作为普通上游前缀。WebSocket 升级与 HTTP 同语义：分流解析先于路径注册表（带前缀的 `/easytier/v1/responses` 剥离后按 `/v1/responses` 命中注册表的 `wsRoutePattern`），发往上游的路径同样剥离前缀，录制记录保留客户端原始路径。
 
 设置页（`SettingsView`）按上游与路由、凭据别名、数据与归档分组。路由分组提供默认上游编辑、规则的增删改、上移下移排序与启用停用开关；各规则的压缩选项可以展开编辑。压缩设置以「客户端 → 代理 → 上游」的链路图呈现：代理居中，左右两侧各画一段可配置连线，控件直接挂在它所影响的连线上；图下方按客户端是否提供 `Accept-Encoding` 说明代理的处理方式，实际响应编码还取决于上游响应。布局按组件自身可用宽度切换，窄容器下改为纵向排列。分类切换保留未保存的草稿，离开设置页时提示未保存的修改，保存失败的校验错误以中文清单展示。路由配置不属于录制数据，不经 Recorder Worker 与数据库，主线程只在启动与保存两个时机对 `routing.json` 做一次同步读写，数据面每请求只读内存快照（不触碰「代理主线程不访问数据库」红线）。
 
@@ -297,8 +297,9 @@ TypeORM 以 `synchronize: true` 同步 schema，不维护 migration；实体不�
 | `backend/src/credential-hash.ts` + `entity/CredentialAlias.ts` | 凭据哈希与简写的计算，以及哈希与别名的持久化模型 |
 | `backend/src/routing.ts` | 多上游分流：前缀规则与默认上游解析、校验、routing.json 持久化 |
 | `backend/src/retention.ts` | 数据轮转：retention.json 配置读写与校验、轮转判定纯函数 |
-| `backend/src/ws-proxy.ts` | WebSocket 升级接管：httpxy `proxyUpgrade` 桥接、入口剥离压缩扩展、双向字节 tee |
-| `backend/src/recorder/ws-frames.ts` | WS 帧解析纯函数（掩码解除、分片重组、控制帧观察） |
+| `backend/src/ws-proxy.ts` | WebSocket 升级接管：按压缩设置选择 httpxy 透传桥或压缩桥，双向字节 tee |
+| `backend/src/ws-compression-bridge.ts` | 两端独立协商压缩与子协议的 WebSocket 桥，消息在代理内解压后重新压缩 |
+| `backend/src/recorder/ws-frames.ts` | WS 帧解析纯函数（掩码解除、分片重组、permessage-deflate 解压、控制帧观察） |
 | `backend/src/recorder/ws-capture.ts` | WS lane 管理器：帧 → turn → 合成 capture.* 消息（复用既有管线） |
 | `backend/src/config.ts` | 中央配置容器，CLI 启动时经 `setConfig()` 填充，无环境变量回退 |
 | `backend/src/web-auth.ts` | 管理页面密码校验、Cookie 会话和请求来源校验 |

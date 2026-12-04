@@ -6,6 +6,7 @@
  * 与一次投喂多帧。
  */
 import assert from 'node:assert/strict';
+import { constants, deflateRawSync } from 'node:zlib';
 import {
   createWebSocketFrameParser,
   WS_OPCODE_TEXT,
@@ -169,6 +170,25 @@ function testEmptyPushReturnsNothing(): void {
   assert.deepEqual(parser.push(Buffer.alloc(0)), []);
 }
 
+// 压缩消息包括跨帧消息以及上下文接管；压缩历史只属于同一个传输方向。
+function testCompressedMessages(): void {
+  const parser = createWebSocketFrameParser({ allowCompression: true });
+  const first = Buffer.from('{"type":"response.create","model":"example-model"}');
+  const second = Buffer.from('{"type":"response.create","model":"example-model","input":[]}');
+  const compress = (body: Buffer, dictionary?: Buffer): Buffer => deflateRawSync(body, {
+    flush: constants.Z_SYNC_FLUSH, finishFlush: constants.Z_SYNC_FLUSH, ...(dictionary ? { dictionary } : {}),
+  }).subarray(0, -4);
+  const firstCompressed = compress(first);
+  const split = Math.floor(firstCompressed.length / 2);
+  const initial = buildFrame(WS_OPCODE_TEXT, firstCompressed.subarray(0, split), { fin: false, mask: true });
+  initial[0] |= 0x40;
+  assert.deepEqual(parser.push(initial), []);
+  assert.deepEqual(collect(parser.push(buildFrame(WS_OPCODE_CONTINUATION, firstCompressed.subarray(split), { mask: true }))), [`data:${first}`]);
+  const next = buildFrame(WS_OPCODE_TEXT, compress(second, first));
+  next[0] |= 0x40;
+  assert.deepEqual(collect(parser.push(next)), [`data:${second}`]);
+}
+
 function main(): void {
   testSingleUnmaskedTextFrame();
   testMaskedClientFrameUnmasked();
@@ -180,6 +200,7 @@ function main(): void {
   testProtocolErrorsReportedAndSkipped();
   testMultipleFramesInOnePush();
   testEmptyPushReturnsNothing();
+  testCompressedMessages();
   console.log('ws-frames tests passed');
 }
 

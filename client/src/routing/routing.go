@@ -12,26 +12,50 @@ import (
 // Rule 按配置顺序匹配模型；星号可以匹配包括斜线在内的任意字符。
 // Target 为空表示沿用默认上游；ModelRewrite 为空表示保留客户端模型名。
 type Rule struct {
-	Enabled      bool         `json:"enabled"`
-	ModelPattern string       `json:"model_pattern"`
-	Target       string       `json:"target"`
-	ModelRewrite string       `json:"model_rewrite"`
-	Headers      []HeaderRule `json:"headers"`
+	ID string `json:"id,omitempty"`
+	// SourceIndex 仅供管理页面保存时关联原规则，不写入配置文件。
+	SourceIndex          int    `json:"source_index,omitempty"`
+	Enabled              bool   `json:"enabled"`
+	ModelPattern         string `json:"model_pattern"`
+	Target               string `json:"target"`
+	UpstreamID           string `json:"upstream_id,omitempty"`
+	TargetAlias          string `json:"target_alias,omitempty"`
+	ModelRewrite         string `json:"model_rewrite"`
+	RewriteModel         *bool  `json:"rewrite_model,omitempty"`
+	RestoreResponseModel bool   `json:"restore_response_model,omitempty"`
+	ForceCompression     bool   `json:"force_compression,omitempty"`
+	// RequestCompression 由上游配置解析，仅在运行时使用。
+	RequestCompression   string       `json:"-"`
+	ResponseCompression  []string     `json:"-"`
+	ReturnCompressed     bool         `json:"-"`
+	WebSocketCompression bool         `json:"-"`
+	Headers              []HeaderRule `json:"headers"`
 }
 
-// HeaderRule 是请求头变换。Secret 非空时，启动阶段解密后替换 Value；否则直接使用 Value。
+// HeaderRule 是配置文件中的请求头变换。Secret 非空时仅在该规则命中并转发请求时解密。
 type HeaderRule struct {
+	ID     string `json:"id,omitempty"`
 	Name   string `json:"name"`
 	Mode   string `json:"mode"`
 	Value  string `json:"value,omitempty"`
 	Secret string `json:"secret,omitempty"`
+	// ValueConfigured 仅在管理页面读取时提示配置中存在明文值，不写回配置文件。
+	ValueConfigured bool `json:"value_configured,omitempty"`
 }
 
 // Resolved 是单个请求命中的规则结果：上游地址（空表示默认上游）、上游模型名和请求头规则。
 type Resolved struct {
-	Target        string
-	UpstreamModel string
-	Headers       []HeaderRule
+	Target               string
+	UpstreamModel        string
+	RestoreResponseModel bool
+	ForceCompression     bool
+	RequestCompression   string
+	ResponseCompression  []string
+	ReturnCompressed     bool
+	WebSocketCompression bool
+	RuleIndex            int
+	RuleID               string
+	Headers              []HeaderRule
 }
 
 func match(pattern, value string) bool {
@@ -62,15 +86,39 @@ func (r Rule) Validate() error {
 	if !r.Enabled {
 		return nil
 	}
-	if r.ModelPattern == "" || (r.Target == "" && r.ModelRewrite == "" && len(r.Headers) == 0) {
+	if r.ModelPattern == "" || (r.Target == "" && r.UpstreamID == "" && r.ModelRewrite == "" && len(r.Headers) == 0 && !r.ForceCompression) {
 		return errors.New("模型规则无效：需要模式，以及目标、模型别名或请求头之一")
+	}
+	if r.ID != "" && !validID(r.ID) {
+		return errors.New("模型规则标识无效")
 	}
 	for _, header := range r.Headers {
 		if err := header.Validate(); err != nil {
 			return err
 		}
+		if header.ID != "" && !validID(header.ID) {
+			return errors.New("请求头规则标识无效")
+		}
 	}
 	return nil
+}
+
+func validID(value string) bool {
+	if len(value) != 36 {
+		return false
+	}
+	for i, r := range value {
+		if i == 8 || i == 13 || i == 18 || i == 23 {
+			if r != '-' {
+				return false
+			}
+			continue
+		}
+		if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') || (r >= 'A' && r <= 'F')) {
+			return false
+		}
+	}
+	return true
 }
 
 // Validate 拒绝协议层管理的请求头、未知操作和不合法的头名称。
@@ -91,13 +139,23 @@ func (h HeaderRule) Validate() error {
 
 // Resolve 返回首个启用且匹配的规则；未命中时返回空结果，由调用方沿用默认上游和原始模型。
 func Resolve(model string, rules []Rule) Resolved {
-	for _, rule := range rules {
+	for index, rule := range rules {
 		if !rule.Enabled || !match(rule.ModelPattern, model) {
 			continue
 		}
-		return Resolved{Target: rule.Target, UpstreamModel: rule.ModelRewrite, Headers: rule.Headers}
+		modelRewrite := rule.ModelRewrite
+		if rule.RewriteModel != nil && !*rule.RewriteModel {
+			modelRewrite = ""
+		}
+		return Resolved{Target: rule.Target, UpstreamModel: modelRewrite, RestoreResponseModel: rule.RestoreResponseModel, ForceCompression: rule.ForceCompression, RequestCompression: rule.RequestCompression, ResponseCompression: rule.ResponseCompression, ReturnCompressed: rule.ReturnCompressed, WebSocketCompression: rule.WebSocketCompression,
+			RuleIndex: index, RuleID: rule.ID, Headers: rule.Headers}
 	}
-	return Resolved{}
+	return Resolved{RuleIndex: -1}
+}
+
+// SecretIDFor 使用规则和请求头的稳定标识绑定密文，使 UI 调整规则顺序时密文仍对应原字段。
+func SecretIDFor(ruleID, headerID, name string) string {
+	return "rule-header:" + strings.ToLower(ruleID) + ":" + strings.ToLower(headerID) + ":" + http.CanonicalHeaderKey(name)
 }
 
 var (
@@ -126,6 +184,7 @@ var managedHeaders = map[string]bool{
 	"Proxy-Connection": true, "Proxy-Authenticate": true, "Proxy-Authorization": true,
 	"Keep-Alive": true, "Te": true, "Sec-Websocket-Key": true, "Sec-Websocket-Version": true,
 	"Sec-Websocket-Extensions": true, "Sec-Websocket-Protocol": true,
+	"X-Ssei-Client-Token": true, "X-Ssei-Transport-Encoding": true, "X-Ssei-Client-Request-Id": true, "X-Ssei-Client-Connection-Id": true,
 }
 
 func validHeaderName(name string) bool {

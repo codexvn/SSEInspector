@@ -70,9 +70,11 @@ export function createWsConnectionCapture(
   // 两个方向各一个帧解析器；客户端方向帧带掩码，解析器内部统一解除
   const parsers = {
     request: createWebSocketFrameParser({
+      allowCompression: metadata.wsCompressionOffered,
       onProtocolError: message => hooks.warn({ requestId: metadata.id, dir: 'request' }, message),
     }),
     response: createWebSocketFrameParser({
+      allowCompression: metadata.wsCompressionOffered,
       onProtocolError: message => hooks.warn({ requestId: metadata.id, dir: 'response' }, message),
     }),
   };

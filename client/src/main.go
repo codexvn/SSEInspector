@@ -15,6 +15,7 @@ import (
 
 	"sseinspector/client/src/config"
 	"sseinspector/client/src/queue"
+	"sseinspector/client/src/routing"
 	"sseinspector/client/src/service"
 	"sseinspector/client/src/syncclient"
 	"sseinspector/client/src/vault"
@@ -55,17 +56,21 @@ func run(ctx context.Context, path string) (result error) {
 		return fmt.Errorf("本地代理监听失败: %w", err)
 	}
 	defer listener.Close()
-	rules, err := config.RuntimeRules(cfg, master)
+	rules, err := config.RuntimeRules(cfg, nil)
 	if err != nil {
-		return fmt.Errorf("解密请求头规则失败: %w", err)
+		return err
 	}
 	client := syncclient.NewHTTPClient()
 	headerSealer := config.NewHeaderSealer(cfg.Generation, master, q)
 	return (service.Service{Listener: listener, Mode: cfg.Mode, Target: target, Queue: q,
 		Sender: syncclient.Sender{Client: client, BaseURL: cfg.SyncURL, Token: string(token)},
-		Rules:  rules, CompressRequests: cfg.RequestCompression != "identity", ConfigPath: path,
-		SealHeader: headerSealer.SealHeader,
-		OnError:    func(err error) { fmt.Fprintln(os.Stderr, err) }}).Run(ctx)
+		Rules:  rules, ResolveHeaders: func(selection routing.Resolved) ([]routing.HeaderRule, error) {
+			return config.ResolveHeaders(cfg.Generation, master, selection.RuleIndex, selection.RuleID, selection.Headers)
+		},
+		CompressRequests: cfg.RequestCompression != "identity", RequestCompression: cfg.RequestCompression,
+		ResponseCompression: cfg.ResponseCompression, ReturnCompressed: cfg.ReturnCompressed, WebSocketCompression: cfg.WebSocketCompression, ConfigPath: path,
+		SealHeader: headerSealer.SealHeader, SealHeaderStable: headerSealer.SealHeaderFor,
+		OnError: func(err error) { fmt.Fprintln(os.Stderr, err) }}).Run(ctx)
 }
 
 func main() {

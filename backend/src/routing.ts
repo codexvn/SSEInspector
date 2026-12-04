@@ -29,6 +29,8 @@ export interface CompressionOptions {
   response: CompressionAlgorithm[];
   /** 客户端未发送 Accept-Encoding 时，是否透传上游响应。 */
   returnCompressed: boolean;
+  /** 为 WebSocket 连接分别协商 permessage-deflate。 */
+  websocket?: boolean;
 }
 
 export interface UpstreamRoute {
@@ -297,7 +299,9 @@ function normalizeCompression(value: unknown, label: string, errors: string[]): 
   if (input.request !== null && (typeof input.request !== 'string' || !supported.includes(input.request))) errors.push(`${label}的请求压缩算法非法`);
   if (!Array.isArray(input.response) || input.response.some(item => typeof item !== 'string' || !supported.includes(item)) || new Set(input.response).size !== input.response.length) errors.push(`${label}的响应压缩算法非法`);
   if (typeof input.returnCompressed !== 'boolean') errors.push(`${label}的响应处理设置非法`);
-  return { request: input.request as CompressionAlgorithm | null, response: input.response as CompressionAlgorithm[], returnCompressed: input.returnCompressed as boolean };
+  if (input.websocket !== undefined && typeof input.websocket !== 'boolean') errors.push(`${label}的 WebSocket 压缩设置非法`);
+  return { request: input.request as CompressionAlgorithm | null, response: input.response as CompressionAlgorithm[], returnCompressed: input.returnCompressed as boolean,
+    ...(typeof input.websocket === 'boolean' ? { websocket: input.websocket } : {}) };
 }
 
 function normalizePrefix(raw: unknown, label: string, errors: string[]): string | null {
@@ -311,6 +315,11 @@ function normalizePrefix(raw: unknown, label: string, errors: string[]): string 
   }
   let prefix = raw.startsWith('/') ? raw : `/${raw}`;
   if (prefix !== '/') prefix = prefix.replace(/\/+$/, '');
+  const normalizedForReservedPath = prefix.toLowerCase();
+  if (normalizedForReservedPath === '/client-sync' || normalizedForReservedPath.startsWith('/client-sync/')) {
+    errors.push(`${label} 使用了 SSEInspector 客户端同步保留前缀 /client-sync`);
+    return null;
+  }
   return prefix;
 }
 

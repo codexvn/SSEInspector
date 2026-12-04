@@ -4,7 +4,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { useRequestsStore } from '../stores/requests'
 import type { RecordedRequest, GlobalNeighbors } from '../types'
 import { ApiEndpoint } from '../types'
-import { transportTag } from '../format'
+import { formatBytes, transportTag } from '../format'
 import { formatErrorChain } from '../error'
 import { fetchPrev, fetchNext, fetchNeighbors } from '../api'
 import type { RequestContextAnalysis } from '../context-composition'
@@ -530,6 +530,18 @@ function createRequestAnalysisWorker(): Worker {
         <span v-if="isStreaming" style="color:var(--accent);font-weight:600;">● 传输中…</span>
       </div>
 
+      <div v-if="record.clientTiming" class="client-timing">
+        <strong>客户端 → SSEInspector</strong>
+        <span>总耗时 {{ record.clientTiming.totalMs.toFixed(1) }} ms</span>
+        <span v-if="record.clientTiming.dnsMs != null">DNS {{ record.clientTiming.dnsMs.toFixed(1) }} ms</span>
+        <span v-if="record.clientTiming.connectMs != null">连接 {{ record.clientTiming.connectMs.toFixed(1) }} ms</span>
+        <span v-if="record.clientTiming.tlsMs != null">TLS {{ record.clientTiming.tlsMs.toFixed(1) }} ms</span>
+        <span v-if="record.clientTiming.requestSentMs != null">请求发送 {{ record.clientTiming.requestSentMs.toFixed(1) }} ms</span>
+        <span v-if="record.clientTiming.firstByteMs != null">响应首字节 {{ record.clientTiming.firstByteMs.toFixed(1) }} ms</span>
+        <span v-if="record.clientTiming.requestBytes != null">请求 {{ formatBytes(record.clientTiming.requestBytes) }}</span>
+        <span v-if="record.clientTiming.responseBytes != null">响应 {{ formatBytes(record.clientTiming.responseBytes) }}</span>
+      </div>
+
       <!-- F12 Network 风格的耗时分解（发送/响应头/等待首字/内容下载 + 字节吞吐 + chunk 时间线） -->
       <TimingWaterfall
         :state="record.state"
@@ -735,6 +747,8 @@ function createRequestAnalysisWorker(): Worker {
 </template>
 
 <style scoped>
+.client-timing { display: flex; flex-wrap: wrap; gap: 8px 18px; align-items: center; margin: 14px 0; padding: 12px 16px; border: 1px solid var(--border); border-radius: 10px; background: var(--bg-card, #fff); color: var(--text-secondary); font-size: 13px; }
+.client-timing strong { color: var(--text-primary); }
 .detail-page { width: min(100% - 80px, 1600px); max-width: none; margin: 0 auto; padding: 28px 0; }
 .detail-heading { display: flex; justify-content: space-between; align-items: flex-end; gap: 20px; margin-bottom: 16px; }
 .detail-heading h1 { font-size: 22px; line-height: 1.3; letter-spacing: 0; margin: 4px 0 2px; }
