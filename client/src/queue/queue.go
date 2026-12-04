@@ -19,11 +19,6 @@ import (
 	_ "github.com/mattn/go-sqlite3"
 )
 
-const (
-	// queueBusyTimeoutMs 是 SQLCipher 队列等待锁的上限；仅覆盖检查点与恢复的短暂竞争，不限制业务请求。
-	queueBusyTimeoutMs = "5000"
-)
-
 // Queue 持有一个数据库连接，关闭后不能继续使用。
 type Queue struct {
 	db             *sql.DB
@@ -98,8 +93,6 @@ func Open(ctx context.Context, path string, key []byte, create bool) (*Queue, er
 	u := url.URL{Scheme: "file", Path: slashPath}
 	query := url.Values{}
 	query.Set("hexkey", hex.EncodeToString(key))
-	// 重开或并发读取时给 WAL 恢复留出等待时间；0 会让正常的检查点竞争直接变成解密失败。
-	query.Set("_busy_timeout", queueBusyTimeoutMs)
 	query.Set("_foreign_keys", "on")
 	u.RawQuery = query.Encode()
 	db, err := sql.Open("sqlite3", u.String())

@@ -1,39 +1,48 @@
 # SSEInspector 项目架构
 
-SSEInspector 是 OpenAI / Anthropic API 的透明代理检查器：客户端把上游地址指向本代理，默认原样转发请求与响应，可选的上游压缩功能会在需要时解压响应；录制、合并与展示在旁路完成。整个项目由三部分构成——主进程代理数据面（31 个 TypeScript 文件、约 4,980 行）、Recorder Worker 观察面（独立 worker_threads，持有数据库与全部解析逻辑）、Vue 3 前端（40 个文件、约 6,050 行），配套 23 个测试文件（后端 19 个、前端 4 个）。当前注册 3 个 AI endpoint（`openai-chat`、`openai-responses`、`anthropic-messages`），其余 HTTP 路径一律透传录制，`/v1/responses` 的 WebSocket 升级走独立桥接（见「典型场景」）；上游目标由 `routing.ts` 按分流规则在多个上游中选定，规则与默认上游可在设置页动态配置（见「多上游分流」）；代理与观察面之间以保序延迟队列衔接，每轮投递量以 1 MiB 为软上限，主线程零解析、零数据库访问。
+SSEInspector 是 OpenAI / Anthropic API 的透明代理检查器：客户端把上游地址指向本代理，默认原样转发请求与响应，可选的上游压缩功能会在需要时解压响应；录制、合并与展示在旁路完成。SSEInspector 服务由三部分构成——主进程代理数据面（31 个 TypeScript 文件、约 4,980 行）、Recorder Worker 观察面（独立 worker_threads，持有数据库与全部解析逻辑）、Vue 3 前端（40 个文件、约 6,050 行），仓库另含独立 Go 客户端模块。当前注册 3 个 AI endpoint（`openai-chat`、`openai-responses`、`anthropic-messages`），其余 HTTP 路径一律透传录制，`/v1/responses` 的 WebSocket 升级走独立桥接（见「典型场景」）；上游目标由 `routing.ts` 按分流规则在多个上游中选定，规则与默认上游可在设置页动态配置（见「多上游分流」）；代理与观察面之间以保序延迟队列衔接，每轮投递量以 1 MiB 为软上限，主线程零解析、零数据库访问。
 
 对 AI 编码代理的行为约束见仓库根目录 `AGENTS.md`；本文描述架构事实与维护规则。
 
 ## Go 客户端目录
 
-`client/` 是独立的 Go 模块，源码放在 `client/src/`，黑盒测试放在 `client/test/`。当前已有模型路由与请求头规则、传输编码、GPG 密钥封装、SQLCipher 队列、同步发送和 HTTP 指标基础模块。`client/src/main.go` 可加载加密配置，启动内网直连代理和后台同步；`init` 命令可使用已有 GPG 密钥创建配置、主密钥文件和队列，从标准输入读取同步令牌。管理页面、GPG 密钥生成与换代、模型路由接入和外网压缩业务通道尚未完成。队列以 `libsqlite3` 构建标签链接 SQLCipher，打开队列前验证加密能力，拒绝以普通 SQLite 创建明文队列。同步失败采用退避重试，默认单次间隔不超过 30 秒并可配置，不限制重试次数和总持续时间；身份错误会停止同步，事件冲突仅阻塞对应请求并保留其事件。
+`client/` 是独立的 Go 模块，源码放在 `client/src/`，黑盒测试放在 `client/test/`。`client/src/main.go` 加密配置并启动本机代理、后台同步与管理页面；`init` 命令使用已有 GPG 密钥创建配置、主密钥文件和队列，从标准输入读取同步令牌。队列以 `libsqlite3` 构建标签链接 SQLCipher，打开队列前验证加密能力，拒绝以普通 SQLite 创建明文队列。
 
-凭据加密前，客户端在使用同一主密钥派生的 SQLCipher 队列中持久化随机数；记录会保留在 `credential_nonces` 表中，不能随事件确认删除。旧队列如果缺少该表，凭据加密会失败，不能自动创建空的随机数记录。此机制只对连续使用的同一数据库生效，不能单凭本地状态检测整套备份回滚或多个副本并行使用同一主密钥；备份恢复和密钥换代尚未实现。
+客户端有两个运行模式。`direct_report` 模式由本地代理访问目标服务，并在旁路录制请求、响应与指标，再通过后台任务同步记录；`through_sseinspector` 模式把请求发往 SSEInspector 代理端口，由服务端继续访问模型目标，本地负责压缩与转发。两种模式共用同一份加密配置、模型规则与同步令牌，通过 `mode` 字段切换；`request_compression` 在中转模式下取 `zstd` 或 `identity`，前者压缩未压缩的请求正文，已压缩的请求保持原样。
 
-`client/src/capture/` 提供事件的异步写入器：调用方将事件交给内存缓冲后即可继续处理流量，写入器按顺序提交 SQLCipher 队列，并在失败时报告和重试。内存缓冲中的事件尚未持久化，进程异常可能丢失；调用方关闭输入后须等待写入器排空，再关闭数据库。`client/src/proxy/` 的内网 HTTP 代理已接入该写入器，`client/src/service/` 负责协调代理、录制与同步的退出顺序；配置界面与 WebSocket 采集尚未实现。
+### 模型规则与凭据
 
-客户端配置初始化不会覆盖现有目标文件；中途失败时已经创建的数据文件保留，后续处理需要确认其状态。启动入口仅允许回环监听，并校验 Host、Origin 和浏览器 Fetch Metadata，防止网页跨站访问本机代理。GPG 密钥须由使用者预先准备并配置口令；客户端不会在失败时自动替换密钥。
+配置的 `rules` 数组按顺序匹配请求正文中的顶层 `model` 字段，第一条启用且匹配的规则生效，未命中时沿用默认上游、原始模型名和原始请求头。每条规则包含 `enabled`、`model_pattern`（`*` 匹配包括斜线在内的任意字符）、可选的 `target`（规则专属上游地址）、可选的 `model_rewrite`（发给上游的模型名）和可选的 `headers`。两种运行模式使用同一套规则，直连模式同样能按模型切换上游和改写模型名。
 
-客户端有两个运行模式。`direct_report` 模式由本地代理访问内网上游，并在旁路录制请求、响应与指标，等待后台同步；`through_sseinspector` 模式把请求发往 SSEInspector 代理端口，由服务端继续访问模型上游，本地只负责压缩与转发。两种模式共用同一份加密配置与同步令牌，通过 `mode` 字段切换；`request_compression` 在中转模式下取 `zstd` 或 `identity`，前者压缩尚未编码的请求正文，已压缩的请求保持原样。
+`headers` 中的每项包含 `name`、`mode` 和值。`mode` 取 `set`、`set_if_missing` 或 `remove`；`Connection`、`Content-Length`、`Host`、`Transfer-Encoding` 等由协议层管理的请求头不能写入规则。值有两种形式：`value` 是明文，`secret` 是 `vault.Secret` 的 JSON 文本，启动时用主密钥解密后替换 `value`。密文身份绑定到规则序号、请求头序号和规范化后的请求头名称，同一段密文挪到其他位置无法解密。
+
+请求头值的加密在管理页面完成，密文写入配置文件，页面不保存明文。操作者在「请求头凭据」区域选择路由规则和请求头并输入明文；客户端调用 `vault.Seal` 后将密文写回路由规则 JSON，同时复制到剪贴板。保存配置并重启客户端后生效。密文身份绑定到规则序号、请求头序号和请求头名称；移动规则或请求头、修改名称后，原密文解密会失败，需要在页面对新位置重新生成。加密前随机数先持久化到队列的 `credential_nonces` 表，该表记录不能随事件确认删除；旧队列缺少此表时加密失败，不会自动创建空的随机数记录。此机制只对连续使用的同一数据库生效，不能单凭本地状态检测整套备份回滚或多个副本并行使用同一主密钥；备份恢复和密钥换代尚未实现。
+
+正文带 `Content-MD5`、`Digest`、`Signature` 等校验头、SigV4 签名或 `Cache-Control: no-transform` 时，客户端跳过模型改写和压缩，正文原样传输。正文不是合法 JSON 对象、无法识别 `model` 字段或请求本身没有正文时，客户端按未命中规则处理并继续转发，不会因此拒绝请求。直连模式下模型名被改写后，观测数据录制的是调用方发出的原始正文，与记录的原始请求头保持同一视图。
+
+### 中转压缩
 
 中转模式的压缩由两个请求头协商。`X-SSEI-Client-Token` 使用管理页面签发的客户端令牌认证本机客户端；`X-SSEI-Transport-Encoding: zstd` 声明外层传输编码，服务端校验它与 `Content-Encoding` 一致后在代理入口流式解压。两个请求头在进入录制和上游前被移除，模型凭据与 `Accept-Encoding` 不受影响。服务端按现有压缩规则决定是否向上游再次压缩，录制保留调用方原始字节。
 
-请求带 `Content-MD5`、`Digest`、`Signature` 等正文校验头、SigV4 签名或 `Cache-Control: no-transform` 时，客户端跳过外层压缩，正文原样传输。模型别名改写同样受此约束。这里的处理是保守跳过：外层压缩本身不会破坏校验（服务端还原后再转发），但跳过可以避免把传输编码引入签名计算的争议路径。需要为这类请求节省流量时，应在调用工具侧关闭正文签名，而不是放宽此检查。
+### 同步与管理页面
 
-跨语言集成测试 `npm run test:client-sync-integration` 同时覆盖直连上报与中转压缩：Go 客户端把 zstd 请求发到真实 SSEInspector 代理入口，经 `handlePassthrough` 解压后转发到回显上游，返回字节必须与客户端原始正文一致。
+同步失败采用退避重试，默认单次间隔不超过 30 秒，不限制重试次数和总持续时间。服务端返回 400、409、422 或报告序号缺口时只阻塞对应请求并保留其事件；返回其他 4xx 时同步停止并在日志中报告，这类错误通常是令牌无效或同步地址路径配置错误，需要修正配置后重启。
 
-本机管理页面位于 `/__ssei/`，提供运行模式、业务目标、同步地址和待同步队列数量，并支持立即重试同步。页面与状态接口只返回非敏感字段，访问同样受回环地址与来源校验限制。客户端启动时先为上次异常退出遗留的未完成请求补写终态：已有完整响应的请求只补写指标，其余请求标记为采集不完整，避免它们永久停留在队列中。
+本机管理页面位于 `/__ssei/`，提供运行模式、目标地址、记录服务地址、待同步队列数量和重试发送。页面可编辑 `mode`、`listen`、`target`、`sync_url`、`request_compression` 和 `rules`，保存时写回配置文件，重启后生效；GPG 设置、队列路径和同步令牌不在页面修改范围内。页面与接口只返回非敏感字段，访问受回环地址与来源校验限制。客户端启动时先为上次异常退出遗留的未完成请求补写终态：已有完整响应的请求只补写指标，其余请求标记为采集不完整。
 
-队列连接使用 5 秒忙等待，覆盖 WAL 检查点与恢复的短暂锁竞争；`Close` 执行 PASSIVE 检查点后再释放连接，缩短下次重开的恢复路径。Windows 上文件句柄在 `Close` 返回后仍可能短暂占用，并发运行多个包的测试时 `t.TempDir()` 清理可能偶发失败，这属于测试环境问题，不影响队列语义。
+`client/src/capture/` 提供事件的异步写入器：调用方将事件交给内存缓冲后即可继续处理流量，写入器按顺序提交 SQLCipher 队列，并在失败时报告和重试。内存缓冲中的事件尚未持久化，进程异常可能丢失；调用方关闭输入后须等待写入器排空，再关闭数据库。`client/src/service/` 协调代理、录制与同步的退出顺序；WebSocket 采集尚未实现，两种模式遇到 Upgrade 请求都返回 501。
 
-初始化模板使用以下字段，其中 GPG 目录、主密钥文件和队列文件必须是绝对路径，指纹必须是完整的 GPG 主密钥指纹。上述路径可以省略，默认使用用户目录下 `.sseinspector-client` 中的 `gnupg`、`master.gpg` 和 `queue.db`。模板不保存令牌或密钥代；`ssei-client init <模板路径> [配置路径]` 从管道读取 SSEInspector 签发的同步令牌，并创建加密配置。默认启动配置位置为 `.sseinspector-client/config.json`。
+### 初始化模板
+
+初始化模板使用以下字段，GPG 目录、主密钥文件和队列文件必须是绝对路径，指纹是完整的 GPG 主密钥指纹。路径可以省略，默认使用用户目录下 `.sseinspector-client` 中的 `gnupg`、`master.gpg` 和 `queue.db`；`version` 可以省略，初始化产出的配置固定为版本 1。模板不保存令牌或密钥代；`ssei-client init <模板路径> [配置路径]` 从管道读取 SSEInspector 签发的同步令牌，并创建加密配置。默认启动配置位置为 `.sseinspector-client/config.json`。
 
 ```json
 {
-  "version": 1,
+  "mode": "direct_report",
   "listen": "127.0.0.1:28474",
   "target": "http://127.0.0.1:8000",
   "sync_url": "https://ssei.example.invalid",
+  "request_compression": "zstd",
   "gpg_path": "gpg",
   "gpg_home": "<GPG 目录绝对路径>",
   "fingerprint": "<GPG 主密钥完整指纹>",
@@ -42,7 +51,13 @@ SSEInspector 是 OpenAI / Anthropic API 的透明代理检查器：客户端把�
 }
 ```
 
-客户端使用 Go 1.26。运行 SQLCipher 队列测试前，需要准备与当前平台和 C 编译器匹配的 SQLCipher 头文件、链接库及其运行时依赖，并通过 `CGO_CFLAGS`、`CGO_LDFLAGS` 和系统动态库搜索路径使它们可用；随后在 `client/` 执行 `go test -tags libsqlite3 ./...`。未使用该构建标签时，普通 SQLite 构建只用于验证拒绝创建明文队列等不依赖 SQLCipher 的行为，不能用于生产队列。完成后端构建并提供相同链接环境后，可在仓库根目录运行 `npm run test:client-sync-integration`，验证真实 Go 发送器与 Recorder Worker 的同步链路。同步服务地址可以包含反向代理的路径前缀，客户端会在该前缀之后拼接同步接口路径。
+### 测试与发布包
+
+客户端使用 Go 1.26。运行 SQLCipher 队列测试前，需要准备与当前平台和 C 编译器匹配的 SQLCipher 头文件、链接库及其运行时依赖，并通过 `CGO_CFLAGS`、`CGO_LDFLAGS` 和系统动态库搜索路径使它们可用；随后在 `client/` 执行 `go test -tags libsqlite3 ./...`。未使用该构建标签时，普通 SQLite 构建只用于验证拒绝创建明文队列等不依赖 SQLCipher 的行为，不能用于生产队列。
+
+发布包由 `client/scripts/` 下的脚本构建，产物输出到 `dist/`。Windows 脚本 `build-windows.ps1 -SqlcipherDir <目录> -LibcryptoDir <目录>` 要求前一个目录中包含以 `sqlite3.dll` 命名的 SQLCipher 构建产物，后一个目录中包含 `libcrypto-3-x64.dll`。Linux 脚本 `build-linux.sh [-o <输出目录>]` 依赖 `go`、`gcc`、`pkg-config`、`patchelf` 和 `libsqlcipher-dev`；`go-sqlite3` 的 `libsqlite3` 模式在 Linux 下硬编码链接 `libsqlite3`，脚本在临时目录建立 `libsqlite3.so → libsqlcipher.so.1` 的符号链接供链接器解析，并把 `libsqlcipher.so.1` 随包复制、rpath 设为 `$ORIGIN`，运行机器无需安装 SQLCipher。Linux 产物为 x86_64 架构并链接 glibc。
+
+跨语言集成测试 `npm run test:client-sync-integration` 同时覆盖直连记录同步与中转压缩：Go 客户端把 zstd 请求发到真实 SSEInspector 代理入口，经 `handlePassthrough` 解压后转发到回显上游，返回字节必须与客户端原始正文一致。同步服务地址可以包含反向代理的路径前缀，客户端会在该前缀之后拼接同步接口路径。
 
 ## 客户端同步接收日志
 
@@ -52,7 +67,7 @@ Recorder Worker 按需创建 `client_sync_requests`、`client_sync_events`、`cl
 
 当直连请求的结束指标和此前事件均已连续提交时，Recorder Worker 将事件恢复为请求记录，并在同一事务中写入原始响应、工具调用和恢复标记。恢复标记阻止重复创建记录，并阻止请求结束后追加事件；不同客户端或队列世代的工具结果互不回填。未完成的请求保留在接收日志中，不显示为已完成记录。恢复目前会在 Recorder Worker 中汇集完整正文并解析，大正文可能增加内存占用和阻塞时间，需要进一步优化。
 
-客户端上报记录额外保存本机测得的连接阶段指标：`dns_ms`、`connect_ms`、`tls_ms` 与 `connection_reused`。这些值只在客户端上报的记录中存在，HTTP 代理记录为 null；连接复用时三段耗时为 null。详情页的耗时分解在「发送请求」段之前插入 DNS、建立连接、TLS 握手三段，「发送请求」只显示扣除连接阶段后的上传时间；连接阶段全部缺失时保持原有四段形态。
+客户端采集的记录额外保存本机测得的连接阶段指标：`dns_ms`、`connect_ms`、`tls_ms` 与 `connection_reused`。这些值只在客户端采集的记录中存在，HTTP 代理记录为 null；连接复用时三段耗时为 null。详情页的耗时分解在「发送请求」段之前插入 DNS、建立连接、TLS 握手三段，「发送请求」只显示扣除连接阶段后的上传时间；连接阶段全部缺失时保持原有四段形态。
 
 管理接口 `GET /api/client-sync/status` 汇总各客户端已接收请求的待处理、已处理和处理失败数量。该统计不包括客户端本地尚未发送的队列，也不表示已处理的请求仍保存在请求表中。管理页面可以重新处理失败的记录；重试只改变处理状态，不删除或改写原始事件。
 

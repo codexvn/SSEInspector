@@ -3,6 +3,7 @@ package config
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 
@@ -26,7 +27,8 @@ type Editable struct {
 	Rules              []routing.Rule `json:"rules"`
 }
 
-// ReadEditable 返回当前配置中可编辑的部分，不包含任何密文或密钥信息。
+// ReadEditable 返回当前配置中可编辑的部分，不包含明文凭据与主密钥；
+// 规则中的请求头密文原样返回，供页面编辑回显。
 func ReadEditable(path string) (Editable, error) {
 	c, err := read(path)
 	if err != nil {
@@ -71,31 +73,31 @@ func writeAtomic(path string, data []byte) error {
 	dir := filepath.Dir(path)
 	tmp, err := os.CreateTemp(dir, ".config-*.tmp")
 	if err != nil {
-		return errors.New("无法创建临时配置文件")
+		return fmt.Errorf("无法创建临时配置文件: %w", err)
 	}
 	tmpName := tmp.Name()
 	cleanup := func() { _ = os.Remove(tmpName) }
 	if _, err = tmp.Write(data); err != nil {
 		_ = tmp.Close()
 		cleanup()
-		return errors.New("写入临时配置文件失败")
+		return fmt.Errorf("写入临时配置文件失败: %w", err)
 	}
 	if err = tmp.Sync(); err != nil {
 		_ = tmp.Close()
 		cleanup()
-		return errors.New("临时配置文件同步失败")
+		return fmt.Errorf("临时配置文件同步失败: %w", err)
 	}
 	if err = tmp.Close(); err != nil {
 		cleanup()
-		return errors.New("关闭临时配置文件失败")
+		return fmt.Errorf("关闭临时配置文件失败: %w", err)
 	}
 	if err = os.Chmod(tmpName, 0o600); err != nil {
 		cleanup()
-		return errors.New("设置配置文件权限失败")
+		return fmt.Errorf("设置配置文件权限失败: %w", err)
 	}
 	if err = os.Rename(tmpName, path); err != nil {
 		cleanup()
-		return errors.New("替换配置文件失败")
+		return fmt.Errorf("替换配置文件失败: %w", err)
 	}
 	return nil
 }

@@ -14,7 +14,10 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -301,5 +304,96 @@ func TestDirectStreamsSSEBeforeUpstreamCompletes(t *testing.T) {
 		if err = q.Acknowledge(context.Background(), event.RequestID, event.Sequence); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+// 模型改写规则对无正文请求不生效，也不拒绝请求；改写发生时观测数据保留调用方的原始正文。
+func TestDirectSkipsModelRewriteWithoutBodyAndRecordsOriginalBytes(t *testing.T) {
+	key, err := vault.GenerateMaster()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	q, err := queue.Open(ctx, filepath.Join(t.TempDir(), "queue.db"), key, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer q.Close()
+	recorder := capture.New(q)
+	var upstreamBodies sync.Map
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		upstreamBodies.Store(r.URL.Path, string(body))
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer upstream.Close()
+	target, _ := url.Parse(upstream.URL)
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.DisableCompression = true
+	defer transport.CloseIdleConnections()
+	handler := proxy.Direct{Target: target, Transport: transport, Recorder: recorder,
+		Rules: []routing.Rule{{Enabled: true, ModelPattern: "*", ModelRewrite: "upstream-model"}},
+		NewID: requestCounter(), OnError: func(err error) { t.Error(err) }}
+	// 响应返回时 handler 的 defer 可能尚未执行；等待它结束再关闭录制器，避免把正常的收尾误判为失败。
+	var served sync.WaitGroup
+	served.Add(2)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer served.Done()
+		handler.ServeHTTP(w, r)
+	}))
+	defer server.Close()
+
+	// 无正文的 GET 带通配规则：不能因为没有 model 字段而返回 400。
+	response, err := http.Get(server.URL + "/v1/models")
+	if err != nil {
+		t.Fatal(err)
+	}
+	response.Body.Close()
+	if response.StatusCode != http.StatusNoContent {
+		t.Fatalf("无正文请求被拒绝: %d", response.StatusCode)
+	}
+	// 带正文的请求命中同一规则：上游看到改写后的模型名，队列里保存的是原始字节。
+	request, _ := http.NewRequest(http.MethodPost, server.URL+"/v1/chat/completions",
+		strings.NewReader(`{"model":"client-model","x":1}`))
+	request.Header.Set("Content-Type", "application/json")
+	response, err = http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response.Body.Close()
+	if got, _ := upstreamBodies.Load("/v1/chat/completions"); got != `{"model":"upstream-model","x":1}` {
+		t.Fatalf("上游未收到改写后的模型: %v", got)
+	}
+	served.Wait()
+	recorder.CloseInput()
+	if err = recorder.Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var recorded []byte
+	for {
+		event, nextErr := q.Next(ctx)
+		if errors.Is(nextErr, sql.ErrNoRows) {
+			break
+		}
+		if nextErr != nil {
+			t.Fatal(nextErr)
+		}
+		if event.Kind == "request.body_chunk" {
+			recorded = append(recorded, event.Payload...)
+		}
+		if err = q.Acknowledge(ctx, event.RequestID, event.Sequence); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if string(recorded) != `{"model":"client-model","x":1}` {
+		t.Fatalf("观测数据未保留原始正文: %s", recorded)
+	}
+}
+
+// requestCounter 为同一测试中的多个请求生成不同的标识，避免录制器把它们当作同一请求。
+func requestCounter() func() (string, error) {
+	var count atomic.Int64
+	return func() (string, error) {
+		return strconv.FormatInt(count.Add(1), 10), nil
 	}
 }

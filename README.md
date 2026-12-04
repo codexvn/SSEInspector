@@ -94,6 +94,68 @@ SELECT records.* FROM records JOIN session_requests ON records.request_id = sess
 
 每个代理请求均输出可关联的 `proxy request started` 与结束事件。`upstream_complete` 和 `downstream_closed` 是正常的中性结束原因；请求上传中断使用 warning，上游异常使用 error。若客户端关闭时响应尚未包含 endpoint 的 terminal SSE 事件，Recorder Worker 会额外输出 `captured response is incomplete` warning。
 
+## Go 客户端
+
+`client/` 是独立的 Go 本机客户端，支持直接连接目标服务，或经 SSEInspector 服务转发请求。客户端可按模型规则选择目标、改写模型名和设置请求头；请求头值可以用主密钥加密后保存在配置文件中，并在转发时解密。待同步记录保存在本地 SQLCipher 队列，连接恢复后继续同步。
+
+### 准备
+
+客户端需要 Go 1.26。Go 需单独安装或通过版本管理器提供；Ubuntu 24.04 软件源中的版本低于项目要求。Ubuntu/Debian 可安装以下本机 C 工具和 SQLCipher 开发文件：
+
+```bash
+sudo apt install gcc pkg-config patchelf libsqlcipher-dev
+```
+
+Windows 需要自行准备 SQLCipher 构建产物（目录中包含以 `sqlite3.dll` 命名的库文件）和 OpenSSL 的 `libcrypto-3-x64.dll`。
+
+### 签发客户端令牌
+
+在 SSEInspector 管理端口创建客户端，响应中的 `token` 只出现一次：
+
+```bash
+curl -X POST http://127.0.0.1:3001/api/client-sync/clients \
+  -H 'content-type: application/json' -d '{"name":"laptop"}'
+```
+
+启用了 `--web-password` 时需要先登录管理页面，请求携带会话 Cookie。
+
+### 初始化
+
+准备一个已设置口令的 GPG 主密钥，把指纹和各路径写入模板，然后从管道把令牌交给 `init`。模板中的 GPG 目录、主密钥文件和队列文件必须是绝对路径且指向不存在的位置；省略时默认放在 `~/.sseinspector-client/`。`init` 不覆盖现有文件，中途失败时已创建的数据文件会保留，需要确认状态后再处理。
+
+```json
+{
+  "mode": "direct_report",
+  "listen": "127.0.0.1:28474",
+  "target": "http://127.0.0.1:8000",
+  "sync_url": "https://ssei.example.invalid",
+  "gpg_path": "gpg",
+  "gpg_home": "/home/me/.sseinspector-client/gnupg",
+  "fingerprint": "<GPG 主密钥完整指纹>",
+  "master_file": "/home/me/.sseinspector-client/master.gpg",
+  "queue_file": "/home/me/.sseinspector-client/queue.db"
+}
+```
+
+```bash
+printf '%s' '<令牌>' | ./ssei-client init template.json ~/.sseinspector-client/config.json
+./ssei-client ~/.sseinspector-client/config.json
+```
+
+管理页面位于 `http://127.0.0.1:28474/__ssei/`，可查看队列状态、编辑连接与路由配置、重试发送记录。加密请求头时，选择路由规则和请求头，输入值后生成的密文会写回路由配置并复制到剪贴板；保存配置后重启客户端生效。
+
+### 构建发布包
+
+```bash
+# Linux：输出 dist/client-linux/，含 ssei-client 与 libsqlcipher.so.1
+client/scripts/build-linux.sh
+
+# Windows：输出 dist/client/，含 ssei-client.exe、sqlite3.dll 与 libcrypto-3-x64.dll
+pwsh client/scripts/build-windows.ps1 -SqlcipherDir <SQLCipher 构建产物目录> -LibcryptoDir <OpenSSL DLL 目录>
+```
+
+Linux 产物为 x86_64 架构并链接 glibc。规则格式、凭据绑定方式与同步协议细节见 `docs/architecture.md` 的「Go 客户端目录」。
+
 ## 使用
 
 1. 按上述示例启动后，浏览器打开 `http://localhost:3001`

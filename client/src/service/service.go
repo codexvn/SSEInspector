@@ -167,7 +167,7 @@ func (s Service) buildServer(recorder *capture.Recorder, retrySync chan struct{}
 			CompressRequests: s.CompressRequests, OnError: s.OnError}
 	}
 	management := webui.Handler{
-		Config: s.ConfigPath,
+		Config: s.ConfigPath, OnError: s.OnError,
 		SealHeader: func(ctx context.Context, index, position int, name string, plaintext []byte) (string, error) {
 			if s.SealHeader == nil {
 				return "", errors.New("加密接口未配置")

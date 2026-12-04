@@ -3,6 +3,7 @@ package webui_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -81,6 +82,67 @@ func TestHandlerSealsHeader(t *testing.T) {
 	}
 }
 
+// 加密接口拒绝合法 JSON 之后的尾随内容，并且不调用密封函数。
+func TestHandlerSealRejectsTrailingJSON(t *testing.T) {
+	called := false
+	handler := newHandler(t, "")
+	handler.SealHeader = func(context.Context, int, int, string, []byte) (string, error) {
+		called = true
+		return "secret", nil
+	}
+	server := httptest.NewServer(handler)
+	defer server.Close()
+	request, _ := http.NewRequest(http.MethodPost, server.URL+"/api/seal",
+		strings.NewReader(`{"rule_index":0,"header_index":0,"name":"X-Test","value":"value"} {}`))
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response.Body.Close()
+	if response.StatusCode != http.StatusBadRequest || called {
+		t.Fatalf("应拒绝尾随 JSON 且不加密: status=%d called=%t", response.StatusCode, called)
+	}
+}
+
+// 密文生成失败会留下不含明文或底层错误信息的诊断记录。
+func TestHandlerSealFailureReportsSafeError(t *testing.T) {
+	var logged string
+	handler := newHandler(t, "")
+	handler.SealHeader = func(context.Context, int, int, string, []byte) (string, error) {
+		return "", errors.New("sensitive-value")
+	}
+	handler.OnError = func(err error) { logged = err.Error() }
+	server := httptest.NewServer(handler)
+	defer server.Close()
+	request, _ := http.NewRequest(http.MethodPost, server.URL+"/api/seal",
+		strings.NewReader(`{"rule_index":0,"header_index":0,"name":"Authorization","value":"sensitive-value"}`))
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response.Body.Close()
+	if response.StatusCode != http.StatusInternalServerError || logged != "请求头密文生成失败" || strings.Contains(logged, "sensitive-value") {
+		t.Fatalf("加密失败处理不安全: status=%d log=%q", response.StatusCode, logged)
+	}
+}
+
+// 配置文件读取或写入失败属于服务端问题，不应作为表单错误返回。
+func TestHandlerConfigReadFailureReturnsInternalError(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "missing", "config.json")
+	server := httptest.NewServer(newHandler(t, path))
+	defer server.Close()
+	request, _ := http.NewRequest(http.MethodPut, server.URL+"/api/config", strings.NewReader(`{"version":1}`))
+	request.Header.Set("Content-Type", "application/json")
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response.Body.Close()
+	if response.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("配置文件读取失败应返回 500: %d", response.StatusCode)
+	}
+}
+
 // 管理页面只返回非敏感状态，并允许显式唤醒同步。
 func TestHandlerServesStatusAndRetry(t *testing.T) {
 	server := httptest.NewServer(newHandler(t, ""))
@@ -91,7 +153,9 @@ func TestHandlerServesStatusAndRetry(t *testing.T) {
 	}
 	body, err := io.ReadAll(page.Body)
 	page.Body.Close()
-	if err != nil || !strings.Contains(string(body), "本机代理状态") || strings.Contains(string(body), "token") {
+	if err != nil || !strings.Contains(string(body), "代理控制台") ||
+		!strings.Contains(string(body), "直连目标服务") || !strings.Contains(string(body), "经 SSEInspector 转发") ||
+		strings.Contains(string(body), "内网直连上报") || strings.Contains(string(body), "经 SSEInspector 中转") || strings.Contains(string(body), "token") {
 		t.Fatal("管理页面内容无效")
 	}
 	status, err := http.Get(server.URL + "/api/status")

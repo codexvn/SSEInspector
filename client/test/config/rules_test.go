@@ -2,6 +2,7 @@ package config_test
 
 import (
 	"context"
+	"encoding/json"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -31,7 +32,8 @@ func TestSealHeaderAndRuntimeRulesRoundTrip(t *testing.T) {
 	}
 	defer q.Close()
 
-	sealed, err := config.SealHeader(context.Background(), 0, 0, "authorization", []byte("Bearer plaintext"), c, master, q)
+	sealed, err := config.NewHeaderSealer(c.Generation, master, q).SealHeader(
+		context.Background(), 0, 0, "authorization", []byte("Bearer plaintext"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -56,8 +58,48 @@ func TestSealHeaderAndRuntimeRulesRoundTrip(t *testing.T) {
 	}}}
 	movedConfig := c
 	movedConfig.Rules = moved
+	if err := movedConfig.Validate(); err == nil {
+		t.Fatal("密文绑定位置变化后应在保存配置时被拒绝")
+	}
 	if _, err := config.RuntimeRules(movedConfig, master); err == nil {
 		t.Fatal("挪用的密文不应被解密")
+	}
+
+	// 密文所属的密钥代与配置不一致时，在配置校验阶段就被拒绝。
+	var foreign vault.Secret
+	if err := json.Unmarshal([]byte(sealed), &foreign); err != nil {
+		t.Fatal(err)
+	}
+	foreign.Generation = "other-generation"
+	encoded, err := json.Marshal(foreign)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale := c
+	stale.Rules = []routing.Rule{{Enabled: true, ModelPattern: "*", Headers: []routing.HeaderRule{
+		{Name: "Authorization", Mode: "set", Secret: string(encoded)},
+	}}}
+	if err := stale.Validate(); err == nil {
+		t.Fatal("密钥代不匹配的密文应在配置校验阶段被拒绝")
+	}
+}
+
+// 停用规则可保留未完成的密文草稿，启动时不会尝试解密这些规则。
+func TestDisabledRuleDoesNotRequireDecryptableSecret(t *testing.T) {
+	c := valid(t)
+	c.Rules = []routing.Rule{{Enabled: false, ModelPattern: "", Headers: []routing.HeaderRule{{
+		Name: "Authorization", Mode: "set", Secret: "draft",
+	}}}}
+	if err := c.Validate(); err != nil {
+		t.Fatalf("停用规则不应阻止配置保存: %v", err)
+	}
+	master, err := vault.GenerateMaster()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clear(master)
+	if _, err = config.RuntimeRules(c, master); err != nil {
+		t.Fatalf("停用规则不应在启动时解密: %v", err)
 	}
 }
 

@@ -23,6 +23,10 @@ func RuntimeRules(c Config, master []byte) ([]routing.Rule, error) {
 	out := make([]routing.Rule, 0, len(c.Rules))
 	for index, rule := range c.Rules {
 		resolved := rule
+		if !rule.Enabled {
+			out = append(out, resolved)
+			continue
+		}
 		if len(rule.Headers) > 0 {
 			resolved.Headers = make([]routing.HeaderRule, len(rule.Headers))
 			copy(resolved.Headers, rule.Headers)
@@ -53,10 +57,22 @@ func SecretID(index, position int, name string) string {
 	return "rule-header:" + strconv.Itoa(index) + ":" + strconv.Itoa(position) + ":" + http.CanonicalHeaderKey(name)
 }
 
+// HeaderSealer 持有请求头密封所需的密钥代、主密钥和 nonce 队列；主密钥生命周期由调用方管理。
+type HeaderSealer struct {
+	generation string
+	master     []byte
+	queue      *queue.Queue
+}
+
+// NewHeaderSealer 为管理页面创建请求头密封器；传入的主密钥由调用方清理。
+func NewHeaderSealer(generation string, master []byte, q *queue.Queue) HeaderSealer {
+	return HeaderSealer{generation: generation, master: master, queue: q}
+}
+
 // SealHeader 加密一条请求头规则的值，返回可直接粘贴到配置文件 secret 字段的 JSON 文本。
 // 调用方负责从请求中读取明文，并在调用后清除明文；nonce 在加密前已持久化到队列。
-func SealHeader(ctx context.Context, index, position int, name string, plaintext []byte, c Config, master []byte, q *queue.Queue) (string, error) {
-	secret, err := vault.Seal(ctx, master, c.Generation, SecretID(index, position, name), plaintext, q)
+func (s HeaderSealer) SealHeader(ctx context.Context, index, position int, name string, plaintext []byte) (string, error) {
+	secret, err := vault.Seal(ctx, s.master, s.generation, SecretID(index, position, name), plaintext, s.queue)
 	if err != nil {
 		return "", err
 	}

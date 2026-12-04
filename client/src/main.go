@@ -60,13 +60,12 @@ func run(ctx context.Context, path string) (result error) {
 		return fmt.Errorf("解密请求头规则失败: %w", err)
 	}
 	client := syncclient.NewHTTPClient()
+	headerSealer := config.NewHeaderSealer(cfg.Generation, master, q)
 	return (service.Service{Listener: listener, Mode: cfg.Mode, Target: target, Queue: q,
 		Sender: syncclient.Sender{Client: client, BaseURL: cfg.SyncURL, Token: string(token)},
 		Rules:  rules, CompressRequests: cfg.RequestCompression != "identity", ConfigPath: path,
-		SealHeader: func(ctx context.Context, index, position int, name string, plaintext []byte) (string, error) {
-			return config.SealHeader(ctx, index, position, name, plaintext, cfg, master, q)
-		},
-		OnError: func(err error) { fmt.Fprintln(os.Stderr, err) }}).Run(ctx)
+		SealHeader: headerSealer.SealHeader,
+		OnError:    func(err error) { fmt.Fprintln(os.Stderr, err) }}).Run(ctx)
 }
 
 func main() {

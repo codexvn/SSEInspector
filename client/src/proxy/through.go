@@ -41,7 +41,8 @@ func (p Through) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	}
 	model, body, err := readModel(req, p.Rules)
 	if err != nil {
-		http.Error(w, "请求模型或正文无效", http.StatusBadRequest)
+		p.OnError(errors.New("读取请求正文失败"))
+		http.Error(w, "请求正文读取失败", http.StatusBadRequest)
 		return
 	}
 	selection := routing.Resolve(model, p.Rules)
@@ -52,7 +53,8 @@ func (p Through) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			return
 		}
 	}
-	if err := applyModelAlias(req, body, model, selection.UpstreamModel); err != nil {
+	if _, err := applyModelAlias(req, body, model, selection.UpstreamModel); err != nil {
+		p.OnError(errors.New("请求模型改写失败"))
 		http.Error(w, "请求模型或正文无效", http.StatusBadRequest)
 		return
 	}
@@ -91,7 +93,7 @@ func (p Through) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	proxy.ServeHTTP(w, req)
 }
 
-// readModel 读取 JSON 正文并返回顶层 model。没有规则、或正文不允许改写时不读取，保持请求原样；
+// readModel 读取 JSON 正文并返回顶层 model。没有规则、或正文不允许改写时不读取，返回的 body 为 nil；
 // 读取后无法识别模型时返回空模型和已读出的正文，由调用方决定是否改写，不因此拒绝转发。
 func readModel(req *http.Request, rules []routing.Rule) (string, []byte, error) {
 	if len(rules) == 0 || req.Body == nil || req.Body == http.NoBody || req.ContentLength == 0 ||
@@ -116,19 +118,20 @@ func readModel(req *http.Request, rules []routing.Rule) (string, []byte, error) 
 	return model, body, nil
 }
 
-// applyModelAlias 在 replacement 非空且与原模型不同时改写正文中的 model 字段。
-func applyModelAlias(req *http.Request, body []byte, model, replacement string) error {
-	if replacement == "" || replacement == model {
-		return nil
+// applyModelAlias 在 replacement 非空且与原模型不同时改写正文中的 model 字段，返回是否真的改写；
+// body 为 nil 表示请求没有可改写的正文，此时跳过改写，上游和请求头规则仍然生效。
+func applyModelAlias(req *http.Request, body []byte, model, replacement string) (bool, error) {
+	if body == nil || replacement == "" || replacement == model {
+		return false, nil
 	}
 	_, rewritten, err := routing.RewriteModel(body, replacement)
 	if err != nil {
-		return err
+		return false, err
 	}
 	req.Body = io.NopCloser(bytes.NewReader(rewritten))
 	req.ContentLength = int64(len(rewritten))
 	req.Header.Set("Content-Length", strconv.FormatInt(req.ContentLength, 10))
-	return nil
+	return true, nil
 }
 
 func prepareClientRequest(req *http.Request, token string, compress bool) error {

@@ -27,7 +27,7 @@ func DefaultDirectory() (string, error) {
 	return filepath.Join(home, ".sseinspector-client"), nil
 }
 
-// Config 描述内网直连服务的启动参数，不包含明文凭据。
+// Config 描述本机代理的启动参数，不包含明文凭据。
 type Config struct {
 	Version            int            `json:"version"`
 	Mode               string         `json:"mode"`
@@ -77,7 +77,10 @@ func (c Config) Validate() error {
 	if mode == "through_sseinspector" && compression != "zstd" && compression != "identity" {
 		return errors.New("客户端请求压缩设置无效")
 	}
-	for _, rule := range c.Rules {
+	for ruleIndex, rule := range c.Rules {
+		if !rule.Enabled {
+			continue
+		}
 		if err := rule.Validate(); err != nil {
 			return err
 		}
@@ -88,12 +91,15 @@ func (c Config) Validate() error {
 				return errors.New("规则目标地址无效")
 			}
 		}
-		for _, header := range rule.Headers {
+		for headerIndex, header := range rule.Headers {
 			if header.Secret != "" {
 				var secret vault.Secret
 				if json.Unmarshal([]byte(header.Secret), &secret) != nil || secret.Version != 1 ||
 					secret.Generation != c.Generation || secret.ID == "" || len(secret.Nonce) != 12 || len(secret.Ciphertext) < 16 {
 					return errors.New("请求头密文与当前密钥代不匹配")
+				}
+				if secret.ID != SecretID(ruleIndex, headerIndex, header.Name) {
+					return errors.New("请求头密文绑定的位置或名称已变化，请重新加密")
 				}
 			}
 		}

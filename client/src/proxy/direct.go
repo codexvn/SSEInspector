@@ -4,6 +4,7 @@ package proxy
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -70,9 +71,11 @@ func (d Direct) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, "此代理暂不支持 WebSocket", http.StatusNotImplemented)
 		return
 	}
+	originalHeaders := req.Header.Clone()
 	model, body, err := readModel(req, d.Rules)
 	if err != nil {
-		http.Error(w, "请求模型或正文无效", http.StatusBadRequest)
+		d.OnError(errors.New("读取请求正文失败"))
+		http.Error(w, "请求正文读取失败", http.StatusBadRequest)
 		return
 	}
 	selection := routing.Resolve(model, d.Rules)
@@ -83,7 +86,9 @@ func (d Direct) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			return
 		}
 	}
-	if err := applyModelAlias(req, body, model, selection.UpstreamModel); err != nil {
+	rewritten, err := applyModelAlias(req, body, model, selection.UpstreamModel)
+	if err != nil {
+		d.OnError(errors.New("请求模型改写失败"))
 		http.Error(w, "请求模型或正文无效", http.StatusBadRequest)
 		return
 	}
@@ -102,14 +107,20 @@ func (d Direct) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			err = d.Recorder.Record(id, kind, string(encoded), payload)
 		}
 		if err != nil {
-			reported.Do(func() { d.OnError(errors.New("请求录制不可用")) })
+			// Recorder 的错误文案是固定字符串，不含请求内容，可以原样上报。
+			reported.Do(func() { d.OnError(fmt.Errorf("请求录制不可用: %w", err)) })
 		}
 	}
 	record("request.started", map[string]any{
 		"method": req.Method, "path": req.URL.RequestURI(), "timestamp": time.Now().UTC().Format(time.RFC3339Nano),
-		"upstream": target.String(), "headers": req.Header, "mode": "direct_report",
+		"upstream": target.String(), "headers": originalHeaders, "mode": "direct_report",
 	}, nil)
-	if req.Body != nil && req.Body != http.NoBody && req.ContentLength != 0 {
+	// 模型改写后转发的是新正文；观测数据仍记录调用方发出的原始字节，与请求头保持同一视图。
+	if rewritten {
+		record("request.body_chunk", struct{}{}, body)
+		requestEnded.Store(true)
+		record("request.body_completed", struct{}{}, nil)
+	} else if req.Body != nil && req.Body != http.NoBody && req.ContentLength != 0 {
 		req.Body = observedBody{ReadCloser: req.Body, onRead: func(bytes []byte) { record("request.body_chunk", struct{}{}, bytes) }, onEnd: func(err error) {
 			if errors.Is(err, io.EOF) && requestEnded.CompareAndSwap(false, true) {
 				record("request.body_completed", struct{}{}, nil)
