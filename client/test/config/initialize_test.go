@@ -124,7 +124,8 @@ func TestInitializeEncryptedConfig(t *testing.T) {
 	}
 	cliDir := t.TempDir()
 	cli := c
-	cli.Listen, cli.Target, cli.SyncURL = listen, upstream.URL, "https://127.0.0.1:1"
+	cli.Listen, cli.SyncURL = listen, "https://127.0.0.1:1"
+	cli.Upstreams = []config.Upstream{{ID: "sseinspector", Name: "SSEInspector", URL: upstream.URL, Kind: config.SSEInspectorKind, RequestCompression: "zstd"}}
 	cli.MasterFile, cli.QueueFile = filepath.Join(cliDir, "master.gpg"), filepath.Join(cliDir, "queue.db")
 	cli.Generation, cli.SyncToken = "", vault.Secret{}
 	template, err := json.Marshal(cli)

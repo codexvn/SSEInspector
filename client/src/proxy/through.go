@@ -5,6 +5,8 @@ import (
 	"bytes"
 	"compress/gzip"
 	"compress/zlib"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -19,25 +21,26 @@ import (
 	"github.com/klauspost/compress/zstd"
 
 	"sseinspector/client/src/capture"
+	"sseinspector/client/src/config"
 	"sseinspector/client/src/metrics"
 	"sseinspector/client/src/routing"
 )
 
-// Through 将请求压缩后送往 SSEInspector，由其恢复正文并访问模型上游。
+// Through 是客户端代理入口：按每个请求命中的上游决定经 SSEInspector 转发还是直连。
+// 未命中规则时使用 SSEInspector 上游；命中其他上游时交给 Direct 直连并上报。
 type Through struct {
-	Target              *url.URL
-	Transport           *http.Transport
-	Rules               []routing.Rule
-	Direct              http.Handler
-	ResolveHeaders      func(selection routing.Resolved) ([]routing.HeaderRule, error)
-	ClientToken         string
-	CompressRequests    bool
-	RequestCompression  string
-	ResponseCompression []string
-	ReturnCompressed    bool
-	Recorder            *capture.Recorder
-	NewID               func() (string, error)
-	OnError             func(error)
+	// Target 是 SSEInspector 代理地址，仅在上游类型为 SSEInspector 时作为转发目标。
+	Target         *url.URL
+	Transport      *http.Transport
+	Rules          []routing.Rule
+	Direct         *Direct
+	ResolveHeaders func(selection routing.Resolved) ([]routing.HeaderRule, error)
+	// Default 是未命中规则时的上游解析结果，由 config.DefaultUpstream 生成。
+	Default     routing.Resolved
+	ClientToken string
+	Recorder    *capture.Recorder
+	NewID       func() (string, error)
+	OnError     func(error)
 }
 
 func (p Through) ServeHTTP(w http.ResponseWriter, req *http.Request) {
@@ -50,14 +53,23 @@ func (p Through) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, "代理配置无效", http.StatusServiceUnavailable)
 		return
 	}
+	if p.Direct == nil {
+		p.Direct = &Direct{Transport: p.Transport, Recorder: p.Recorder, Default: p.Default,
+			SSEInspectorURL: p.Target, SSEInspectorToken: p.ClientToken, NewID: p.NewID, OnError: p.OnError}
+		if p.Direct.Recorder == nil {
+			p.Direct.Recorder = capture.New(nil)
+		}
+		if p.Direct.NewID == nil {
+			p.Direct.NewID = randomID
+		}
+	}
 	isWebSocket := strings.EqualFold(strings.TrimSpace(req.Header.Get("Upgrade")), "websocket")
-	if isWebSocket && p.Direct != nil {
-		// 模型名通常出现在升级后的 response.create 中，交由消息级代理选路。
-		p.Direct.ServeHTTP(w, req)
+	// Responses WebSocket 的模型名出现在升级后的消息里，由消息级代理逐轮选路。
+	if isWebSocket && strings.HasSuffix(strings.TrimRight(req.URL.Path, "/"), "/responses") {
+		p.Direct.serveResponsesWebSocket(w, req)
 		return
 	}
-	// WebSocket 在握手后传输帧，不存在可由 HTTP Content-Encoding 压缩的请求正文。
-	// SSEInspector 的 WS 桥接负责握手和逐跳扩展处理，因此这里只透明转发握手。
+	// 其他 WebSocket 连接在握手后传输帧，不存在可由 HTTP Content-Encoding 压缩的请求正文。
 	model, body, err := readModel(req, p.Rules)
 	if err != nil {
 		p.OnError(errors.New("读取请求正文失败"))
@@ -68,14 +80,23 @@ func (p Through) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		model = req.URL.Query().Get("model")
 	}
 	selection := routing.Resolve(model, p.Rules)
-	// 分流至其他上游时由直连代理采集并同步请求，避免仅转发而遗漏记录。
-	if selection.Target != "" && p.Direct != nil {
-		p.Direct.ServeHTTP(w, req)
-		return
+	if selection.RuleIndex < 0 {
+		selection = p.Default
+	} else if selection.Target == "" || selection.UpstreamKind == config.SSEInspectorKind {
+		// 规则未指定上游或指定了 SSEInspector 时都沿用默认上游：规则自身只提供模型改写与请求头，
+		// SSEInspector 的地址与压缩设置只有一份。
+		selection.Target, selection.UpstreamKind = p.Default.Target, p.Default.UpstreamKind
+		selection.RequestCompression, selection.ResponseCompression = p.Default.RequestCompression, p.Default.ResponseCompression
+		selection.ReturnCompressed = p.Default.ReturnCompressed
 	}
-	if selection.Target == "" {
-		selection.ResponseCompression = p.ResponseCompression
-		selection.ReturnCompressed = p.ReturnCompressed
+	// 命中非 SSEInspector 上游时由直连代理转发、采集并同步请求。
+	if selection.UpstreamKind != config.SSEInspectorKind {
+		if isWebSocket {
+			p.Direct.serveWebSocket(w, req, selection)
+		} else {
+			p.Direct.serveHTTP(w, req, selection)
+		}
+		return
 	}
 	if p.ResolveHeaders != nil {
 		selection.Headers, err = p.ResolveHeaders(selection)
@@ -86,13 +107,6 @@ func (p Through) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		}
 	}
 	target := p.Target
-	toSSEInspector := selection.Target == ""
-	if selection.Target != "" {
-		if target, err = url.Parse(selection.Target); err != nil {
-			http.Error(w, "规则目标地址无效", http.StatusBadRequest)
-			return
-		}
-	}
 	_, err = applyModelAlias(req, body, model, selection.UpstreamModel)
 	if err != nil {
 		p.OnError(errors.New("请求模型改写失败"))
@@ -100,23 +114,17 @@ func (p Through) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	algorithm := selection.RequestCompression
-	if algorithm == "" && toSSEInspector {
-		algorithm = p.RequestCompression
-	}
-	if algorithm == "" && ((toSSEInspector && p.CompressRequests) || selection.ForceCompression) {
-		algorithm = "zstd"
-	}
 	if isWebSocket {
 		algorithm = "identity"
 	}
-	if err := prepareClientRequest(req, p.ClientToken, algorithm, toSSEInspector && !isWebSocket); err != nil {
+	if err := prepareClientRequest(req, p.ClientToken, algorithm, !isWebSocket); err != nil {
 		p.OnError(errors.New("请求压缩初始化失败"))
 		http.Error(w, "代理无法创建请求", http.StatusServiceUnavailable)
 		return
 	}
 	var trace *metrics.Recorder
 	clientRequestID := ""
-	if toSSEInspector && !isWebSocket && p.Recorder != nil && p.NewID != nil {
+	if !isWebSocket && p.Recorder != nil && p.NewID != nil {
 		clientRequestID, err = p.NewID()
 		if err != nil || clientRequestID == "" {
 			p.OnError(errors.New("生成请求标识失败"))
@@ -184,7 +192,7 @@ func (p Through) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 					out.Out.Header.Del(strings.TrimSpace(name))
 				}
 			}
-			if toSSEInspector && !isWebSocket {
+			if !isWebSocket {
 				out.Out.Header.Set("X-SSEI-Client-Token", p.ClientToken)
 				if clientRequestID != "" {
 					out.Out.Header.Set("X-SSEI-Client-Request-ID", clientRequestID)
@@ -215,6 +223,15 @@ func (p Through) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		return p.Transport.RoundTrip(request)
 	})
 	proxy.ServeHTTP(w, req)
+}
+
+// randomID 为未注入标识生成器的调用方提供随机请求标识。
+func randomID() (string, error) {
+	var data [16]byte
+	if _, err := rand.Read(data[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(data[:]), nil
 }
 
 // readModel 读取 JSON 正文并返回顶层 model。没有规则、或正文不允许改写时不读取，返回的 body 为 nil；

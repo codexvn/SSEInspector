@@ -21,7 +21,7 @@ func newHandler(t *testing.T, configPath string) webui.Handler {
 	return webui.Handler{
 		Config: configPath,
 		Load: func(context.Context) (webui.Snapshot, error) {
-			return webui.Snapshot{Mode: "direct_report", Target: "http://127.0.0.1:8000", SyncURL: "https://ssei.invalid",
+			return webui.Snapshot{
 				Queue: queue.Stats{Requests: 2, Events: 3, PayloadBytes: 4}}, nil
 		},
 		Retry: func() error { return nil },
@@ -56,7 +56,7 @@ func headerConfig(t *testing.T, contents string) string {
 
 // 加密接口把明文交给注入的密封函数并返回密文；未配置时拒绝服务，响应不回显明文。
 func TestHandlerSealsHeader(t *testing.T) {
-	handler := newHandler(t, headerConfig(t, `{"rules":[{}, {"headers":[{}, {}, {"name":"Authorization"}]}]}`))
+	handler := newHandler(t, headerConfig(t, `{"version":2,"rules":[{}, {"headers":[{}, {}, {"name":"Authorization"}]}]}`))
 	handler.SealHeader = func(_ context.Context, index, position int, name string, plaintext []byte) (string, error) {
 		if index != 1 || position != 2 || name != "Authorization" || string(plaintext) != "secret-value" {
 			t.Errorf("密封函数收到错误参数: %d %d %s %q", index, position, name, plaintext)
@@ -117,7 +117,7 @@ func TestHandlerSealRejectsTrailingJSON(t *testing.T) {
 // 密文生成失败会留下不含明文或底层错误信息的诊断记录。
 func TestHandlerSealFailureReportsSafeError(t *testing.T) {
 	var logged string
-	handler := newHandler(t, headerConfig(t, `{"rules":[{"headers":[{"name":"Authorization"}]}]}`))
+	handler := newHandler(t, headerConfig(t, `{"version":2,"rules":[{"headers":[{"name":"Authorization"}]}]}`))
 	handler.SealHeader = func(context.Context, int, int, string, []byte) (string, error) {
 		return "", errors.New("sensitive-value")
 	}
@@ -141,7 +141,7 @@ func TestHandlerConfigReadFailureReturnsInternalError(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "missing", "config.json")
 	server := httptest.NewServer(newHandler(t, path))
 	defer server.Close()
-	request, _ := http.NewRequest(http.MethodPut, server.URL+"/api/config", strings.NewReader(`{"version":1}`))
+	request, _ := http.NewRequest(http.MethodPut, server.URL+"/api/config", strings.NewReader(`{"version":2}`))
 	request.Header.Set("Content-Type", "application/json")
 	response, err := http.DefaultClient.Do(request)
 	if err != nil {
@@ -192,11 +192,11 @@ func TestHandlerServesStatusAndRetry(t *testing.T) {
 func TestHandlerUpdatesEditableConfigOnly(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.json")
-	original := `{"version":1,"mode":"direct_report","listen":"127.0.0.1:1234","target":"http://localhost:8080",
-"request_compression":"zstd","sync_url":"https://localhost:8443","gpg_path":"gpg","gpg_home":"` + filepath.ToSlash(dir) + `",
+	original := `{"version":2,"listen":"127.0.0.1:1234","sync_url":"https://localhost:8443","gpg_path":"gpg","gpg_home":"` + filepath.ToSlash(dir) + `",
 "fingerprint":"0123456789abcdef0123456789abcdef01234567","master_file":"` + filepath.ToSlash(dir) + `/master.gpg",
 "queue_file":"` + filepath.ToSlash(dir) + `/queue.db","generation":"keep-generation",
 "sync_token":{"version":1,"generation":"keep-generation","id":"sync-token","nonce":"AAECAwQFBgcICQoL","ciphertext":"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="},
+"upstreams":[{"id":"sseinspector","name":"SSEInspector","url":"http://localhost:8080","kind":"sseinspector","request_compression":"zstd"}],
 "rules":[]}`
 	if err := os.WriteFile(path, []byte(original), 0600); err != nil {
 		t.Fatal(err)
@@ -217,11 +217,11 @@ func TestHandlerUpdatesEditableConfigOnly(t *testing.T) {
 	if err = json.Unmarshal(data, &edit); err != nil {
 		t.Fatal(err)
 	}
-	edit["target"] = "http://127.0.0.1:9999"
+	edit["sync_url"] = "http://127.0.0.1:9999"
 	if response, _ := putJSON(t, server.URL+"/api/config", edit); response.StatusCode != http.StatusBadRequest {
 		t.Fatal("配置文件专属字段不应由页面修改")
 	}
-	delete(edit, "target")
+	delete(edit, "sync_url")
 	edit["listen"] = "127.0.0.1:9999"
 	if response, payload := putJSON(t, server.URL+"/api/config", edit); response.StatusCode != http.StatusNoContent {
 		t.Fatalf("更新配置失败: %d %s", response.StatusCode, payload)
@@ -230,7 +230,7 @@ func TestHandlerUpdatesEditableConfigOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(saved), `"target": "http://localhost:8080"`) ||
+	if !strings.Contains(string(saved), `"url": "http://localhost:8080"`) ||
 		!strings.Contains(string(saved), `"sync_url": "https://localhost:8443"`) ||
 		!strings.Contains(string(saved), `"listen": "127.0.0.1:9999"`) ||
 		!strings.Contains(string(saved), "keep-generation") || !strings.Contains(string(saved), "sync-token") {

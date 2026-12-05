@@ -21,6 +21,7 @@ import (
 	"github.com/gorilla/websocket"
 
 	"sseinspector/client/src/capture"
+	"sseinspector/client/src/config"
 	"sseinspector/client/src/proxy"
 	"sseinspector/client/src/queue"
 	"sseinspector/client/src/routing"
@@ -62,11 +63,13 @@ func TestFullClientChain(t *testing.T) {
 	newID := func() (string, error) { return fmt.Sprintf("%032x", counter.Add(1)), nil }
 	var failures atomic.Int32
 	onError := func(error) { failures.Add(1) }
-	rules := []routing.Rule{{Enabled: true, ModelPattern: "alias", ModelRewrite: "actual", RestoreResponseModel: true}}
-	direct := proxy.Direct{Target: target, Transport: transport, Recorder: recorder, Rules: rules,
-		SSEInspectorToken: token, WebSocketCompression: true, NewID: newID, OnError: onError}
+	// 规则引用 SSEInspector 上游：请求经它转发并由它录制，客户端只上报链路指标。
+	rules := []routing.Rule{{Enabled: true, ModelPattern: "alias", ModelRewrite: "actual", RestoreResponseModel: true,
+		Target: endpoint, UpstreamKind: config.SSEInspectorKind, WebSocketCompression: true}}
+	direct := &proxy.Direct{Transport: transport, Recorder: recorder, Rules: rules,
+		Default: serverUpstream(target), SSEInspectorURL: target, SSEInspectorToken: token, NewID: newID, OnError: onError}
 	through := proxy.Through{Target: target, Transport: transport, Recorder: recorder, Rules: rules, ClientToken: token,
-		Direct: direct, RequestCompression: "zstd", NewID: newID, OnError: onError}
+		Default: serverUpstream(target), Direct: direct, NewID: newID, OnError: onError}
 	var active sync.WaitGroup
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		active.Add(1)

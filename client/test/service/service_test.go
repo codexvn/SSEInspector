@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	_ "sseinspector/client/src/config"
 	"sseinspector/client/src/queue"
 	"sseinspector/client/src/service"
 	"sseinspector/client/src/syncclient"
@@ -60,7 +61,7 @@ func TestServiceDrainsCaptureBeforeReturning(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		done <- (service.Service{Listener: listener, Target: target, Queue: q,
+		done <- (service.Service{Listener: listener, Default: serverUpstream(target), Queue: q,
 			Sender:  syncclient.Sender{Client: &http.Client{}, BaseURL: "https://127.0.0.1:1", Token: "test"},
 			OnError: func(error) {}}).Run(ctx)
 	}()
@@ -121,7 +122,8 @@ func TestServiceDrainsCaptureBeforeReturning(t *testing.T) {
 		t.Fatal(err)
 	}
 	stats, err := q.Stats(context.Background())
-	if err != nil || stats.Requests != 1 || stats.Events < 6 {
+	// 经 SSEInspector 的请求只录制链路指标，正文由 SSEInspector 服务端记录；指标事件在同步确认前必须保留在队列中。
+	if err != nil || stats.Requests != 1 || stats.Events < 2 {
 		t.Fatalf("未确认事件应保留在队列中: %+v, %v", stats, err)
 	}
 }

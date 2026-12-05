@@ -63,8 +63,8 @@ func TestWebSocketThroughRecordsLinkedMetrics(t *testing.T) {
 	transport.DisableCompression = true
 	defer transport.CloseIdleConnections()
 	finished := make(chan struct{})
-	direct := proxy.Direct{Target: target, Transport: transport, Recorder: recorder, SSEInspectorToken: "test-token",
-		WebSocketCompression: true, NewID: func() (string, error) { return connectionID, nil },
+	direct := proxy.Direct{Transport: transport, Recorder: recorder, SSEInspectorToken: "test-token", SSEInspectorURL: target,
+		Default: serverUpstream(target), NewID: func() (string, error) { return connectionID, nil },
 		OnError: func(err error) { t.Errorf("代理错误: %v", err) }}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { direct.ServeHTTP(w, r); close(finished) }))
 	defer server.Close()
@@ -127,7 +127,7 @@ func TestThroughRecordsLinkedMetrics(t *testing.T) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.DisableCompression = true
 	defer transport.CloseIdleConnections()
-	server := httptest.NewServer(proxy.Through{Target: target, Transport: transport, ClientToken: "test-token", Recorder: recorder,
+	server := httptest.NewServer(proxy.Through{Target: target, Transport: transport, ClientToken: "test-token", Default: serverUpstream(target), Recorder: recorder,
 		NewID: func() (string, error) { return requestID, nil }, OnError: func(err error) { t.Errorf("代理错误: %v", err) }})
 	defer server.Close()
 	response, err := server.Client().Post(server.URL+"/v1/responses", "application/json", strings.NewReader(`{"model":"test"}`))
@@ -218,7 +218,7 @@ func TestDirectPreservesEncodedBodiesAndRecordsEvents(t *testing.T) {
 	transport.DisableCompression = true
 	defer transport.CloseIdleConnections()
 	var captureError error
-	handler := proxy.Direct{Target: target, Transport: transport, Recorder: recorder,
+	handler := proxy.Direct{Default: directUpstream(target), SSEInspectorURL: target, Transport: transport, Recorder: recorder,
 		Rules: []routing.Rule{{Enabled: true, ModelPattern: "*", Headers: []routing.HeaderRule{
 			{Name: "Authorization", Mode: "set", Value: "Bearer replacement"},
 			{Name: "X-Internal-Hop", Mode: "set", Value: "configured"},
@@ -288,7 +288,7 @@ func TestDirectPreservesEncodedBodiesAndRecordsEvents(t *testing.T) {
 
 func TestDirectRejectsAutomaticDecompression(t *testing.T) {
 	target, _ := url.Parse("http://127.0.0.1")
-	handler := proxy.Direct{Target: target, Transport: http.DefaultTransport.(*http.Transport).Clone(), Recorder: capture.New(nil),
+	handler := proxy.Direct{Default: directUpstream(target), Transport: http.DefaultTransport.(*http.Transport).Clone(), Recorder: capture.New(nil),
 		NewID: func() (string, error) { return "request", nil }, OnError: func(error) {}}
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/", nil))
@@ -324,7 +324,7 @@ func TestDirectMarksIncompleteResponse(t *testing.T) {
 	defer transport.CloseIdleConnections()
 	var mu sync.Mutex
 	var failures int
-	handler := proxy.Direct{Target: target, Transport: transport, Recorder: recorder,
+	handler := proxy.Direct{Default: directUpstream(target), SSEInspectorURL: target, Transport: transport, Recorder: recorder,
 		NewID: func() (string, error) { return "request", nil }, OnError: func(error) { mu.Lock(); failures++; mu.Unlock() }}
 	served := make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -401,7 +401,7 @@ func TestDirectStreamsSSEBeforeUpstreamCompletes(t *testing.T) {
 	transport.DisableCompression = true
 	defer transport.CloseIdleConnections()
 	served := make(chan struct{})
-	handler := proxy.Direct{Target: target, Transport: transport, Recorder: recorder,
+	handler := proxy.Direct{Default: directUpstream(target), SSEInspectorURL: target, Transport: transport, Recorder: recorder,
 		NewID: func() (string, error) { return "request", nil }, OnError: func(error) { t.Error("代理或录制失败") }}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer close(served)
@@ -473,7 +473,7 @@ func TestDirectSkipsModelRewriteWithoutBodyAndRecordsOriginalBytes(t *testing.T)
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.DisableCompression = true
 	defer transport.CloseIdleConnections()
-	handler := proxy.Direct{Target: target, Transport: transport, Recorder: recorder,
+	handler := proxy.Direct{Default: directUpstream(target), SSEInspectorURL: target, Transport: transport, Recorder: recorder,
 		Rules: []routing.Rule{{Enabled: true, ModelPattern: "*", ModelRewrite: "upstream-model"}},
 		NewID: requestCounter(), OnError: func(err error) { t.Error(err) }}
 	// 响应返回时 handler 的 defer 可能尚未执行；等待它结束再关闭录制器，避免把正常的收尾误判为失败。

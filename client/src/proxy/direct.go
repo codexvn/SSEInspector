@@ -17,24 +17,24 @@ import (
 	"time"
 
 	"sseinspector/client/src/capture"
+	"sseinspector/client/src/config"
 	"sseinspector/client/src/metrics"
 	"sseinspector/client/src/routing"
 )
 
-// Direct 将请求发送到预先配置的内网目标，并将观察事件交给异步录制器。
+// Direct 把请求直接发往所选上游，并在旁路录制请求、响应与指标供后台上报。
 type Direct struct {
-	Target               *url.URL
-	Transport            *http.Transport
-	Recorder             *capture.Recorder
-	Rules                []routing.Rule
-	ResolveHeaders       func(selection routing.Resolved) ([]routing.HeaderRule, error)
-	RequestCompression   string
-	ResponseCompression  []string
-	ReturnCompressed     bool
-	WebSocketCompression bool
-	SSEInspectorToken    string
-	NewID                func() (string, error)
-	OnError              func(error)
+	Transport      *http.Transport
+	Recorder       *capture.Recorder
+	Rules          []routing.Rule
+	ResolveHeaders func(selection routing.Resolved) ([]routing.HeaderRule, error)
+	// Default 是未命中规则时的上游解析结果，供 WebSocket 消息级选路使用。
+	Default         routing.Resolved
+	SSEInspectorURL *url.URL
+	// SSEInspectorToken 非空时，目标为 SSEInspector 的 WebSocket 轮次附带客户端身份以关联指标。
+	SSEInspectorToken string
+	NewID             func() (string, error)
+	OnError           func(error)
 }
 
 type observedBody struct {
@@ -66,20 +66,49 @@ func (l proxyErrorLog) Write(message []byte) (int, error) {
 	return len(message), nil
 }
 
-// ServeHTTP 不修改客户端和上游之间的正文编码；WebSocket 需要独立的帧级采集。
+// ServeHTTP 解析请求命中的上游并直连转发。Responses WebSocket 按每轮消息选路，因此交给消息级代理。
 func (d Direct) ServeHTTP(w http.ResponseWriter, req *http.Request) {
-	if d.Target == nil || (d.Target.Scheme != "http" && d.Target.Scheme != "https") ||
-		d.Target.Host == "" || d.Target.User != nil || d.Target.RawQuery != "" || d.Target.Fragment != "" ||
-		d.Transport == nil || !d.Transport.DisableCompression || d.Recorder == nil || d.NewID == nil || d.OnError == nil {
-		http.Error(w, "代理配置无效", http.StatusServiceUnavailable)
-		return
-	}
-	if strings.EqualFold(strings.TrimSpace(req.Header.Get("Upgrade")), "websocket") {
+	model := ""
+	websocketUpgrade := strings.EqualFold(strings.TrimSpace(req.Header.Get("Upgrade")), "websocket")
+	if websocketUpgrade {
 		if strings.HasSuffix(strings.TrimRight(req.URL.Path, "/"), "/responses") {
 			d.serveResponsesWebSocket(w, req)
-		} else {
-			d.serveWebSocket(w, req)
+			return
 		}
+		model = req.URL.Query().Get("model")
+	} else {
+		_, body, err := readModel(req, d.Rules)
+		if err != nil {
+			http.Error(w, "请求正文读取失败", http.StatusBadRequest)
+			return
+		}
+		model, _, _ = routing.RewriteModel(body, "")
+	}
+	selection := routing.Resolve(model, d.Rules)
+	if selection.RuleIndex < 0 {
+		selection = d.Default
+	} else if selection.Target == "" {
+		// 规则只提供模型改写与请求头，地址与压缩沿用默认上游。
+		selection.Target, selection.UpstreamKind = d.Default.Target, d.Default.UpstreamKind
+		selection.RequestCompression, selection.ResponseCompression = d.Default.RequestCompression, d.Default.ResponseCompression
+		selection.ReturnCompressed, selection.WebSocketCompression = d.Default.ReturnCompressed, d.Default.WebSocketCompression
+	}
+	if websocketUpgrade {
+		d.serveWebSocket(w, req, selection)
+		return
+	}
+	if selection.UpstreamKind == config.SSEInspectorKind {
+		// 经 SSEInspector 的转发需要附带客户端身份并上报链路指标，由 Through 入口负责。
+		http.Error(w, "该上游需要经 SSEInspector 转发", http.StatusServiceUnavailable)
+		return
+	}
+	d.serveHTTP(w, req, selection)
+}
+
+// serveHTTP 把请求发往 selection 指定的上游；正文经规则改写后转发，原始字节进入录制。
+func (d Direct) serveHTTP(w http.ResponseWriter, req *http.Request, selection routing.Resolved) {
+	if d.Transport == nil || !d.Transport.DisableCompression || d.Recorder == nil || d.NewID == nil || d.OnError == nil {
+		http.Error(w, "代理配置无效", http.StatusServiceUnavailable)
 		return
 	}
 	originalHeaders := req.Header.Clone()
@@ -89,12 +118,6 @@ func (d Direct) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, "请求正文读取失败", http.StatusBadRequest)
 		return
 	}
-	selection := routing.Resolve(model, d.Rules)
-	if selection.Target == "" {
-		selection.RequestCompression = d.RequestCompression
-		selection.ResponseCompression = d.ResponseCompression
-		selection.ReturnCompressed = d.ReturnCompressed
-	}
 	if d.ResolveHeaders != nil {
 		selection.Headers, err = d.ResolveHeaders(selection)
 		if err != nil {
@@ -103,12 +126,11 @@ func (d Direct) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			return
 		}
 	}
-	target := d.Target
-	if selection.Target != "" {
-		if target, err = url.Parse(selection.Target); err != nil {
-			http.Error(w, "规则目标地址无效", http.StatusBadRequest)
-			return
-		}
+	target, err := url.Parse(selection.Target)
+	if err != nil || target.Host == "" || target.User != nil || target.RawQuery != "" || target.Fragment != "" ||
+		(target.Scheme != "http" && target.Scheme != "https") {
+		http.Error(w, "上游地址无效", http.StatusBadGateway)
+		return
 	}
 	rewritten, err := applyModelAlias(req, body, model, selection.UpstreamModel)
 	if err != nil {
@@ -245,9 +267,7 @@ func (d Direct) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 }
 
 // serveWebSocket 透明转发 WebSocket 握手和双向帧流，并把两个方向的原始帧写入本地队列。
-func (d Direct) serveWebSocket(w http.ResponseWriter, req *http.Request) {
-	model := req.URL.Query().Get("model")
-	selection := routing.Resolve(model, d.Rules)
+func (d Direct) serveWebSocket(w http.ResponseWriter, req *http.Request, selection routing.Resolved) {
 	if d.ResolveHeaders != nil {
 		var err error
 		selection.Headers, err = d.ResolveHeaders(selection)
@@ -257,13 +277,11 @@ func (d Direct) serveWebSocket(w http.ResponseWriter, req *http.Request) {
 			return
 		}
 	}
-	target := d.Target
-	if selection.Target != "" {
-		var err error
-		if target, err = url.Parse(selection.Target); err != nil {
-			http.Error(w, "规则目标地址无效", http.StatusBadRequest)
-			return
-		}
+	target, err := url.Parse(selection.Target)
+	if err != nil || target.Host == "" || target.User != nil || target.RawQuery != "" || target.Fragment != "" ||
+		(target.Scheme != "http" && target.Scheme != "https") {
+		http.Error(w, "上游地址无效", http.StatusBadGateway)
+		return
 	}
 	id, err := d.NewID()
 	if err != nil || id == "" {

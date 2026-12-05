@@ -8,11 +8,11 @@ SSEInspector 是 OpenAI / Anthropic API 的透明代理检查器：客户端把�
 
 `client/` 是独立的 Go 模块，源码放在 `client/src/`，黑盒测试放在 `client/test/`。`client/src/main.go` 加密配置并启动本机代理、后台同步与管理页面；`init` 命令使用已有 GPG 密钥创建配置、主密钥文件和队列，从标准输入读取同步令牌。队列以 `libsqlite3` 构建标签链接 SQLCipher，打开队列前验证加密能力，拒绝以普通 SQLite 创建明文队列。
 
-客户端有两个运行模式。`direct_report` 模式由本地代理访问目标服务，并在旁路录制请求、响应与指标，再通过后台任务同步记录；`through_sseinspector` 模式把请求发往 SSEInspector 代理端口，由服务端继续访问模型目标，本地负责压缩与转发。两种模式共用同一份加密配置、模型规则与同步令牌，通过 `mode` 字段切换；`request_compression` 在中转模式下取 `zstd` 或 `identity`，前者压缩未压缩的 HTTP 请求正文，已压缩的请求保持原样。
+转发目标是上游级别的配置。`upstreams` 数组是全部目标的唯一来源，其中必须且只能有一项 `kind` 为 `sseinspector`，它的 `url` 指向 SSEInspector 的代理地址并承接未命中规则的请求；其余上游由客户端直连，并在旁路录制请求、响应与指标后通过后台任务同步记录。经 SSEInspector 转发的请求由服务端录制，客户端只上报链路指标并附带 `X-SSEI-Client-Token`。配置版本为 2，版本 1 把运行模式与目标地址放在顶层，读取时直接拒绝并要求重新初始化，不做迁移。
 
 ### 模型规则与凭据
 
-配置的 `rules` 数组按顺序匹配请求正文中的顶层 `model` 字段，第一条启用且匹配的规则生效，未命中时沿用默认上游、原始模型名和原始请求头。每条规则必填 `enabled` 与 `model_pattern`（`*` 匹配包括斜线在内的任意字符），其余字段可选：`target` 是规则专属上游地址，`target_alias` 是页面显示用的目标名称，`model_rewrite` 是上游模型名，`rewrite_model` 控制是否把别名写入请求正文，`force_compression` 控制中转模式是否强制压缩未压缩的 HTTP 请求，`headers` 存放请求头规则。两种运行模式使用同一套规则，直连模式同样能按模型切换上游和改写模型名。HTTP 请求在转发前读取正文中的模型名；Responses WebSocket 连接按每一轮 `response.create` 消息中的模型名选路，同一连接上不同模型的轮次分别发往各自上游，响应中的模型名按同一规则回填。
+配置的 `rules` 数组按顺序匹配请求正文中的顶层 `model` 字段，第一条启用且匹配的规则生效，未命中时沿用 SSEInspector 上游、原始模型名和原始请求头。每条规则必填 `enabled` 与 `model_pattern`（`*` 匹配包括斜线在内的任意字符），其余字段可选：`upstream_id` 引用 `upstreams` 中的目标，为空时沿用 SSEInspector 上游；`target` 是规则专属的直连地址，与 `upstream_id` 互斥使用；`model_rewrite` 是上游模型名，`rewrite_model` 控制是否把别名写入请求正文，`headers` 存放请求头规则。上游的压缩设置随目标一起生效：`request_compression` 取 `zstd`、`gzip`、`deflate`、`br` 或 `identity`，只压缩未压缩的 HTTP 请求正文，已压缩的请求保持原样；`response_compression` 与 `return_compressed` 的语义与服务端的上游压缩设置一致。HTTP 请求在转发前读取正文中的模型名；Responses WebSocket 连接按每一轮 `response.create` 消息中的模型名选路，同一连接上不同模型的轮次分别发往各自上游，响应中的模型名按同一规则回填。
 
 `headers` 中的每项包含 `name`、`mode` 和加密后的 `secret`。`mode` 取 `set`、`set_if_missing` 或 `remove`；`Connection`、`Content-Length`、`Host`、`Transfer-Encoding` 等由协议层管理的请求头不能写入规则。客户端在规则命中并准备转发时才解密 `secret`，不会在启动时预先解密所有请求头。新建规则和请求头使用稳定 ID 绑定密文身份，规则排序或增删不会改变已有密文归属；未设置 ID 的配置仍按规则与请求头位置绑定。
 
@@ -28,21 +28,22 @@ SSEInspector 是 OpenAI / Anthropic API 的透明代理检查器：客户端把�
 
 同步失败采用退避重试，默认单次间隔不超过 30 秒，不限制重试次数和总持续时间。服务端返回 400、409、422 或报告序号缺口时只阻塞对应请求并保留其事件；返回其他 4xx 时同步停止并在日志中报告，这类错误通常是令牌无效或同步地址路径配置错误，需要修正配置后重启。
 
-本机管理页面位于 `/__ssei/`，提供运行模式、配置文件中的转发目标与同步服务地址、待同步队列数量和重试发送。页面可编辑 `mode`、`listen`、`request_compression` 和模型规则；SSEInspector 接入地址、同步服务地址、凭据、请求头覆盖及主密钥只从配置文件读取，不通过页面修改，页面只展示前两类地址的状态。规则页面支持模型匹配、目标别名、模型别名及是否写回请求，以及中转 HTTP 请求压缩；WebSocket 不使用 HTTP 正文压缩。路径路由校验把 `/client-sync` 及其子路径和大小写变体保留给客户端同步接口，禁止将其配置为普通上游前缀。配置保存后重启客户端生效；页面与接口只返回非敏感字段，访问受回环地址与来源校验限制。客户端启动时先为上次异常退出遗留的未完成请求补写终态：已有完整响应的请求只补写指标，其余请求标记为采集不完整。
+本机管理页面位于 `/__ssei/`，提供上游列表、模型规则、待同步队列数量和重试发送。页面可编辑 `listen`、`upstreams` 和模型规则；SSEInspector 上游在列表中固定为第一项，名称只读且不能删除。同步服务地址、凭据、请求头覆盖及主密钥只从配置文件读取，不通过页面修改。规则页面支持模型匹配、目标选择、模型别名及是否写回请求；每个上游的压缩设置沿用 SSEInspector 前端的压缩组件，WebSocket 不使用 HTTP 正文压缩。路径路由校验把 `/client-sync` 及其子路径和大小写变体保留给客户端同步接口，禁止将其配置为普通上游前缀。配置保存后重启客户端生效；页面与接口只返回非敏感字段，访问受回环地址与来源校验限制。客户端启动时先为上次异常退出遗留的未完成请求补写终态：已有完整响应的请求只补写指标，其余请求标记为采集不完整。
 
 `client/src/capture/` 提供事件的异步写入器：调用方将事件交给内存缓冲后即可继续处理流量，写入器按顺序提交 SQLCipher 队列，并在失败时报告和重试。内存缓冲中的事件尚未持久化，进程异常可能丢失；调用方关闭输入后须等待写入器排空，再关闭数据库。`client/src/service/` 协调代理、录制与同步的退出顺序。Responses WebSocket 连接由消息级代理处理：每一轮 `response.create` 单独选路、改写模型名并记录一轮的耗时与字节数；其他路径的 WebSocket 连接由反向代理透明转发并采集双向原始帧字节。WebSocket 不走 HTTP 正文压缩；开启压缩时，客户端到代理、代理到上游两段分别协商 permessage-deflate。
 
 ### 初始化模板
 
-初始化模板使用以下字段，GPG 目录、主密钥文件和队列文件必须是绝对路径，指纹是完整的 GPG 主密钥指纹。路径可以省略，默认使用用户目录下 `.sseinspector-client` 中的 `gnupg`、`master.gpg` 和 `queue.db`；`version` 可以省略，初始化产出的配置固定为版本 1。模板不保存令牌或密钥代；`ssei-client init <模板路径> [配置路径]` 从管道读取 SSEInspector 签发的同步令牌，并创建加密配置。默认启动配置位置为 `.sseinspector-client/config.json`。
+初始化模板使用以下字段，GPG 目录、主密钥文件和队列文件必须是绝对路径，指纹是完整的 GPG 主密钥指纹。路径可以省略，默认使用用户目录下 `.sseinspector-client` 中的 `gnupg`、`master.gpg` 和 `queue.db`；`version` 可以省略，初始化产出的配置固定为版本 2。`upstreams` 中未标类型的 `kind` 或标为 `sseinspector` 的第一项会被视为 SSEInspector 上游，并补齐标识、名称与请求压缩默认值 `zstd`。模板不保存令牌或密钥代；`ssei-client init <模板路径> [配置路径]` 从管道读取 SSEInspector 签发的同步令牌，并创建加密配置。默认启动配置位置为 `.sseinspector-client/config.json`。
 
 ```json
 {
-  "mode": "direct_report",
   "listen": "127.0.0.1:28474",
-  "target": "http://127.0.0.1:8000",
   "sync_url": "https://ssei.example.invalid",
-  "request_compression": "zstd",
+  "upstreams": [
+    {"id": "sseinspector", "name": "SSEInspector", "url": "http://127.0.0.1:3000", "kind": "sseinspector", "request_compression": "zstd"},
+    {"id": "internal", "name": "内网模型", "url": "http://127.0.0.1:8000"}
+  ],
   "gpg_path": "gpg",
   "gpg_home": "<GPG 目录绝对路径>",
   "fingerprint": "<GPG 主密钥完整指纹>",

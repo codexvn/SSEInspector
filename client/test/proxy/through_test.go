@@ -1,13 +1,11 @@
 package proxy_test
 
 import (
-	"bufio"
 	"bytes"
 	"compress/gzip"
 	"compress/zlib"
 	"encoding/json"
 	"io"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -16,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/andybalholm/brotli"
+	"github.com/gorilla/websocket"
 	"github.com/klauspost/compress/zstd"
 
 	"sseinspector/client/src/proxy"
@@ -24,6 +23,7 @@ import (
 
 // WebSocket 升级与双向数据应透传，不能返回 501 或修改消息。
 func TestThroughWebSocketUpgradePassthrough(t *testing.T) {
+	upgrader := websocket.Upgrader{}
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
 			t.Error("升级头缺失")
@@ -32,18 +32,16 @@ func TestThroughWebSocketUpgradePassthrough(t *testing.T) {
 		if r.Header.Get("Sec-WebSocket-Extensions") != "" {
 			t.Error("不应向上游协商 WebSocket 压缩")
 		}
-		conn, rw, err := w.(http.Hijacker).Hijack()
+		// 客户端未声明压缩时不得向上游协商，这里用标准升级器完成合法握手。
+		conn, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
 			t.Error(err)
 			return
 		}
 		defer conn.Close()
-		_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
-		_ = rw.Flush()
-		data := make([]byte, 6)
-		if _, err := io.ReadFull(rw, data); err == nil {
-			_, _ = rw.Write(data)
-			_ = rw.Flush()
+		kind, data, err := conn.ReadMessage()
+		if err == nil {
+			_ = conn.WriteMessage(kind, data)
 		}
 	}))
 	defer upstream.Close()
@@ -51,26 +49,23 @@ func TestThroughWebSocketUpgradePassthrough(t *testing.T) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.DisableCompression = true
 	defer transport.CloseIdleConnections()
-	server := httptest.NewServer(proxy.Through{Target: target, Transport: transport, ClientToken: "token", OnError: func(error) { t.Error("代理报告失败") }})
+	server := httptest.NewServer(proxy.Through{Target: target, Transport: transport, ClientToken: "token", Default: serverUpstream(target), OnError: func(error) { t.Error("代理报告失败") }})
 	defer server.Close()
-	serverURL, _ := url.Parse(server.URL)
-	conn, err := net.Dial("tcp", serverURL.Host)
+	dialer := websocket.Dialer{EnableCompression: true}
+	conn, response, err := dialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"/v1/responses", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	_, _ = io.WriteString(conn, "GET /v1/responses HTTP/1.1\r\nHost: "+serverURL.Host+"\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Extensions: permessage-deflate\r\n\r\n")
-	reader := bufio.NewReader(conn)
-	response, err := http.ReadResponse(reader, nil)
-	if err != nil {
+	// 客户端声明了压缩扩展，代理必须移除它，因此握手响应中不能出现 Sec-WebSocket-Extensions。
+	if response.StatusCode != http.StatusSwitchingProtocols || response.Header.Get("Sec-WebSocket-Extensions") != "" {
+		t.Fatalf("升级或压缩协商不符合预期: %d %q", response.StatusCode, response.Header.Get("Sec-WebSocket-Extensions"))
+	}
+	if err := conn.WriteMessage(websocket.BinaryMessage, []byte("abcdef")); err != nil {
 		t.Fatal(err)
 	}
-	if response.StatusCode != http.StatusSwitchingProtocols {
-		t.Fatalf("升级失败: %d", response.StatusCode)
-	}
-	_, _ = conn.Write([]byte("abcdef"))
-	actual := make([]byte, 6)
-	if _, err := io.ReadFull(reader, actual); err != nil || string(actual) != "abcdef" {
+	_, actual, err := conn.ReadMessage()
+	if err != nil || string(actual) != "abcdef" {
 		t.Fatalf("双向流不一致: %q %v", actual, err)
 	}
 }
@@ -116,7 +111,7 @@ func TestThroughCompressesRoutedUpstream(t *testing.T) {
 			transport := http.DefaultTransport.(*http.Transport).Clone()
 			transport.DisableCompression = true
 			defer transport.CloseIdleConnections()
-			handler := proxy.Through{Target: target, Transport: transport, ClientToken: "client-token", OnError: func(error) { t.Error("代理报告失败") }, Rules: []routing.Rule{{Enabled: true, ModelPattern: "chosen", Target: upstream.URL, RequestCompression: algorithm}}}
+			handler := proxy.Through{Target: target, Transport: transport, ClientToken: "client-token", Default: serverUpstream(target), OnError: func(error) { t.Error("代理报告失败") }, Rules: []routing.Rule{{Enabled: true, ModelPattern: "chosen", Target: upstream.URL, RequestCompression: algorithm}}}
 			server := httptest.NewServer(handler)
 			defer server.Close()
 			request, _ := http.NewRequest(http.MethodPost, server.URL+"/v1/messages", strings.NewReader(`{"model":"chosen","content":"payload"}`))
@@ -169,8 +164,10 @@ func TestThroughCompressesIdentityRequestBeforeSSEInspector(t *testing.T) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.DisableCompression = true
 	defer transport.CloseIdleConnections()
-	handler := proxy.Through{Target: target, Transport: transport, ClientToken: "client-token",
-		CompressRequests: true, OnError: func(error) { t.Error("代理报告失败") }}
+	def := serverUpstream(target)
+	def.RequestCompression = "zstd"
+	handler := proxy.Through{Target: target, Transport: transport, ClientToken: "client-token", Default: def,
+		OnError: func(error) { t.Error("代理报告失败") }}
 	server := httptest.NewServer(handler)
 	defer server.Close()
 	request, err := http.NewRequest(http.MethodPost, server.URL+"/v1/responses", bytes.NewReader([]byte(`{"model":"gpt"}`)))
@@ -215,7 +212,7 @@ func TestThroughRestoresResponseModel(t *testing.T) {
 			transport := http.DefaultTransport.(*http.Transport).Clone()
 			transport.DisableCompression = true
 			defer transport.CloseIdleConnections()
-			handler := proxy.Through{Target: target, Transport: transport, ClientToken: "token", OnError: func(error) { t.Error("代理报告失败") }, Rules: []routing.Rule{{Enabled: true, ModelPattern: "alias", ModelRewrite: "actual", RestoreResponseModel: true}}}
+			handler := proxy.Through{Target: target, Transport: transport, ClientToken: "token", Default: serverUpstream(target), OnError: func(error) { t.Error("代理报告失败") }, Rules: []routing.Rule{{Enabled: true, ModelPattern: "alias", ModelRewrite: "actual", RestoreResponseModel: true}}}
 			server := httptest.NewServer(handler)
 			defer server.Close()
 			request, _ := http.NewRequest(http.MethodPost, server.URL+"/v1/responses", strings.NewReader(`{"model":"alias"}`))
@@ -263,7 +260,7 @@ func TestThroughRestoresJSONModelAndRespectsNoTransform(t *testing.T) {
 			transport := http.DefaultTransport.(*http.Transport).Clone()
 			transport.DisableCompression = true
 			defer transport.CloseIdleConnections()
-			handler := proxy.Through{Target: target, Transport: transport, ClientToken: "token", OnError: func(error) {}, Rules: []routing.Rule{{Enabled: true, ModelPattern: "alias", ModelRewrite: "actual", RestoreResponseModel: true}}}
+			handler := proxy.Through{Target: target, Transport: transport, ClientToken: "token", Default: serverUpstream(target), OnError: func(error) {}, Rules: []routing.Rule{{Enabled: true, ModelPattern: "alias", ModelRewrite: "actual", RestoreResponseModel: true}}}
 			server := httptest.NewServer(handler)
 			defer server.Close()
 			request, _ := http.NewRequest(http.MethodPost, server.URL+"/v1/messages", strings.NewReader(`{"model":"alias"}`))
@@ -302,7 +299,7 @@ func TestThroughRestoresBrotliResponse(t *testing.T) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.DisableCompression = true
 	defer transport.CloseIdleConnections()
-	handler := proxy.Through{Target: target, Transport: transport, ClientToken: "token", OnError: func(error) { t.Error("代理报告失败") }, Rules: []routing.Rule{{Enabled: true, ModelPattern: "alias", ModelRewrite: "actual", RestoreResponseModel: true}}}
+	handler := proxy.Through{Target: target, Transport: transport, ClientToken: "token", Default: serverUpstream(target), OnError: func(error) { t.Error("代理报告失败") }, Rules: []routing.Rule{{Enabled: true, ModelPattern: "alias", ModelRewrite: "actual", RestoreResponseModel: true}}}
 	server := httptest.NewServer(handler)
 	defer server.Close()
 	request, _ := http.NewRequest(http.MethodPost, server.URL+"/v1/messages", strings.NewReader(`{"model":"alias"}`))
@@ -345,8 +342,10 @@ func TestThroughDoesNotDoubleCompressEncodedRequest(t *testing.T) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.DisableCompression = true
 	defer transport.CloseIdleConnections()
-	server := httptest.NewServer(proxy.Through{Target: target, Transport: transport, ClientToken: "client-token",
-		CompressRequests: true, OnError: func(error) { t.Error("代理报告失败") }})
+	def := serverUpstream(target)
+	def.RequestCompression = "zstd"
+	server := httptest.NewServer(proxy.Through{Target: target, Transport: transport, ClientToken: "client-token", Default: def,
+		OnError: func(error) { t.Error("代理报告失败") }})
 	defer server.Close()
 	request, err := http.NewRequest(http.MethodPost, server.URL+"/v1/messages", bytes.NewReader(wire))
 	if err != nil {
@@ -382,7 +381,7 @@ func TestThroughAppliesFirstMatchingModelAlias(t *testing.T) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.DisableCompression = true
 	defer transport.CloseIdleConnections()
-	server := httptest.NewServer(proxy.Through{Target: target, Transport: transport, ClientToken: "token",
+	server := httptest.NewServer(proxy.Through{Target: target, Transport: transport, ClientToken: "token", Default: serverUpstream(target),
 		Rules: []routing.Rule{
 			{Enabled: true, ModelPattern: "glm-*", ModelRewrite: "upstream-model"},
 			{Enabled: true, ModelPattern: "*", ModelRewrite: "too-late"},
@@ -424,8 +423,10 @@ func TestThroughTransportIsDecodedByReceiver(t *testing.T) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.DisableCompression = true
 	defer transport.CloseIdleConnections()
-	server := httptest.NewServer(proxy.Through{Target: target, Transport: transport, ClientToken: "token",
-		CompressRequests: true, OnError: func(error) { t.Error("代理报告失败") }})
+	def := serverUpstream(target)
+	def.RequestCompression = "zstd"
+	server := httptest.NewServer(proxy.Through{Target: target, Transport: transport, ClientToken: "token", Default: def,
+		OnError: func(error) { t.Error("代理报告失败") }})
 	defer server.Close()
 	payload := bytes.Repeat([]byte(`{"model":"echo"}`), 2000)
 	request, _ := http.NewRequest(http.MethodPost, server.URL+"/v1/responses", bytes.NewReader(payload))
@@ -456,8 +457,8 @@ func TestThroughSkipsCompressionForSignedRequests(t *testing.T) {
 		target, _ := url.Parse(upstream.URL)
 		transport := http.DefaultTransport.(*http.Transport).Clone()
 		transport.DisableCompression = true
-		server := httptest.NewServer(proxy.Through{Target: target, Transport: transport, ClientToken: "token",
-			CompressRequests: true, OnError: func(error) { t.Error("代理报告失败") }})
+		server := httptest.NewServer(proxy.Through{Target: target, Transport: transport, ClientToken: "token", Default: serverUpstream(target),
+			OnError: func(error) { t.Error("代理报告失败") }})
 		request, _ := http.NewRequest(http.MethodPost, server.URL+"/v1/messages", strings.NewReader("signed-body"))
 		for name, values := range signed {
 			for _, value := range values {

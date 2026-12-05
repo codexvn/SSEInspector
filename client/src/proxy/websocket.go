@@ -14,6 +14,7 @@ import (
 
 	"github.com/gorilla/websocket"
 
+	"sseinspector/client/src/config"
 	"sseinspector/client/src/metrics"
 	"sseinspector/client/src/routing"
 )
@@ -35,9 +36,16 @@ type wsUpstream struct {
 	turnCount    uint64
 }
 
+// defaultURL 把解析结果中的上游地址转成拨号使用的 URL；地址已由配置校验保证合法。
+func defaultURL(selection routing.Resolved) *url.URL {
+	target, _ := url.Parse(selection.Target)
+	return target
+}
+
 // serveResponsesWebSocket 以消息为单位选路；各上游连接独立协商 permessage-deflate。
 func (d Direct) serveResponsesWebSocket(w http.ResponseWriter, req *http.Request) {
-	allowCompression := d.WebSocketCompression
+	// 客户端连接只在至少一个可能的上游开启压缩时才提出协商，具体每段连接仍各自协商。
+	allowCompression := d.Default.WebSocketCompression
 	for _, rule := range d.Rules {
 		allowCompression = allowCompression || (rule.Enabled && rule.WebSocketCompression)
 	}
@@ -115,7 +123,8 @@ func (d Direct) serveResponsesWebSocket(w http.ResponseWriter, req *http.Request
 		}
 		address.Path = strings.TrimRight(address.Path, "/") + req.URL.Path
 		address.RawQuery = req.URL.RawQuery
-		through := selection.Target == "" && d.SSEInspectorToken != ""
+		// 目标为 SSEInspector 时附带客户端身份，使服务端能把每一轮记录与本地指标关联。
+		through := selection.UpstreamKind == config.SSEInspectorKind && d.SSEInspectorToken != ""
 		connectionID := ""
 		if through {
 			connectionID, err = d.NewID()
@@ -125,17 +134,15 @@ func (d Direct) serveResponsesWebSocket(w http.ResponseWriter, req *http.Request
 			headers.Set("X-SSEI-Client-Token", d.SSEInspectorToken)
 			headers.Set("X-SSEI-Client-Connection-ID", connectionID)
 		}
-		compress := selection.WebSocketCompression
-		if selection.Target == "" {
-			compress = d.WebSocketCompression
-		}
-		dialer := websocket.Dialer{Proxy: d.Transport.Proxy, NetDialContext: d.Transport.DialContext,
-			TLSClientConfig: d.Transport.TLSClientConfig, EnableCompression: compress}
+		dialer := websocket.Dialer{EnableCompression: selection.WebSocketCompression, Proxy: d.Transport.Proxy,
+			NetDialContext: d.Transport.DialContext, TLSClientConfig: d.Transport.TLSClientConfig}
 		if protocol := client.Subprotocol(); protocol != "" {
 			dialer.Subprotocols = []string{protocol}
 		}
 		ctx := req.Context()
-		if trace != nil { ctx = trace.WebSocketContext(ctx) }
+		if trace != nil {
+			ctx = trace.WebSocketContext(ctx)
+		}
 		connection, response, dialErr := dialer.DialContext(ctx, address.String(), headers)
 		if dialErr != nil {
 			if response != nil && response.Body != nil {
@@ -252,15 +259,15 @@ func (d Direct) serveResponsesWebSocket(w http.ResponseWriter, req *http.Request
 			active := current
 			mu.Unlock()
 			if active == nil {
-				// 非 Responses 消息仍须转发，不能因缺少模型字段而丢弃。
-				selection := routing.Resolved{RuleIndex: -1}
-				active, err = open(d.Target, selection, nil)
+				// 非 Responses 消息仍须转发，不能因缺少模型字段而丢弃；没有上一轮时发往默认上游。
+				selection := d.Default
+				active, err = open(defaultURL(d.Default), selection, nil)
 				if err != nil {
 					d.OnError(errors.New("WebSocket 上游连接失败"))
 					return
 				}
 				mu.Lock()
-				connections[fmt.Sprintf("%s\x00%d", d.Target.String(), selection.RuleIndex)] = active
+				connections[fmt.Sprintf("%s\x00%d", selection.Target, selection.RuleIndex)] = active
 				current = active
 				mu.Unlock()
 				startReader(active)
@@ -277,6 +284,13 @@ func (d Direct) serveResponsesWebSocket(w http.ResponseWriter, req *http.Request
 		selection := lastSelection
 		if model != "" {
 			selection = routing.Resolve(model, d.Rules)
+			if selection.RuleIndex < 0 {
+				selection = d.Default
+			} else if selection.Target == "" || selection.UpstreamKind == config.SSEInspectorKind {
+				// 规则只提供模型改写与请求头，地址和压缩沿用 SSEInspector 上游。
+				selection.Target, selection.UpstreamKind = d.Default.Target, d.Default.UpstreamKind
+				selection.WebSocketCompression = d.Default.WebSocketCompression
+			}
 			lastModel, lastSelection = model, selection
 		} else {
 			model = lastModel
@@ -288,13 +302,10 @@ func (d Direct) serveResponsesWebSocket(w http.ResponseWriter, req *http.Request
 				return
 			}
 		}
-		target := d.Target
-		if selection.Target != "" {
-			target, err = url.Parse(selection.Target)
-			if err != nil {
-				d.OnError(errors.New("规则目标地址无效"))
-				return
-			}
+		target, err := url.Parse(selection.Target)
+		if err != nil || target.Host == "" {
+			d.OnError(errors.New("上游地址无效"))
+			return
 		}
 		// 相同地址但不同请求头规则必须使用各自握手，避免凭据串用。
 		key := fmt.Sprintf("%s\x00%d", target.String(), selection.RuleIndex)

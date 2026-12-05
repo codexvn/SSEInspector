@@ -64,10 +64,11 @@ func TestResponsesWebSocketRoutesAndRestoresModel(t *testing.T) {
 	transport.DisableCompression = true
 	defer transport.CloseIdleConnections()
 	var sequence atomic.Int32
-	direct := proxy.Direct{Target: target, Transport: transport, Recorder: capture.New(nil),
-		NewID:                func() (string, error) { return string(rune('a' + sequence.Add(1))), nil },
-		WebSocketCompression: true,
-		OnError:              func(err error) { t.Errorf("代理错误: %v", err) },
+	def := directUpstream(target)
+	def.WebSocketCompression = true
+	direct := proxy.Direct{Default: def, SSEInspectorURL: target, Transport: transport, Recorder: capture.New(nil),
+		NewID:   func() (string, error) { return string(rune('a' + sequence.Add(1))), nil },
+		OnError: func(err error) { t.Errorf("代理错误: %v", err) },
 		Rules: []routing.Rule{
 			{Enabled: true, ModelPattern: "alias-a", ModelRewrite: "actual-a", RestoreResponseModel: true},
 			{Enabled: true, ModelPattern: "alias-b", ModelRewrite: "actual-b", Target: second.URL, RestoreResponseModel: true, WebSocketCompression: true},
@@ -140,9 +141,9 @@ func TestResponsesWebSocketCompressionDisabled(t *testing.T) {
 	transport.DisableCompression = true
 	defer transport.CloseIdleConnections()
 	var sequence atomic.Int32
-	direct := proxy.Direct{Target: target, Transport: transport, Recorder: capture.New(nil),
-		NewID:    func() (string, error) { return string(rune('a' + sequence.Add(1))), nil },
-		OnError:  func(err error) { t.Errorf("代理错误: %v", err) }}
+	direct := proxy.Direct{Default: directUpstream(target), SSEInspectorURL: target, Transport: transport, Recorder: capture.New(nil),
+		NewID:   func() (string, error) { return string(rune('a' + sequence.Add(1))), nil },
+		OnError: func(err error) { t.Errorf("代理错误: %v", err) }}
 	proxyServer := httptest.NewServer(direct)
 	defer proxyServer.Close()
 	dialer := websocket.Dialer{EnableCompression: true}

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"sseinspector/client/src/config"
 	"sseinspector/client/src/proxy"
 	"sseinspector/client/src/routing"
 )
@@ -40,9 +41,10 @@ func TestResponseEncodingNegotiation(t *testing.T) {
 			transport := http.DefaultTransport.(*http.Transport).Clone()
 			transport.DisableCompression = true
 			defer transport.CloseIdleConnections()
-			handler := proxy.Through{Target: target, Transport: transport, ClientToken: "token", OnError: func(err error) { t.Error(err) },
-				ResponseCompression: []string{"gzip", "br"}, ReturnCompressed: tc.passthrough,
-				Rules: []routing.Rule{{Enabled: true, ModelPattern: "test"}}}
+			def := serverUpstream(target)
+			def.ResponseCompression, def.ReturnCompressed = []string{"gzip", "br"}, tc.passthrough
+			handler := proxy.Through{Target: target, Transport: transport, ClientToken: "token", Default: def, OnError: func(err error) { t.Error(err) },
+				Rules: []routing.Rule{{Enabled: true, ModelPattern: "test", UpstreamKind: config.SSEInspectorKind}}}
 			server := httptest.NewServer(handler)
 			defer server.Close()
 			request, _ := http.NewRequest(http.MethodPost, server.URL+"/v1/responses", strings.NewReader(`{"model":"test"}`))

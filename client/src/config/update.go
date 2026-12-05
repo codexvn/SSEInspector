@@ -32,15 +32,10 @@ func HeaderBinding(path string, ruleIndex, headerIndex int) (string, string, str
 // Editable 是管理页面允许修改的字段；密钥、队列路径、凭据和 GPG 设置不在此列，
 // 它们只能在初始化时写入或由运维直接编辑配置文件。
 type Editable struct {
-	Version              int            `json:"version"`
-	Mode                 string         `json:"mode"`
-	Listen               string         `json:"listen"`
-	RequestCompression   string         `json:"request_compression"`
-	ResponseCompression  []string       `json:"response_compression"`
-	ReturnCompressed     bool           `json:"return_compressed"`
-	WebSocketCompression bool           `json:"websocket_compression"`
-	Upstreams            []Upstream     `json:"upstreams"`
-	Rules                []routing.Rule `json:"rules"`
+	Version   int            `json:"version"`
+	Listen    string         `json:"listen"`
+	Upstreams []Upstream     `json:"upstreams"`
+	Rules     []routing.Rule `json:"rules"`
 }
 
 // ReadEditable 返回可编辑配置，隐藏仅能通过配置文件管理的请求头。
@@ -56,9 +51,8 @@ func ReadEditable(path string) (Editable, error) {
 		rules[i].Headers = nil
 	}
 	return Editable{
-		Version: c.Version, Mode: c.Mode, Listen: c.Listen,
-		RequestCompression:  c.RequestCompression,
-		ResponseCompression: c.ResponseCompression, ReturnCompressed: c.ReturnCompressed, WebSocketCompression: c.WebSocketCompression,
+		Version:   c.Version,
+		Listen:    c.Listen,
 		Upstreams: c.Upstreams,
 		Rules:     rules,
 	}, nil
@@ -74,12 +68,7 @@ func Update(path string, edit Editable) error {
 	if edit.Version != current.Version {
 		return &ValidationError{"配置版本与当前文件不一致，请刷新后重试"}
 	}
-	current.Mode = edit.Mode
 	current.Listen = edit.Listen
-	current.RequestCompression = edit.RequestCompression
-	current.ResponseCompression = edit.ResponseCompression
-	current.ReturnCompressed = edit.ReturnCompressed
-	current.WebSocketCompression = edit.WebSocketCompression
 	current.Upstreams = edit.Upstreams
 	currentByID := make(map[string]routing.Rule, len(current.Rules))
 	for _, rule := range current.Rules {

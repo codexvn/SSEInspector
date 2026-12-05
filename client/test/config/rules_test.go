@@ -107,6 +107,20 @@ func TestDisabledRuleDoesNotRequireDecryptableSecret(t *testing.T) {
 	}
 }
 
+// 停用规则重新启用前没有再次校验的机会，引用的上游与目标地址必须始终有效。
+func TestDisabledRuleRejectsDanglingUpstreamAndTarget(t *testing.T) {
+	for _, rule := range []routing.Rule{
+		{Enabled: false, ModelPattern: "m", UpstreamID: "missing-upstream"},
+		{Enabled: false, ModelPattern: "m", Target: "ftp://model.example.com"},
+	} {
+		c := valid(t)
+		c.Rules = []routing.Rule{rule}
+		if err := c.Validate(); err == nil {
+			t.Fatalf("停用规则的无效引用未被拒绝: %+v", rule)
+		}
+	}
+}
+
 // 密文不是合法 JSON 时配置被拒绝；remove 不需要值。
 func TestValidateRejectsMalformedHeaderRules(t *testing.T) {
 	for _, rule := range []routing.Rule{

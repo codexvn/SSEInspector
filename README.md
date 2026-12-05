@@ -96,7 +96,7 @@ SELECT records.* FROM records JOIN session_requests ON records.request_id = sess
 
 ## Go 客户端
 
-`client/` 是独立的 Go 本机客户端，支持直接连接目标服务，或经 SSEInspector 服务转发请求。客户端可按模型规则选择目标、改写模型名和设置请求头；请求头值可以用主密钥加密后保存在配置文件中，并在转发时解密。待同步记录保存在本地 SQLCipher 队列，连接恢复后继续同步。
+`client/` 是独立的 Go 本机客户端。配置中的 `upstreams` 是全部转发目标：其中固定一项 `kind` 为 `sseinspector`，指向 SSEInspector 的代理地址，承接未命中规则的请求；其余上游由客户端直连并上报记录。模型规则通过 `upstream_id` 选择目标，并可改写模型名和设置请求头；请求头值可以用主密钥加密后保存在配置文件中，并在转发时解密。待同步记录保存在本地 SQLCipher 队列，连接恢复后继续同步。
 
 ### 准备
 
@@ -125,10 +125,12 @@ curl -X POST http://127.0.0.1:3001/api/client-sync/clients \
 
 ```json
 {
-  "mode": "direct_report",
   "listen": "127.0.0.1:28474",
-  "target": "http://127.0.0.1:8000",
   "sync_url": "https://ssei.example.invalid",
+  "upstreams": [
+    {"id": "sseinspector", "name": "SSEInspector", "url": "http://127.0.0.1:3000", "kind": "sseinspector", "request_compression": "zstd"},
+    {"id": "internal", "name": "内网模型", "url": "http://127.0.0.1:8000"}
+  ],
   "gpg_path": "gpg",
   "gpg_home": "/home/me/.sseinspector-client/gnupg",
   "fingerprint": "<GPG 主密钥完整指纹>",

@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"sseinspector/client/src/capture"
+	"sseinspector/client/src/config"
 	"sseinspector/client/src/proxy"
 	"sseinspector/client/src/queue"
 	"sseinspector/client/src/routing"
@@ -23,18 +24,13 @@ import (
 // Service 使用调用方创建的加密队列和监听器；队列的关闭仍由调用方负责。
 type Service struct {
 	Listener net.Listener
-	Mode     string
-	Target   *url.URL
 	Queue    *queue.Queue
 	Sender   syncclient.Sender
 	// Rules 保留配置中的密文；命中规则后才由 ResolveHeaders 在转发请求时解密。
-	Rules                []routing.Rule
-	ResolveHeaders       func(selection routing.Resolved) ([]routing.HeaderRule, error)
-	CompressRequests     bool
-	RequestCompression   string
-	ResponseCompression  []string
-	ReturnCompressed     bool
-	WebSocketCompression bool
+	Rules          []routing.Rule
+	ResolveHeaders func(selection routing.Resolved) ([]routing.HeaderRule, error)
+	// Default 是未命中规则时的上游解析结果，必须是 SSEInspector 上游。
+	Default routing.Resolved
 	// ConfigPath 供管理页面读写可编辑配置；为空时配置接口返回不可用。
 	ConfigPath string
 	// SealHeader 供管理页面加密请求头规则值；为空时加密接口返回不可用。
@@ -143,7 +139,8 @@ func (s Service) Run(ctx context.Context) error {
 
 // validate 拒绝不完整的配置和非回环监听，避免代理成为对外开放的转发端。
 func (s Service) validate() error {
-	if s.Listener == nil || s.Queue == nil || s.OnError == nil || s.Target == nil ||
+	if s.Listener == nil || s.Queue == nil || s.OnError == nil || s.Default.Target == "" ||
+		s.Default.UpstreamKind != config.SSEInspectorKind ||
 		s.Sender.Client == nil || s.Sender.Token == "" || s.Sender.BaseURL == "" {
 		return errors.New("客户端服务配置不完整")
 	}
@@ -154,29 +151,19 @@ func (s Service) validate() error {
 	return nil
 }
 
-// buildServer 按运行模式装配业务代理与本机管理页面；返回的 Transport 由调用方负责关闭空闲连接。
+// buildServer 装配业务代理与本机管理页面；每个请求按命中的上游决定经 SSEInspector 转发还是直连。
+// 返回的 Transport 由调用方负责关闭空闲连接。
 func (s Service) buildServer(recorder *capture.Recorder, retrySync chan struct{}) (*http.Server, *http.Transport) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.DisableCompression = true
-	mode := s.Mode
-	if mode == "" {
-		mode = "direct_report"
-	}
-	var proxyHandler http.Handler
-	switch mode {
-	default:
+	serverURL, err := url.Parse(s.Default.Target)
+	if err != nil || serverURL.Host == "" {
 		return nil, nil
-	case "direct_report":
-		proxyHandler = proxy.Direct{Target: s.Target, Transport: transport, Recorder: recorder, Rules: s.Rules, ResolveHeaders: s.ResolveHeaders,
-			RequestCompression: s.RequestCompression, ResponseCompression: s.ResponseCompression, ReturnCompressed: s.ReturnCompressed, WebSocketCompression: s.WebSocketCompression,
-			NewID: requestID, OnError: s.OnError}
-	case "through_sseinspector":
-		direct := proxy.Direct{Target: s.Target, Transport: transport, Recorder: recorder, Rules: s.Rules,
-			ResolveHeaders: s.ResolveHeaders, WebSocketCompression: s.WebSocketCompression, SSEInspectorToken: s.Sender.Token, NewID: requestID, OnError: s.OnError}
-		proxyHandler = proxy.Through{Target: s.Target, Transport: transport, Rules: s.Rules, ResolveHeaders: s.ResolveHeaders, ClientToken: s.Sender.Token,
-			Direct: direct, CompressRequests: s.CompressRequests, RequestCompression: s.RequestCompression,
-			ResponseCompression: s.ResponseCompression, ReturnCompressed: s.ReturnCompressed, Recorder: recorder, NewID: requestID, OnError: s.OnError}
 	}
+	direct := &proxy.Direct{Transport: transport, Recorder: recorder, Rules: s.Rules, ResolveHeaders: s.ResolveHeaders,
+		Default: s.Default, SSEInspectorURL: serverURL, SSEInspectorToken: s.Sender.Token, NewID: requestID, OnError: s.OnError}
+	proxyHandler := proxy.Through{Target: serverURL, Transport: transport, Rules: s.Rules, ResolveHeaders: s.ResolveHeaders,
+		Direct: direct, Default: s.Default, ClientToken: s.Sender.Token, Recorder: recorder, NewID: requestID, OnError: s.OnError}
 	management := webui.Handler{
 		Config: s.ConfigPath, OnError: s.OnError,
 		SealHeader: func(ctx context.Context, index, position int, name string, plaintext []byte) (string, error) {
@@ -193,7 +180,7 @@ func (s Service) buildServer(recorder *capture.Recorder, retrySync chan struct{}
 		},
 		Load: func(ctx context.Context) (webui.Snapshot, error) {
 			stats, err := s.Queue.Stats(ctx)
-			return webui.Snapshot{Mode: mode, Target: s.Target.String(), SyncURL: s.Sender.BaseURL, Queue: stats}, err
+			return webui.Snapshot{Queue: stats}, err
 		},
 		Retry: func() error {
 			select {

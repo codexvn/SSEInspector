@@ -24,7 +24,8 @@ type Rule struct {
 	RewriteModel         *bool  `json:"rewrite_model,omitempty"`
 	RestoreResponseModel bool   `json:"restore_response_model,omitempty"`
 	ForceCompression     bool   `json:"force_compression,omitempty"`
-	// RequestCompression 由上游配置解析，仅在运行时使用。
+	// 以下字段由所引用的上游解析，仅在运行时使用。
+	UpstreamKind         string       `json:"-"`
 	RequestCompression   string       `json:"-"`
 	ResponseCompression  []string     `json:"-"`
 	ReturnCompressed     bool         `json:"-"`
@@ -45,7 +46,9 @@ type HeaderRule struct {
 
 // Resolved 是单个请求命中的规则结果：上游地址（空表示默认上游）、上游模型名和请求头规则。
 type Resolved struct {
-	Target               string
+	Target string
+	// UpstreamKind 标记目标是否为 SSEInspector；Target 为空时由调用方用默认上游补齐。
+	UpstreamKind         string
 	UpstreamModel        string
 	RestoreResponseModel bool
 	ForceCompression     bool
@@ -81,14 +84,19 @@ func match(pattern, value string) bool {
 	return i == len(p)
 }
 
-// Validate 拒绝启用了但没有实际作用的规则，以及不合法的目标地址。
+// Validate 拒绝启用了但没有实际作用的规则，以及任何状态下都不合法的标识与请求头；
+// 停用的规则在重新启用前不能再修正，因此标识与请求头校验不区分启用状态。
 func (r Rule) Validate() error {
 	if !r.Enabled {
-		return nil
+		return r.validateIdentity()
 	}
 	if r.ModelPattern == "" || (r.Target == "" && r.UpstreamID == "" && r.ModelRewrite == "" && len(r.Headers) == 0 && !r.ForceCompression) {
 		return errors.New("模型规则无效：需要模式，以及目标、模型别名或请求头之一")
 	}
+	return r.validateIdentity()
+}
+
+func (r Rule) validateIdentity() error {
 	if r.ID != "" && !validID(r.ID) {
 		return errors.New("模型规则标识无效")
 	}
@@ -147,7 +155,7 @@ func Resolve(model string, rules []Rule) Resolved {
 		if rule.RewriteModel != nil && !*rule.RewriteModel {
 			modelRewrite = ""
 		}
-		return Resolved{Target: rule.Target, UpstreamModel: modelRewrite, RestoreResponseModel: rule.RestoreResponseModel, ForceCompression: rule.ForceCompression, RequestCompression: rule.RequestCompression, ResponseCompression: rule.ResponseCompression, ReturnCompressed: rule.ReturnCompressed, WebSocketCompression: rule.WebSocketCompression,
+		return Resolved{Target: rule.Target, UpstreamKind: rule.UpstreamKind, UpstreamModel: modelRewrite, RestoreResponseModel: rule.RestoreResponseModel, ForceCompression: rule.ForceCompression, RequestCompression: rule.RequestCompression, ResponseCompression: rule.ResponseCompression, ReturnCompressed: rule.ReturnCompressed, WebSocketCompression: rule.WebSocketCompression,
 			RuleIndex: index, RuleID: rule.ID, Headers: rule.Headers}
 	}
 	return Resolved{RuleIndex: -1}

@@ -22,18 +22,36 @@ func RuntimeRules(c Config, master []byte) ([]routing.Rule, error) {
 		if out[i].UpstreamID != "" {
 			for _, upstream := range c.Upstreams {
 				if upstream.ID == out[i].UpstreamID {
-					out[i].Target = upstream.URL
-					out[i].ForceCompression = upstream.RequestCompression == "zstd"
-					out[i].RequestCompression = upstream.RequestCompression
-					out[i].ResponseCompression = append([]string(nil), upstream.ResponseCompression...)
-					out[i].ReturnCompressed = upstream.ReturnCompressed
-					out[i].WebSocketCompression = upstream.WebSocketCompression
+					applyUpstream(&out[i], upstream)
 					break
 				}
 			}
 		}
 	}
 	return out, nil
+}
+
+// applyUpstream 把上游的地址、类型与压缩设置写入规则，供代理在命中后直接使用。
+func applyUpstream(rule *routing.Rule, upstream Upstream) {
+	rule.Target = upstream.URL
+	rule.UpstreamKind = upstream.Kind
+	rule.ForceCompression = false
+	rule.RequestCompression = upstream.RequestCompression
+	rule.ResponseCompression = append([]string(nil), upstream.ResponseCompression...)
+	rule.ReturnCompressed = upstream.ReturnCompressed
+	rule.WebSocketCompression = upstream.WebSocketCompression
+}
+
+// DefaultUpstream 把 SSEInspector 上游整理成未命中规则时的解析结果。
+func DefaultUpstream(c Config) routing.Resolved {
+	upstream := c.SSEInspector()
+	resolved := routing.Resolved{RuleIndex: -1, Target: upstream.URL, UpstreamKind: upstream.Kind,
+		RequestCompression: upstream.RequestCompression, ResponseCompression: append([]string(nil), upstream.ResponseCompression...),
+		ReturnCompressed: upstream.ReturnCompressed, WebSocketCompression: upstream.WebSocketCompression}
+	if resolved.RequestCompression == "" {
+		resolved.RequestCompression = "zstd"
+	}
+	return resolved
 }
 
 // ResolveHeaders 只在已命中规则准备转发时解密其请求头值，并清理临时明文字节。

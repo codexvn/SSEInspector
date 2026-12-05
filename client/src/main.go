@@ -1,4 +1,4 @@
-// 客户端入口加载已经初始化的加密配置，并运行内网直连上报服务。
+// 客户端入口加载已经初始化的加密配置，并运行本机代理、记录同步与管理页面。
 package main
 
 import (
@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -47,10 +46,6 @@ func run(ctx context.Context, path string) (result error) {
 		return err
 	}
 	defer clear(token)
-	target, err := url.Parse(cfg.Target)
-	if err != nil {
-		return errors.New("目标地址无效")
-	}
 	listener, err := net.Listen("tcp", cfg.Listen)
 	if err != nil {
 		return fmt.Errorf("本地代理监听失败: %w", err)
@@ -62,14 +57,13 @@ func run(ctx context.Context, path string) (result error) {
 	}
 	client := syncclient.NewHTTPClient()
 	headerSealer := config.NewHeaderSealer(cfg.Generation, master, q)
-	return (service.Service{Listener: listener, Mode: cfg.Mode, Target: target, Queue: q,
+	return (service.Service{Listener: listener, Queue: q,
 		Sender: syncclient.Sender{Client: client, BaseURL: cfg.SyncURL, Token: string(token)},
-		Rules:  rules, ResolveHeaders: func(selection routing.Resolved) ([]routing.HeaderRule, error) {
+		Rules:  rules, Default: config.DefaultUpstream(cfg),
+		ResolveHeaders: func(selection routing.Resolved) ([]routing.HeaderRule, error) {
 			return config.ResolveHeaders(cfg.Generation, master, selection.RuleIndex, selection.RuleID, selection.Headers)
 		},
-		CompressRequests: cfg.RequestCompression != "identity", RequestCompression: cfg.RequestCompression,
-		ResponseCompression: cfg.ResponseCompression, ReturnCompressed: cfg.ReturnCompressed, WebSocketCompression: cfg.WebSocketCompression, ConfigPath: path,
-		SealHeader: headerSealer.SealHeader, SealHeaderStable: headerSealer.SealHeaderFor,
+		ConfigPath: path, SealHeader: headerSealer.SealHeader, SealHeaderStable: headerSealer.SealHeaderFor,
 		OnError: func(err error) { fmt.Fprintln(os.Stderr, err) }}).Run(ctx)
 }
 
