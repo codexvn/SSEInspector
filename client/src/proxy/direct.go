@@ -281,6 +281,10 @@ func (d Direct) serveHTTP(w http.ResponseWriter, req *http.Request, selection ro
 	recorder := metrics.New()
 	var reported sync.Once
 	var requestEnded, responseEnded atomic.Bool
+	// 完整性以协议终止事件为准：调用方收到终止事件后会立即关闭连接，届时上游读取不会返回 EOF。
+	var responseBytesRead atomic.Int64
+	var upstreamResponse *http.Response
+	terminal := &terminalWatcher{}
 	startMetadata := map[string]any{
 		"method": req.Method, "path": req.URL.RequestURI(), "timestamp": time.Now().UTC().Format(time.RFC3339Nano),
 		"upstream": target.String(), "headers": originalHeaders, "mode": "direct_report", "trace_id": outgoing.Trace,
@@ -343,9 +347,31 @@ func (d Direct) serveHTTP(w http.ResponseWriter, req *http.Request, selection ro
 	var linked bool
 	defer func() {
 		failure := recover()
-		if failure != nil || !requestEnded.Load() || (!failed && !responseEnded.Load()) {
-			record("capture.incomplete", map[string]any{"reason": "stream_incomplete"}, nil)
-		} else if !failed {
+		// 先关闭监听器并等待排空，再读取终止标记，避免遗漏最后一个网络块。
+		terminal.Close()
+		completed := false
+		reason := ""
+		switch {
+		case failure != nil:
+			reason = "proxy_panic"
+		case !requestEnded.Load():
+			reason = "request_incomplete"
+		case failed:
+			// 上游失败已由 request.failed 表示，不再重复标记采集状态。
+		case terminal.Active():
+			completed = terminal.Terminal()
+			if !completed {
+				reason = incompleteReason(req)
+			}
+		default:
+			completed = responseEnded.Load() || bodyLengthComplete(upstreamResponse, req.Method, responseBytesRead.Load())
+			if !completed {
+				reason = incompleteReason(req)
+			}
+		}
+		if reason != "" {
+			record("capture.incomplete", map[string]any{"reason": reason}, nil)
+		} else if completed {
 			record("response.completed", struct{}{}, nil)
 		}
 		recorder.Finish()
@@ -397,7 +423,13 @@ func (d Direct) serveHTTP(w http.ResponseWriter, req *http.Request, selection ro
 			linked = linkedResponse(response.Header)
 			chain.ClearHeaders(response.Header)
 			record("response.started", map[string]any{"status": response.StatusCode, "headers": response.Header}, nil)
-			body := observedBody{ReadCloser: response.Body, onRead: func(bytes []byte) { record("response.body_chunk", struct{}{}, bytes) }, onEnd: func(err error) {
+			upstreamResponse = response
+			terminal = newTerminalWatcher(response.Header.Get("Content-Type"), response.Header.Get("Content-Encoding"))
+			body := observedBody{ReadCloser: response.Body, onRead: func(payload []byte) {
+				record("response.body_chunk", struct{}{}, payload)
+				responseBytesRead.Add(int64(len(payload)))
+				terminal.Feed(payload)
+			}, onEnd: func(err error) {
 				if errors.Is(err, io.EOF) {
 					responseEnded.Store(true)
 				}
@@ -449,6 +481,9 @@ func (d Direct) serveWebSocket(w http.ResponseWriter, req *http.Request, selecti
 	}
 	setOutgoingChain(req.Header, outgoing)
 	var linked bool
+	// 非 101 的握手响应仍按 HTTP 正文判定完整性，规则与普通请求一致。
+	var handshakeResponse *http.Response
+	var handshakeBytesRead atomic.Int64
 	record := func(kind string, metadata any, payload []byte) {
 		encoded, encodeErr := json.Marshal(metadata)
 		if encodeErr == nil {
@@ -475,9 +510,14 @@ func (d Direct) serveWebSocket(w http.ResponseWriter, req *http.Request, selecti
 		reported.Do(func() { d.OnError(fmt.Errorf("请求录制不可用: %w", err)) })
 	}
 	defer func() {
-		if !requestEnded.Load() || !responseEnded.Load() || failed.Load() {
-			record("capture.incomplete", map[string]any{"reason": "websocket_incomplete"}, nil)
-		} else {
+		switch {
+		case !requestEnded.Load():
+			record("capture.incomplete", map[string]any{"reason": "request_incomplete"}, nil)
+		case failed.Load():
+			// 上游失败已由 request.failed 表示，不再重复标记采集状态。
+		case !responseEnded.Load() && !bodyLengthComplete(handshakeResponse, req.Method, handshakeBytesRead.Load()):
+			record("capture.incomplete", map[string]any{"reason": incompleteReason(req)}, nil)
+		default:
 			// WebSocket 升级后的双向数据在连接关闭时结束；同步协议需要显式的请求终态。
 			record("request.body_completed", struct{}{}, nil)
 			record("response.completed", struct{}{}, nil)
@@ -555,8 +595,10 @@ func (d Direct) serveWebSocket(w http.ResponseWriter, req *http.Request, selecti
 				}
 				return nil
 			}
+			handshakeResponse = response
 			body := observedBody{ReadCloser: response.Body, onRead: func(payload []byte) {
 				record("response.body_chunk", struct{}{}, payload)
+				handshakeBytesRead.Add(int64(len(payload)))
 			}, onEnd: func(readErr error) {
 				if errors.Is(readErr, io.EOF) {
 					responseEnded.Store(true)

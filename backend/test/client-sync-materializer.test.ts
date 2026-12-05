@@ -157,6 +157,15 @@ async function run(): Promise<void> {
     assert.equal((await db.query("SELECT state FROM client_sync_materializations WHERE request_id = 'damaged'"))[0].state, 'failed');
     assert.equal(await materializeNextClientSyncRequest(db), true, '损坏的请求不得阻塞其他客户端');
     assert.equal((await db.query("SELECT state FROM client_sync_materializations WHERE request_id = 'after-damaged'"))[0].state, 'completed');
+
+    // 采集中断原因映射为可读文案：调用方提前断开不能与上游中断混为一谈。
+    const closed = events('closed-early', { messages: [] }, Buffer.from('{}'));
+    closed[5] = { ...closed[5], kind: 'capture.incomplete', metadata: JSON.stringify({ reason: 'client_closed' }) };
+    await commitClientSyncEvents(db, 'client-a', closed);
+    while (await materializeNextClientSyncRequest(db)) { /* 处理队列中剩余请求。 */ }
+    const closedRow = (await db.query(`SELECT r.error AS error FROM requests r
+      JOIN client_sync_materializations m ON m.record_id = r.id WHERE m.request_id = 'closed-early'`))[0];
+    assert.equal(closedRow.error, '调用方在响应完成前断开');
   } finally {
     if (db.isInitialized) await db.destroy();
     await fs.rm(dir, { recursive: true, force: true });

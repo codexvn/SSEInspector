@@ -97,6 +97,36 @@ function validateLifecycle(events: Event[]): void {
   if (!incomplete && !failed && (!requestEnded || !responseEnded)) throw new InvalidSyncEvent('同步事件生命周期不完整');
 }
 
+/**
+ * 采集中断原因写在客户端 capture.incomplete 事件的元数据里。
+ * 旧客户端没有 reason 字段时保留通用文案；未知原因同样回落到通用文案。
+ */
+function incompleteText(events: Event[]): string {
+  const event = events.find(item => item.kind === 'capture.incomplete');
+  if (!event) return '客户端采集不完整';
+  let reason: unknown;
+  try {
+    reason = object(JSON.parse(event.metadata)).reason;
+  } catch {
+    return '客户端采集不完整';
+  }
+  switch (reason) {
+    case 'client_closed':
+      return '调用方在响应完成前断开';
+    case 'upstream_interrupted':
+      return '上游响应在终止事件前中断';
+    case 'request_incomplete':
+      return '请求正文未采集完整';
+    case 'proxy_panic':
+      return '代理处理响应时异常中断';
+    case 'client_restart':
+      return '客户端在处理请求时重启';
+    case 'websocket_incomplete':
+      return 'WebSocket 连接在结束前中断';
+    default:
+      return '客户端采集不完整';
+  }
+}
 function decodeRequest(bytes: Buffer, encoding: string | undefined): { parsed?: unknown; error?: string } {
   if (!bytes.length) return {};
   const normalized = (encoding ?? '').trim().toLowerCase();
@@ -172,7 +202,7 @@ async function buildRecord(db: DataSource, identity: Identity): Promise<{ record
   if (!incomplete && !failed && (!responseStart || !status || !events.some(event => event.kind === 'response.completed'))) {
     throw new InvalidSyncEvent('同步响应状态不完整');
   }
-  const error = incomplete ? '客户端采集不完整' : failed ? '上游请求失败' : !decoded.ok ? '响应解压失败' : request.error ? '请求解码失败' : undefined;
+  const error = incomplete ? incompleteText(events) : failed ? '上游请求失败' : !decoded.ok ? '响应解压失败' : request.error ? '请求解码失败' : undefined;
   const apiEndpoint = endpoint?.endpoint ?? ApiEndpoint.Passthrough;
   const record: RecordedRequest = {
     id: randomUUID(), timestamp: initial.timestamp, method: initial.method, path,
@@ -286,3 +316,4 @@ export async function materializeNextClientSyncRequest(db: DataSource): Promise<
   }
   return true;
 }
+
