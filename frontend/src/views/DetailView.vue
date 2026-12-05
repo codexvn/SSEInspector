@@ -530,8 +530,9 @@ function createRequestAnalysisWorker(): Worker {
         <span v-if="isStreaming" style="color:var(--accent);font-weight:600;">● 传输中…</span>
       </div>
 
-      <div v-if="record.clientTiming" class="client-timing">
-        <strong>客户端 → SSEInspector</strong>
+      <!-- 旧版单段摘要只在没有分段上报时显示，避免同一份客户端指标重复出现 -->
+      <div v-if="record.clientTiming && !(record.clientTimings && record.clientTimings.length)" class="client-timing">
+        <strong>客户端上报 · 单段</strong>
         <span>总耗时 {{ record.clientTiming.totalMs.toFixed(1) }} ms</span>
         <span v-if="record.clientTiming.dnsMs != null">DNS {{ record.clientTiming.dnsMs.toFixed(1) }} ms</span>
         <span v-if="record.clientTiming.connectMs != null">连接 {{ record.clientTiming.connectMs.toFixed(1) }} ms</span>
@@ -543,7 +544,7 @@ function createRequestAnalysisWorker(): Worker {
       </div>
 
       <div v-for="timing in record.clientTimings" :key="`${timing.clientId}:${timing.hop}`" class="client-timing">
-        <strong>客户端第 {{ timing.hop + 1 }} 段</strong>
+        <strong>客户端上报 · 第 {{ timing.hop + 1 }} 段</strong>
         <span>客户端 {{ timing.clientId }}</span>
         <span>总耗时 {{ timing.totalMs.toFixed(1) }} ms</span>
         <span v-if="timing.dnsMs != null">DNS {{ timing.dnsMs.toFixed(1) }} ms</span>

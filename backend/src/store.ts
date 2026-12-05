@@ -476,16 +476,19 @@ export async function getById(id: string): Promise<RecordedRequest | undefined> 
     WHERE c.record_id = ? ORDER BY m.hop, m.client_id`, [id]) : [];
   if (chain.length) {
     const ms = (value: unknown): number | undefined => typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value / 1_000_000 : undefined;
-    record.clientTimings = chain.flatMap(({ client_id, hop, metrics }) => {
+    // 同一段可能因重传或历史数据出现多条指标，按客户端与段号保留最后一条，避免详情页重复渲染。
+    const bySegment = new Map<string, NonNullable<typeof record.clientTimings>[number]>();
+    for (const { client_id, hop, metrics } of chain) {
       const data = JSON.parse(metrics) as Record<string, unknown>;
       const totalMs = ms(data.total_ns);
-      if (totalMs === undefined) return [];
-      return [{ clientId: client_id, hop, totalMs, dnsMs: ms(data.dns_ns), connectMs: ms(data.connect_ns), tlsMs: ms(data.tls_ns),
+      if (totalMs === undefined) continue;
+      bySegment.set(`${client_id}:${hop}`, { clientId: client_id, hop, totalMs, dnsMs: ms(data.dns_ns), connectMs: ms(data.connect_ns), tlsMs: ms(data.tls_ns),
         requestSentMs: ms(data.request_sent_ns), firstByteMs: ms(data.first_byte_ns),
         requestBytes: typeof data.request_bytes === 'number' ? data.request_bytes : undefined,
         responseBytes: typeof data.response_bytes === 'number' ? data.response_bytes : undefined,
-        connectionReused: typeof data.connection_reused === 'boolean' ? data.connection_reused : undefined }];
-    });
+        connectionReused: typeof data.connection_reused === 'boolean' ? data.connection_reused : undefined });
+    }
+    record.clientTimings = [...bySegment.values()].sort((a, b) => a.hop - b.hop || a.clientId.localeCompare(b.clientId));
   }
   return record;
 }
