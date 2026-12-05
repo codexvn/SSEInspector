@@ -13,8 +13,8 @@ import (
 
 // Rule 是分流中的一条：Prefix 是一级（路径前缀），二级条件是模型名或路径模式。
 // 前缀必填且在命中后从转发路径中剥离。二级条件分两类：
-// 模型规则按请求正文的模型名匹配，可改写模型名并回填响应；模型名为空时匹配该前缀下的全部模型，
-// 支持末尾 * 的前缀匹配（如 orca/*）。路径规则按请求路径匹配（类似 nginx location），
+// 模型规则按请求正文的模型名精确或正则匹配，可改写模型名并回填响应。
+// 路径规则按请求路径匹配（类似 nginx location），
 // 用于把非模型接口转发到其他上游，不读取也不改写正文。
 type Rule struct {
 	ID string `json:"id,omitempty"`
@@ -22,8 +22,9 @@ type Rule struct {
 	SourceIndex int  `json:"source_index,omitempty"`
 	Enabled     bool `json:"enabled"`
 	// Prefix 是一级匹配的路径前缀，必填；命中后从转发路径中剥离。
-	Prefix       string `json:"prefix"`
-	ModelPattern string `json:"model_pattern"`
+	Prefix        string         `json:"prefix"`
+	ModelPattern  string         `json:"model_pattern"`
+	CompiledModel *regexp.Regexp `json:"-"`
 	// PathPattern 非空时表示路径规则：按请求路径匹配，可写 /v1/models 这类精确路径或 /static/* 这类前缀。
 	// 路径规则与模型规则互斥，同一路径下按规则顺序取第一条命中项。
 	PathPattern          string `json:"path_pattern,omitempty"`
@@ -120,12 +121,14 @@ func (r Rule) Validate() error {
 		}
 		return r.validateIdentity()
 	}
-	// 模型名是二级条件，可空；空表示该前缀下的全部模型。
-	if strings.ContainsAny(r.ModelPattern, " \t\r\n()") {
-		return errors.New("模型名称不能包含空白或括号")
+	if strings.TrimSpace(r.ModelPattern) == "" {
+		return errors.New("请求中的模型名称必填")
+	}
+	if _, err := regexp.Compile("\\A(?:" + r.ModelPattern + ")\\z"); err != nil {
+		return fmt.Errorf("模型名称正则无效: %w", err)
 	}
 	if r.Target == "" && r.UpstreamID == "" && r.ModelRewrite == "" && !r.ForceCompression {
-		return errors.New("规则无效：需要目标地址或模型别名之一")
+		return errors.New("请选择上游服务，或填写实际请求的模型名称")
 	}
 	return r.validateIdentity()
 }
@@ -167,7 +170,7 @@ func validID(value string) bool {
 }
 
 // Resolve 按配置顺序返回首个启用、前缀与二级条件都匹配的规则；未命中时 RuleIndex 为 -1。
-// 前缀是一级条件；二级条件为模型名或路径模式，模型名为空的模型规则匹配该前缀下的全部模型。
+// 前缀是一级条件；二级条件为模型名或路径模式。
 func Resolve(model, path string, rules []Rule) Resolved {
 	// 前缀按配置顺序选择，默认路径仅在该前缀下其他规则未命中时使用。
 	prefix := ""
@@ -202,7 +205,7 @@ func Resolve(model, path string, rules []Rule) Resolved {
 			return Resolved{Target: rule.Target, ForceCompression: rule.ForceCompression, RequestCompression: rule.RequestCompression, ResponseCompression: rule.ResponseCompression, ReturnCompressed: rule.ReturnCompressed, WebSocketCompression: rule.WebSocketCompression, Headers: rule.Headers, PrefixLength: len(rule.Prefix), PathRule: true,
 				RuleIndex: index, RuleID: rule.ID}
 		}
-		if !matchModel(rule.ModelPattern, model) {
+		if !matchModel(rule, model) {
 			continue
 		}
 		modelRewrite := rule.ModelRewrite
@@ -246,15 +249,24 @@ func matchPath(pattern, path string) bool {
 	return strings.HasPrefix(path, literal) || path == strings.TrimSuffix(literal, "/")
 }
 
-// matchModel 匹配模型名：空模式匹配全部；末尾 * 表示前缀匹配；其余为精确匹配。
-func matchModel(pattern, model string) bool {
-	if pattern == "" || pattern == "*" {
+// matchModel 对模型名做正则完整匹配；空模式供 WebSocket 握手探测使用。
+func matchModel(rule Rule, model string) bool {
+	pattern := rule.ModelPattern
+	if model == "" && pattern != "" {
+		return false
+	}
+	if pattern == "" {
 		return true
 	}
-	if strings.HasSuffix(pattern, "*") {
-		return strings.HasPrefix(model, strings.TrimSuffix(pattern, "*"))
+	compiled := rule.CompiledModel
+	if compiled == nil {
+		var err error
+		compiled, err = regexp.Compile("\\A(?:" + pattern + ")\\z")
+		if err != nil {
+			return false
+		}
 	}
-	return pattern == model
+	return compiled.MatchString(model)
 }
 
 var (

@@ -62,7 +62,7 @@ func TestServiceDrainsCaptureBeforeReturning(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		// 本用例验证停止时的排空顺序，与中转压缩无关，因此使用直连规则让上游读到原始正文。
-		done <- (service.Service{Listener: listener, Rules: rootRules(target), Queue: q,
+		done <- (service.Service{Listener: listener, Rules: rootRules(target), Queue: q, AuthKeys: []string{"test-key"},
 			Sender:  syncclient.Sender{Client: &http.Client{}, BaseURL: "https://127.0.0.1:1", Token: "test"},
 			OnError: func(error) {}}).Run(ctx)
 	}()
@@ -95,7 +95,14 @@ func TestServiceDrainsCaptureBeforeReturning(t *testing.T) {
 	}
 	responseDone := make(chan error, 1)
 	go func() {
-		response, err := http.Post("http://"+listener.Addr().String()+"/v1/messages", "application/json", strings.NewReader("request"))
+		request, err := http.NewRequest(http.MethodPost, "http://"+listener.Addr().String()+"/v1/messages", strings.NewReader("request"))
+		if err != nil {
+			responseDone <- err
+			return
+		}
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("Authorization", "Bearer test-key")
+		response, err := http.DefaultClient.Do(request)
 		if err != nil {
 			responseDone <- err
 			return

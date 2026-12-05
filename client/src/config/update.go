@@ -184,8 +184,8 @@ func mergeUpstreams(ctx context.Context, old []Upstream, edits []EditableUpstrea
 				return nil, &ValidationError{"上游认证令牌已丢失，请重新填写"}
 			}
 			upstream.AuthToken = past.AuthToken
-		case scheme != "":
-			return nil, &ValidationError{"填写认证方案时必须同时填写令牌"}
+		default:
+			return nil, &ValidationError{"上游认证令牌必填"}
 		}
 		upstream.AuthScheme = scheme
 		seen := make(map[string]bool, len(edit.Headers))
@@ -232,6 +232,9 @@ func mergeUpstreams(ctx context.Context, old []Upstream, edits []EditableUpstrea
 
 // mergeAccessKeys 把页面提交的访问密钥加密；已保存但未重新填写的按标识沿用原密文。
 func mergeAccessKeys(ctx context.Context, old []AccessKey, edits []EditableAccessKey, codec SecretCodec) ([]AccessKey, error) {
+	if len(edits) == 0 {
+		return nil, &ValidationError{"至少需要配置一把访问密钥"}
+	}
 	previous := make(map[string]AccessKey, len(old))
 	for _, key := range old {
 		previous[key.ID] = key

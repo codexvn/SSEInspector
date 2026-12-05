@@ -26,6 +26,14 @@ var compressionCSS []byte
 // Snapshot 是页面可展示的队列概况，不包含凭据。
 type Snapshot struct {
 	Queue queue.Stats `json:"queue"`
+	Sync  SyncStatus  `json:"sync"`
+}
+
+// SyncStatus 只包含同步状态和安全的错误摘要，不包含凭据或请求数据。
+type SyncStatus struct {
+	State  string `json:"state"`
+	Since  string `json:"since,omitempty"`
+	Reason string `json:"reason,omitempty"`
 }
 
 // Handler 将管理页面和状态接口挂在独立路径下；业务代理请求不会进入这里。
@@ -148,19 +156,19 @@ button{border:0;border-radius:8px;padding:9px 12px;background:var(--primary);col
 @media(max-width:900px){.workspace{grid-template-columns:1fr}.summary{position:static;order:2}.summary-grid{display:grid;grid-template-columns:1fr 1fr;gap:0 14px}.summary h2,.summary-note,.summary-actions{grid-column:1/-1}}
 .field-wide{grid-column:1/-1}.icon-edit{margin-left:-2px;padding:2px 5px;border:1px solid transparent;border-radius:6px;background:transparent;color:#8a93a6;font-size:12px;line-height:1;cursor:pointer}.icon-edit:hover{background:#eef0f9;border-color:#d5d9f5;color:#414bbb}.rule-title-input{height:26px;min-width:150px;max-width:320px;padding:0 6px;border:1px solid #929cf2;border-radius:6px;font:inherit;font-size:12px;background:#fff;color:#172033}
 @media(max-width:620px){body{padding:18px 13px 84px}.brandbar{margin-bottom:22px}.page-head{align-items:flex-start}.workspace{gap:10px}.panel{padding:15px;margin-bottom:11px}.section-head{flex-direction:column}.restart-note{white-space:normal}.mode-grid,.setting-grid,.rule-fields,.destination-grid{grid-template-columns:1fr}.compression-row{grid-template-columns:1fr}.rule-actions{gap:3px}.tiny{padding:4px 6px}.savebar{padding:9px 12px}.save-status{max-width:43%}.save-actions{gap:5px}.save-actions button{padding:8px 9px}}
-.route-layout{display:grid;grid-template-columns:minmax(190px,240px) minmax(0,1fr);gap:16px;align-items:start}#rules-tree{border:1px solid var(--line);border-radius:11px;padding:8px;min-width:0}#rules-list{min-width:0}#rules-list .rule-card{margin:0}.tree-prefix{padding:10px 8px 5px;font-size:12px;font-weight:650;overflow-wrap:anywhere}.tree-node{width:100%;display:flex;align-items:center;gap:8px;text-align:left;background:transparent;color:#465268;padding:10px 8px 10px 18px;font-weight:500}.tree-node:hover{background:#f3f4fa}.tree-node.selected{background:var(--primary-soft);color:#414bbb}.tree-index{font-size:10px;color:var(--muted)}.tree-label{min-width:0;overflow-wrap:anywhere}.tree-off{margin-left:auto;font-size:10px;color:var(--muted)}.tree-empty{margin:8px}@media(max-width:620px){.route-layout{grid-template-columns:1fr}}
+.route-layout{display:grid;grid-template-columns:minmax(190px,240px) minmax(0,1fr);gap:16px;align-items:start}#rules-tree{border:1px solid var(--line);border-radius:11px;padding:8px;min-width:0}#rules-list{min-width:0}#rules-list .rule-card{margin:0}.tree-group+.tree-group{margin-top:6px;padding-top:6px;border-top:1px solid #eef1f7}.tree-prefix{position:relative;padding:10px 8px 5px 10px;font-size:12px;font-weight:650;overflow-wrap:anywhere}.tree-prefix::after{content:"";position:absolute;left:10px;top:calc(100% - 1px);height:7px;border-left:1px solid #d7dde9}.tree-children{position:relative;margin:2px 0 0 10px;padding-left:13px;border-left:1px solid #d7dde9}.tree-children>*{position:relative}.tree-children>.tree-node::before,.tree-children>.tree-section::before,.tree-children>.tiny::before{content:"";position:absolute;left:-13px;top:50%;width:10px;border-top:1px solid #d7dde9}.tree-children>.tiny::before{border-top-style:dashed}.tree-section{padding:10px 0 3px;font-size:12px;font-weight:650;color:#48546a}.tree-node{width:100%;display:flex;align-items:center;gap:8px;text-align:left;background:transparent;color:#465268;padding:10px 8px 10px 6px;font-weight:500}.tree-node:hover{background:#f3f4fa}.tree-node.selected{background:var(--primary-soft);color:#414bbb}.tree-index{font-size:10px;color:var(--muted)}.tree-label{min-width:0;overflow-wrap:anywhere}.tree-off{margin-left:auto;font-size:10px;color:var(--muted)}.tree-empty{margin:8px}@media(max-width:620px){.route-layout{grid-template-columns:1fr}}
 </style></head><body><div class="shell">
 <div class="brandbar"><div class="brand"><div class="brand-icon" aria-hidden="true">SI</div><div><div class="brand-name">SSEInspector</div><div class="brand-label">客户端代理</div></div></div><span class="status-pill" id="connection-state"><span class="status-dot"></span><span id="connection-label">正在连接</span></span></div>
 <header class="page-head"><div><div class="eyebrow">代理配置</div><h1>请求转发</h1><p class="sub">维护上游服务，并按路径前缀、模型名称或路径指定转发目标。</p></div></header>
 <div class="workspace"><form id="config" class="main-column" novalidate>
 <section class="panel" aria-labelledby="mode-heading"><div class="section-head"><div><h2 id="mode-heading">代理地址</h2></div><span class="restart-note">保存后立即生效</span></div>
 <div class="setting-grid"><label class="field"><span>本机代理地址</span><input name="listen" required class="mono" placeholder="127.0.0.1:28474"></label></div></section>
-<section class="panel" aria-labelledby="access-heading"><div class="routes-head"><div><h2 id="access-heading">访问密钥</h2></div><button class="add-rule" type="button" id="add-access">＋ 添加密钥</button></div><div id="access-list"></div><p class="editor-note">调用方连接本机代理时需要携带其中一把密钥（Authorization: Bearer）。留空表示不校验。</p></section>
+<section class="panel" aria-labelledby="access-heading"><div class="routes-head"><div><h2 id="access-heading">访问密钥</h2></div><button class="add-rule" type="button" id="add-access">＋ 添加密钥</button></div><div id="access-list"></div><p class="editor-note">调用方连接本机代理时必须携带其中一把密钥（Authorization: Bearer）。至少配置一把；未配置时所有代理请求都会被拒绝。</p></section>
 <section class="panel" aria-labelledby="upstreams-heading"><div class="routes-head"><h2 id="upstreams-heading">上游服务</h2><button class="add-rule" type="button" id="add-upstream">＋ 添加上游</button></div><div id="upstreams-list"></div></section>
 <section class="panel" aria-labelledby="routes-heading"><div class="routes-head"><div><h2 id="routes-heading">转发规则 <span class="route-count" id="rule-count">0 条规则</span></h2></div><button class="add-rule" type="button" id="add-rule">＋ 新建前缀</button></div><div class="route-layout"><nav id="rules-tree" aria-label="转发规则"></nav><div id="rules-list"></div></div><p class="editor-note">按前缀分组，前缀内先匹配具体节点，「/* 默认路由」最后兜底；未命中时返回 404。</p><p class="error help" id="route-error" role="alert"></p></section>
 </form>
-<aside class="panel summary" aria-labelledby="summary-heading"><h2 id="summary-heading">运行概况</h2><div class="summary-grid"><div class="summary-row"><span>待同步请求</span><strong id="requests">—</strong></div><div class="summary-row"><span>待同步事件</span><strong id="events">—</strong></div><div class="summary-row"><span>待同步数据</span><strong id="bytes">—</strong></div></div><div class="summary-note">记录同步在后台进行。请求转发不依赖同步队列是否为空。</div><div class="summary-actions"><span class="message" id="message" role="status" aria-live="polite">状态每 5 秒自动刷新</span><small class="help" id="retry-help" hidden>当前没有可重试的同步事件；待同步事件生成后即可重试。</small><button class="secondary" id="retry" type="button" disabled>立即重试同步</button></div></aside></div></div>
-<footer class="savebar"><div class="save-status"><strong id="unsaved" hidden>有未保存的更改</strong><span id="save-hint">保存后立即生效</span></div><span class="save-error help" id="config-error" role="alert"></span><div class="save-actions"><button class="secondary" id="reset" type="button" disabled>还原</button><button type="submit" id="save" form="config" disabled>保存配置</button></div></footer>
+<aside class="panel summary" aria-labelledby="summary-heading"><h2 id="summary-heading">运行概况</h2><div class="summary-grid"><div class="summary-row"><span>同步状态</span><strong id="sync-state">—</strong></div><div class="summary-row"><span>待同步请求</span><strong id="requests">—</strong></div><div class="summary-row"><span>待同步事件</span><strong id="events">—</strong></div><div class="summary-row"><span>待同步数据</span><strong id="bytes">—</strong></div></div><div class="summary-note" id="sync-detail">正在读取同步状态。</div><div class="summary-actions"><span class="message" id="message" role="status" aria-live="polite">状态每 5 秒自动刷新</span><small class="help" id="retry-help" hidden>当前没有可重试的同步事件；待同步事件生成后即可重试。</small><button class="secondary" id="retry" type="button" disabled>立即重试同步</button></div></aside></div></div>
+<footer class="savebar"><div class="save-status"><strong id="unsaved" hidden>更改尚未保存，保存后立即生效</strong></div><span class="save-error help" id="config-error" role="alert"></span><div class="save-actions"><button class="secondary" id="reset" type="button" disabled>还原</button><button type="submit" id="save" form="config" disabled>保存配置</button></div></footer>
 <script>
 const $=id=>document.getElementById(id);
 const fmt=n=>new Intl.NumberFormat('zh-CN').format(n);
@@ -214,6 +222,10 @@ function headerRows(upstream,index){
 }
 // renderAccessKeys 渲染访问密钥卡片；已保存的令牌只显示“已设置”，不回显。
 function renderAccessKeys(){
+  if(!accessKeys.length){
+    $('access-list').innerHTML='<p class="editor-note" role="alert">尚未配置访问密钥，代理请求会被拒绝。请添加一把密钥并保存。</p>';
+    return;
+  }
   $('access-list').innerHTML=accessKeys.map((key,index)=>
     '<article class="rule-card" data-access-index="'+index+'"><header class="rule-head"><div class="rule-title"><span class="rule-number">'+String(index+1).padStart(2,'0')+'</span><span class="rule-title-text">'+escapeHtml(key.name||'未命名密钥')+'</span>'+(key.has_token?'<span class="rule-badge">已设置</span>':'')+'</div><div class="rule-actions"><button type="button" class="tiny delete" data-remove-access>删除</button></div></header><div class="rule-body"><div class="rule-fields">'+
     '<label class="field"><span>名称</span><input data-access-field="name" value="'+escapeHtml(key.name||'')+'" placeholder="例如 Codex"></label>'+
@@ -225,13 +237,13 @@ function renderUpstreams(){
   compressionUnmount.forEach(unmount=>unmount());
   compressionUnmount=[];
   const cards=upstreams.map((upstream,index)=>{
-    const tokenPlaceholder=upstream.has_auth_token?'已保存，留空保持不变':'可选，仅保存密文';
+    const tokenPlaceholder=upstream.has_auth_token?'已保存，留空保持不变':'必填，仅保存密文';
     return '<article class="rule-card" data-upstream-index="'+index+'"><header class="rule-head"><div class="rule-title"><span class="rule-number">'+String(index+1).padStart(2,'0')+'</span><span class="rule-title-text">'+escapeHtml(upstream.name||'未命名上游')+'</span></div><div class="rule-actions"><button type="button" class="tiny delete" data-remove-upstream>删除</button></div></header><div class="rule-body"><div class="rule-fields">'+
       '<label class="field"><span>别名</span><input data-upstream-field="name" value="'+escapeHtml(upstream.name||'')+'" placeholder="例如 模型服务"></label>'+
       '<label class="field"><span>地址</span><input data-upstream-field="url" class="mono" value="'+escapeHtml(upstream.url||'')+'" placeholder="https://example.com"></label>'+
-      '</div><details><summary>认证 <span data-auth-summary>'+escapeHtml(upstream.has_auth_token?'已设置':'未设置')+'</span></summary><div class="rule-fields">'+
-      '<label class="field"><span>方案</span><input data-upstream-field="auth_scheme" class="mono" value="'+escapeHtml(upstream.auth_scheme||'')+'" placeholder="Bearer"></label>'+
-      '<label class="field"><span>令牌</span><input data-upstream-field="auth_token" type="password" autocomplete="new-password" value="" placeholder="'+tokenPlaceholder+'"></label>'+
+      '</div><details><summary>认证 <span data-auth-summary>'+escapeHtml(upstream.has_auth_token?'已设置':'未设置 · 必填')+'</span></summary><div class="rule-fields">'+
+      '<label class="field"><span>认证方案</span><input data-upstream-field="auth_scheme" class="mono" value="'+escapeHtml(upstream.auth_scheme||'')+'" placeholder="Bearer（默认）"></label>'+
+      '<label class="field"><span>令牌（Token）</span><input data-upstream-field="auth_token" type="password" autocomplete="new-password" value="" placeholder="'+tokenPlaceholder+'"></label>'+
       '</div></details><details><summary>请求头 <span>'+(upstream.headers||[]).length+' 项</span></summary>'+headerRows(upstream,index)+'</details>'+
       '<details><summary>压缩设置 <span data-compression-summary>'+escapeHtml(compressionSummary(upstream))+'</span></summary><div data-compression-index="'+index+'"></div></details></div></article>';
   }).join('');
@@ -272,10 +284,11 @@ function renderRuleTree(){
   const prefixes=[...new Set(rules.map(rule=>rule.prefix))];
   $('rules-tree').innerHTML=prefixes.map(prefix=>{
     const items=rules.map((rule,index)=>({rule,index})).filter(item=>item.rule.prefix===prefix);
-    return '<div class="tree-prefix"><button type="button" class="tiny" data-select-prefix="'+escapeHtml(prefix)+'">'+escapeHtml(prefix||'未填写前缀')+'</button></div>'+items.map(({rule,index})=>{
-      const label=rule.target_alias||(rule.path_pattern?(rule.path_pattern==='/*'?'/* 默认路由':'路径 '+rule.path_pattern):rule.model_pattern||'全部模型');
+    const node=({rule,index})=>{
+      const label=rule.target_alias||(rule.path_pattern?(rule.path_pattern==='/*'?'/* 默认路由':'路径 '+rule.path_pattern):rule.model_pattern||'未填写模型名称');
       return '<button type="button" class="tree-node '+(rule.id===selectedRuleId?'selected':'')+'" data-select-rule="'+index+'"><span class="tree-index">'+String(index+1).padStart(2,'0')+'</span><span class="tree-label">'+escapeHtml(label)+'</span>'+(rule.enabled?'':'<span class="tree-off">已停用</span>')+'</button>';
-    }).join('')+'<button type="button" class="tiny" data-add-model="'+escapeHtml(prefix)+'">＋ 模型</button> <button type="button" class="tiny" data-add-path="'+escapeHtml(prefix)+'">＋ 路径</button>';
+    };
+    return '<div class="tree-group"><div class="tree-prefix"><button type="button" class="tiny" data-select-prefix="'+escapeHtml(prefix)+'">'+escapeHtml(prefix||'未填写前缀')+'</button></div><div class="tree-children"><div class="tree-section">模型</div>'+items.filter(item=>!item.rule.path_pattern).map(node).join('')+'<button type="button" class="tiny" data-add-model="'+escapeHtml(prefix)+'">＋ 模型</button><div class="tree-section">路径</div>'+items.filter(item=>item.rule.path_pattern).map(node).join('')+'<button type="button" class="tiny" data-add-path="'+escapeHtml(prefix)+'">＋ 路径</button></div></div>';
   }).join('')||'<p class="help tree-empty">暂无前缀</p>';
 }
 function renderRules(){
@@ -294,7 +307,7 @@ function renderRules(){
       '<label class="field"><span>匹配方式</span><select data-field="rule_kind"><option value="model"'+(kind==='model'?' selected':'')+'>按模型名称</option><option value="path"'+(kind==='path'?' selected':'')+'>按路径</option></select></label>'+
       (kind==='path'
         ?'<label class="field"><span>匹配路径 <span class="required-mark">必填</span></span><input data-field="path_pattern" required class="mono" value="'+escapeHtml(rule.path_pattern||'')+'" placeholder="/v1/models 或 /static/*"><span class="help">填写去除前缀后的路径。</span></label>'
-        :'<label class="field"><span>请求中的模型名称</span><input data-field="model_pattern" class="mono" value="'+escapeHtml(rule.model_pattern||'')+'" placeholder="可选，空则匹配该前缀下的全部模型"></label>')+
+        :'<div class="field"><label for="model-pattern-'+index+'">请求中的模型名称（正则表达式） <span class="required-mark">必填</span></label><input id="model-pattern-'+index+'" data-field="model_pattern" required class="mono" value="'+escapeHtml(rule.model_pattern||'')+'" placeholder="例如 gpt-.*"></div>')+
       (kind==='path'?'':'<div class="field field-wide"><label for="model-alias-'+index+'">实际请求的模型名称</label><input id="model-alias-'+index+'" data-field="model_rewrite" class="mono" value="'+escapeHtml(rule.model_rewrite||'')+'" placeholder="留空则不改写"><label class="alias-toggle"><input data-field="restore_response_model" type="checkbox" '+(rule.restore_response_model?'checked':'')+'>响应回填原模型名</label></div>')+
       '</div></div></article>';
   }).join('');
@@ -358,7 +371,12 @@ async function load(){
     $('requests').textContent=fmt(value.queue.Requests);
     $('events').textContent=fmt(value.queue.Events);
     $('bytes').textContent=formatBytes(value.queue.PayloadBytes);
-    $('retry').disabled=value.queue.Events===0;
+    const sync=value.sync||{};
+    const stateNames={starting:'正在启动',syncing:'正在同步',checking:'正在检查连接',connected:'连接正常',failed:'同步失败',stopped:'同步已停止'};
+    $('sync-state').textContent=stateNames[sync.state]||'未知';
+    const since=sync.since?'（自 '+new Date(sync.since).toLocaleTimeString()+'）':'';
+    $('sync-detail').textContent=sync.reason||(sync.state==='syncing'?'正在等待同步请求完成'+since:sync.state==='checking'?'正在等待心跳响应'+since:'请求转发不依赖同步队列是否为空。');
+    $('retry').disabled=value.queue.Events===0&&sync.state!=='failed'&&sync.state!=='stopped';
     $('retry-help').hidden=!(value.queue.Requests>0&&value.queue.Events===0);
     $('connection-state').className='status-pill online';
     $('connection-label').textContent='客户端在线';
@@ -534,10 +552,9 @@ $('upstreams-list').addEventListener('input',event=>{
     title.textContent=event.target.value||'未命名上游';
     renderRules();
   }
-  if(field==='auth_token'&&event.target.value){
-    upstreams[index].has_auth_token=true;
+  if(field==='auth_token'){
     const summary=card.querySelector('[data-auth-summary]');
-    if(summary)summary.textContent='已设置';
+    if(summary)summary.textContent=event.target.value||upstreams[index].has_auth_token?'已设置':'未设置 · 必填';
   }
   updateSaveState();
 });
@@ -584,12 +601,33 @@ form.onsubmit=async event=>{
   err.textContent='';
   const button=$('save');
   button.disabled=true;
+  // 访问密钥必填：没有密钥时代理会拒绝全部请求，保存前先拦下。
+  if(accessKeys.length===0){
+    err.textContent='至少需要配置一把访问密钥';
+    updateSaveState();
+    return;
+  }
+  const missingKey=accessKeys.findIndex(key=>!key.has_token&&!String(key.token||'').trim());
+  if(missingKey>=0){
+    err.textContent='第 '+(missingKey+1)+' 把访问密钥需要填写令牌';
+    updateSaveState();return;
+  }
   // 路径前缀是必填项，先在页面拦下空值，避免提交后才收到服务端校验错误。
   const missing=rules.findIndex(rule=>rule.enabled&&!String(rule.prefix||'').trim());
   if(missing>=0){
     err.textContent='第 '+(missing+1)+' 条规则的路径前缀必填：覆盖全部路径请填写 /';
     updateSaveState();
     return;
+  }
+  const missingModel=rules.findIndex(rule=>rule.enabled&&!rule.path_pattern&&!String(rule.model_pattern||'').trim());
+  if(missingModel>=0){
+    err.textContent='第 '+(missingModel+1)+' 条规则的请求模型名称必填';
+    updateSaveState();return;
+  }
+  const missingAuth=upstreams.findIndex(upstream=>!upstream.has_auth_token&&!String(upstream.auth_token||'').trim());
+  if(missingAuth>=0){
+    err.textContent='第 '+(missingAuth+1)+' 个上游的认证令牌必填';
+    updateSaveState();return;
   }
   // 路径规则必须有以 / 开头的匹配路径；服务端同样会校验，这里先给出定位到具体规则的提示。
   const badPath=rules.findIndex(rule=>rule.enabled&&rule.path_pattern&&!String(rule.path_pattern).startsWith('/'));

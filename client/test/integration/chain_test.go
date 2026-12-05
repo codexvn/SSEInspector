@@ -67,11 +67,12 @@ func TestFullClientChain(t *testing.T) {
 	rules = append(rules, routing.Rule{Enabled: true, Prefix: "/", Target: endpoint})
 	settings := config.Config{Generation: "generation"}
 	decrypt := func(header http.Header) error { return config.DecryptRequestHeaders(settings, master, header) }
-	direct := &proxy.Direct{Transport: transport, Recorder: recorder, Rules: rules,
+	direct := &proxy.Direct{AuthKeys: []string{testAccessKey}, Transport: transport, Recorder: recorder, Rules: rules,
 		NewID: newID, OnError: onError, DecryptHeaders: decrypt}
+	direct.AuthKeys = []string{"chain-test-key"}
 	through := proxy.Through{Direct: direct}
 	var active sync.WaitGroup
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := newServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		active.Add(1)
 		defer active.Done()
 		through.ServeHTTP(w, r)
@@ -145,9 +146,10 @@ func TestFullClientChain(t *testing.T) {
 	plainTransport.DisableCompression = true
 	defer plainTransport.CloseIdleConnections()
 	plainTarget, _ := url.Parse(plainUpstream.URL)
-	plainDirect := &proxy.Direct{Transport: plainTransport, Recorder: recorder, Rules: rootRules(plainTarget),
+	plainDirect := &proxy.Direct{AuthKeys: []string{testAccessKey}, Transport: plainTransport, Recorder: recorder, Rules: rootRules(plainTarget),
 		NewID: newID, OnError: onError}
-	plainServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	plainDirect.AuthKeys = []string{"chain-test-key"}
+	plainServer := newServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		active.Add(1)
 		defer active.Done()
 		plainDirect.ServeHTTP(w, r)

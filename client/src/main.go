@@ -69,6 +69,9 @@ func run(ctx context.Context, path string) (result error) {
 	if err != nil {
 		return err
 	}
+	if len(accessKeys) == 0 {
+		fmt.Fprintln(os.Stderr, "警告：未配置访问密钥，代理将拒绝全部请求；请在管理页面添加")
+	}
 	return (service.Service{Listener: listener, Queue: q,
 		Sender: syncclient.Sender{Client: client, BaseURL: cfg.SyncURL, Token: string(token)},
 		Rules:  config.RuntimeRules(cfg, headers),

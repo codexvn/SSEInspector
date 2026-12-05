@@ -49,7 +49,7 @@ type Config struct {
 	SyncToken   vault.Secret   `json:"sync_token"`
 	Upstreams   []Upstream     `json:"upstreams"`
 	Rules       []routing.Rule `json:"rules"`
-	// AccessKeys 是调用方访问本机客户端时使用的密钥；为空时不校验调用方凭据。
+	// AccessKeys 是调用方访问本机客户端时使用的密钥；至少一把，为空时代理拒绝全部请求。
 	AccessKeys []AccessKey `json:"access_keys,omitempty"`
 }
 

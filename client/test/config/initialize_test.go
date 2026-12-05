@@ -127,7 +127,7 @@ func TestInitializeEncryptedConfig(t *testing.T) {
 	cli := c
 	cli.Listen, cli.SyncURL = listen, "https://127.0.0.1:1"
 	cli.Upstreams = []config.Upstream{{ID: "sseinspector", Name: "SSEInspector", URL: upstream.URL, RequestCompression: "zstd"}}
-	cli.Rules = []routing.Rule{{Enabled: true, Prefix: "/", UpstreamID: "sseinspector"}}
+	cli.Rules = []routing.Rule{{Enabled: true, Prefix: "/", PathPattern: "/*", UpstreamID: "sseinspector"}}
 	cli.MasterFile, cli.QueueFile = filepath.Join(cliDir, "master.gpg"), filepath.Join(cliDir, "queue.db")
 	cli.Generation, cli.SyncToken = "", vault.Secret{}
 	template, err := json.Marshal(cli)
@@ -157,10 +157,54 @@ func TestInitializeEncryptedConfig(t *testing.T) {
 		cancel()
 		t.Fatal(err)
 	}
-	var success bool
 	client := &http.Client{Timeout: time.Second}
+	management := "http://" + listen + "/__ssei/api/config"
+	var configured bool
 	for attempt := 0; attempt < 100; attempt++ {
-		response, requestErr := client.Get("http://" + listen + "/v1/models")
+		response, requestErr := client.Get(management)
+		if requestErr != nil {
+			time.Sleep(50 * time.Millisecond)
+			continue
+		}
+		var edit config.Editable
+		decodeErr := json.NewDecoder(response.Body).Decode(&edit)
+		response.Body.Close()
+		if decodeErr != nil {
+			t.Fatal(decodeErr)
+		}
+		// 页面保存要求上游认证令牌和访问密钥；保存后代理应立即采用新密钥。
+		edit.Upstreams[0].AuthToken = "upstream-token"
+		edit.AccessKeys = []config.EditableAccessKey{{ID: "access-1", Name: "测试", Token: "test-secret"}}
+		payload, encodeErr := json.Marshal(edit)
+		if encodeErr != nil {
+			t.Fatal(encodeErr)
+		}
+		request, requestErr := http.NewRequest(http.MethodPut, management, bytes.NewReader(payload))
+		if requestErr != nil {
+			t.Fatal(requestErr)
+		}
+		request.Header.Set("Content-Type", "application/json")
+		saved, saveErr := client.Do(request)
+		if saveErr != nil {
+			time.Sleep(50 * time.Millisecond)
+			continue
+		}
+		body, _ := io.ReadAll(saved.Body)
+		saved.Body.Close()
+		if saved.StatusCode < 200 || saved.StatusCode >= 300 {
+			t.Fatalf("管理接口保存失败: %d %s", saved.StatusCode, body)
+		}
+		configured = true
+		break
+	}
+	if !configured {
+		t.Fatal("管理接口未就绪")
+	}
+	var success bool
+	for attempt := 0; attempt < 100; attempt++ {
+		request, _ := http.NewRequest(http.MethodGet, "http://"+listen+"/v1/models", nil)
+		request.Header.Set("Authorization", "Bearer test-secret")
+		response, requestErr := client.Do(request)
 		if requestErr == nil {
 			body, readErr := io.ReadAll(response.Body)
 			response.Body.Close()

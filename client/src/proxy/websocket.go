@@ -61,6 +61,7 @@ func (d Direct) serveResponsesWebSocket(w http.ResponseWriter, req *http.Request
 			}
 			probe := rule
 			probe.ModelPattern = ""
+			probe.CompiledModel = nil
 			if _, _, ok := resolveTarget(w, req, "", []routing.Rule{probe}); ok {
 				rules = []routing.Rule{probe}
 				break

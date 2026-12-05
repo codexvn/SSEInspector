@@ -76,7 +76,7 @@ func TestResponsesWebSocketRoutesAndRestoresModel(t *testing.T) {
 	defer transport.CloseIdleConnections()
 	var sequence atomic.Int32
 
-	direct := proxy.Direct{Transport: transport, Recorder: capture.New(nil),
+	direct := proxy.Direct{AuthKeys: []string{testAccessKey}, Transport: transport, Recorder: capture.New(nil),
 		NewID:   func() (string, error) { return string(rune('a' + sequence.Add(1))), nil },
 		OnError: func(err error) { t.Errorf("代理错误: %v", err) },
 		Rules: []routing.Rule{
@@ -86,7 +86,7 @@ func TestResponsesWebSocketRoutesAndRestoresModel(t *testing.T) {
 			{Enabled: true, Prefix: "/outer", ModelPattern: "alias-b", ModelRewrite: "actual-b", Target: second.URL, RestoreResponseModel: true, WebSocketCompression: true},
 			{Enabled: true, Prefix: "/outer", Target: first.URL, WebSocketCompression: true},
 		}}
-	proxyServer := httptest.NewServer(direct)
+	proxyServer := newServer(direct)
 	defer proxyServer.Close()
 	dialer := websocket.Dialer{EnableCompression: true}
 	conn, response, err := dialer.Dial("ws"+strings.TrimPrefix(proxyServer.URL, "http")+"/outer/v1/responses?test=1", nil)
@@ -145,8 +145,8 @@ func TestResponsesWebSocketHandshakeWithOnlyModelRule(t *testing.T) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.DisableCompression = true
 	defer transport.CloseIdleConnections()
-	direct := proxy.Direct{Transport: transport, Recorder: capture.New(nil), NewID: testRequestCounter(), OnError: func(err error) { t.Error(err) }, Rules: []routing.Rule{{Enabled: true, Prefix: "/", ModelPattern: "alias", ModelRewrite: "actual", Target: upstream.URL}}}
-	server := httptest.NewServer(direct)
+	direct := proxy.Direct{AuthKeys: []string{testAccessKey}, Transport: transport, Recorder: capture.New(nil), NewID: testRequestCounter(), OnError: func(err error) { t.Error(err) }, Rules: []routing.Rule{{Enabled: true, Prefix: "/", ModelPattern: "alias(-[a-z]+)?", ModelRewrite: "actual", Target: upstream.URL}}}
+	server := newServer(direct)
 	defer server.Close()
 	conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"/v1/responses", nil)
 	if err != nil {
@@ -198,10 +198,10 @@ func TestPlainWebSocketSendsChainHeaders(t *testing.T) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.DisableCompression = true
 	defer transport.CloseIdleConnections()
-	direct := proxy.Direct{Rules: rootRules(target), Transport: transport, Recorder: recorder,
+	direct := proxy.Direct{AuthKeys: []string{testAccessKey}, Rules: rootRules(target), Transport: transport, Recorder: recorder,
 		NewID:   func() (string, error) { return "0123456789abcdef", nil },
 		OnError: func(err error) { t.Errorf("代理错误: %v", err) }}
-	proxyServer := httptest.NewServer(direct)
+	proxyServer := newServer(direct)
 	defer proxyServer.Close()
 	dialer := websocket.Dialer{EnableCompression: true}
 	conn, response, err := dialer.Dial("ws"+strings.TrimPrefix(proxyServer.URL, "http")+"/v1/events", nil)
@@ -271,10 +271,10 @@ func TestResponsesWebSocketCompressionDisabled(t *testing.T) {
 	transport.DisableCompression = true
 	defer transport.CloseIdleConnections()
 	var sequence atomic.Int32
-	direct := proxy.Direct{Rules: rootRules(target), Transport: transport, Recorder: capture.New(nil),
+	direct := proxy.Direct{AuthKeys: []string{testAccessKey}, Rules: rootRules(target), Transport: transport, Recorder: capture.New(nil),
 		NewID:   func() (string, error) { return string(rune('a' + sequence.Add(1))), nil },
 		OnError: func(err error) { t.Errorf("代理错误: %v", err) }}
-	proxyServer := httptest.NewServer(direct)
+	proxyServer := newServer(direct)
 	defer proxyServer.Close()
 	dialer := websocket.Dialer{EnableCompression: true}
 	conn, response, err := dialer.Dial("ws"+strings.TrimPrefix(proxyServer.URL, "http")+"/v1/responses", nil)

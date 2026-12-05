@@ -136,6 +136,94 @@ func TestRunnerHeartbeat(t *testing.T) {
 	}
 }
 
+// 用户手动重试时，卡住的发送应被取消，未确认的事件仍需重新发送并等待服务端确认。
+func TestRetryInterruptsStalledUpload(t *testing.T) {
+	key, err := vault.GenerateMaster()
+	if err != nil {
+		t.Fatal(err)
+	}
+	q, err := queue.Open(context.Background(), filepath.Join(t.TempDir(), "queue.db"), key, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer q.Close()
+	if _, err = q.Append(context.Background(), "retry-test", "request.started", "{}", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err = q.Finish(context.Background(), "retry-test"); err != nil {
+		t.Fatal(err)
+	}
+	started := make(chan struct{})
+	var attempts atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if attempts.Add(1) == 1 {
+			_, _ = io.Copy(io.Discard, r.Body)
+			close(started)
+			<-r.Context().Done()
+			return
+		}
+		decoded, err := transport.NewDecoder(r.Body, transport.Zstd)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer decoded.Close()
+		r.Body = decoded
+		parts, err := r.MultipartReader()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		part, err := parts.NextPart()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		var manifest struct {
+			Epoch     string `json:"epoch"`
+			RequestID string `json:"request_id"`
+			Sequence  int64  `json:"sequence"`
+		}
+		if err = json.NewDecoder(part).Decode(&manifest); err != nil {
+			t.Error(err)
+			return
+		}
+		_, _ = io.Copy(io.Discard, r.Body)
+		_, _ = fmt.Fprintf(w, `{"receipts":[{"epoch":%q,"request_id":%q,"committed_through":%d}]}`, manifest.Epoch, manifest.RequestID, manifest.Sequence)
+	}))
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	retry := make(chan struct{}, 1)
+	done := make(chan error, 1)
+	go func() {
+		done <- (syncclient.Runner{Queue: q, Sender: syncclient.Sender{Client: server.Client(), BaseURL: server.URL, Token: "test-token"}, RetryNow: retry}).Run(ctx)
+	}()
+	defer func() { cancel(); <-done }()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("初次同步未开始")
+	}
+	retry <- struct{}{}
+	for {
+		_, err := q.Next(ctx)
+		if errors.Is(err, sql.ErrNoRows) {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("手动重试后事件未确认")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	if attempts.Load() < 2 {
+		t.Fatal("重试未重新发送事件")
+	}
+}
+
 // 心跳持续失败期间到达的事件必须先于心跳被上报，不能等心跳恢复后才处理。
 func TestRunnerHeartbeatFailureDoesNotDelayEvents(t *testing.T) {
 	key, err := vault.GenerateMaster()

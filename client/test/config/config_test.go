@@ -1,7 +1,9 @@
 package config_test
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -140,5 +142,39 @@ func TestTemplateVersionDefault(t *testing.T) {
 	// 版本由当前程序定义，显式写出的未知版本不能被静默接受。
 	if _, err = config.LoadTemplate(path); err == nil {
 		t.Fatal("显式写出的未知版本应被拒绝")
+	}
+}
+
+// 页面保存时必须至少保留一把访问密钥；遗漏时拒绝写回，避免代理成为开放转发端。
+func TestUpdateRequiresAccessKey(t *testing.T) {
+	c := valid(t)
+	path := filepath.Join(t.TempDir(), "config.json")
+	data, err := json.Marshal(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	codec := config.SecretCodec{
+		Seal: func(_ context.Context, id string, _ []byte) (vault.Secret, error) {
+			return vault.Secret{Version: 1, ID: id, Generation: c.Generation, Nonce: make([]byte, 12), Ciphertext: make([]byte, 16)}, nil
+		},
+		Reveal: func(vault.Secret) ([]byte, error) { return nil, errors.New("未使用") },
+	}
+	base := config.Editable{Version: 3, Listen: c.Listen}
+	if err = config.Update(context.Background(), path, base, codec); err == nil {
+		t.Fatal("缺少访问密钥的保存被接受")
+	}
+	base.AccessKeys = []config.EditableAccessKey{{ID: "access-1", Name: "Codex", Token: "secret"}}
+	if err = config.Update(context.Background(), path, base, codec); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(loaded.AccessKeys) != 1 || loaded.AccessKeys[0].ID != "access-1" {
+		t.Fatalf("访问密钥未保存: %+v", loaded.AccessKeys)
 	}
 }

@@ -108,11 +108,12 @@ func TestEncryptedHeaderForwarding(t *testing.T) {
 			var id atomic.Int32
 			nextID := func() (string, error) { return fmt.Sprintf("%032x", id.Add(1)), nil }
 			onError := func(error) {}
-			direct := &proxy.Direct{Transport: transport, Recorder: recorder, Rules: rules,
+			direct := &proxy.Direct{AuthKeys: []string{testAccessKey}, Transport: transport, Recorder: recorder, Rules: rules,
 				NewID: nextID, OnError: onError, DecryptHeaders: decrypt}
+			direct.AuthKeys = []string{"test-key"}
 			handler := proxy.Through{Direct: direct}
 			finished := make(chan struct{})
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			server := newServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				defer close(finished)
 				handler.ServeHTTP(w, r)
 			}))
@@ -187,7 +188,7 @@ func TestRejectsInvalidEncryptedHeaderBeforeForwarding(t *testing.T) {
 	master := make([]byte, 32)
 	settings := config.Config{Generation: "generation"}
 	var logged string
-	direct := &proxy.Direct{Transport: transport, Rules: rootRules(target),
+	direct := &proxy.Direct{AuthKeys: []string{testAccessKey}, Transport: transport, Rules: rootRules(target),
 		DecryptHeaders: func(header http.Header) error { return config.DecryptRequestHeaders(settings, master, header) },
 		OnError:        func(err error) { logged = err.Error() }}
 	handler := proxy.Through{Direct: direct}
@@ -243,11 +244,12 @@ func TestDecryptHeaderBeforeSignatureProtection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	direct := &proxy.Direct{Transport: transport, Rules: rules,
+	direct := &proxy.Direct{AuthKeys: []string{testAccessKey}, Transport: transport, Rules: rules,
 		Recorder:       recorder,
 		NewID:          func() (string, error) { return "0123456789abcdef", nil },
 		DecryptHeaders: func(header http.Header) error { return config.DecryptRequestHeaders(settings, master, header) },
 		OnError:        func(error) {}}
+	direct.AuthKeys = []string{"AWS4-HMAC-SHA256 Credential=test"}
 	handler := proxy.Through{Direct: direct}
 	req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")

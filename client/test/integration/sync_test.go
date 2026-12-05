@@ -133,9 +133,9 @@ func TestNodeDirectReceiver(t *testing.T) {
 	defer transport.CloseIdleConnections()
 	var failures atomic.Int32
 	served := make(chan struct{})
-	handler := proxy.Direct{Rules: rootRules(target), Transport: transport, Recorder: recorder,
+	handler := proxy.Direct{AuthKeys: []string{testAccessKey}, Rules: rootRules(target), Transport: transport, Recorder: recorder,
 		NewID: func() (string, error) { return "integration-direct", nil }, OnError: func(error) { failures.Add(1) }}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := newServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer close(served)
 		handler.ServeHTTP(w, r)
 	}))
@@ -193,7 +193,7 @@ func TestNodeThroughReceiver(t *testing.T) {
 		t.Fatal(err)
 	}
 	var failures atomic.Int32
-	server := httptest.NewServer(proxy.Through{Direct: &proxy.Direct{Transport: transport, Recorder: capture.New(nil), Rules: rootRules(target),
+	server := newServer(proxy.Through{Direct: &proxy.Direct{AuthKeys: []string{testAccessKey}, Transport: transport, Recorder: capture.New(nil), Rules: rootRules(target),
 		OnError: func(error) { failures.Add(1) }}})
 	defer server.Close()
 	payload := strings.Repeat(`{"model":"echo-test"}`, 1000)

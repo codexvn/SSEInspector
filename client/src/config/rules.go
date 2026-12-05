@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"net/http"
+	"regexp"
 
 	"sseinspector/client/src/routing"
 	"sseinspector/client/src/vault"
@@ -14,6 +15,12 @@ func RuntimeRules(c Config, headers map[string][]routing.Header) []routing.Rule 
 	out := make([]routing.Rule, len(c.Rules))
 	copy(out, c.Rules)
 	for i := range out {
+		if out[i].ModelPattern != "" {
+			// 配置保存前已校验表达式，构建规则快照时只编译一次。
+			if compiled, err := regexp.Compile("\\A(?:" + out[i].ModelPattern + ")\\z"); err == nil {
+				out[i].CompiledModel = compiled
+			}
+		}
 		if out[i].UpstreamID != "" {
 			for _, upstream := range c.Upstreams {
 				if upstream.ID == out[i].UpstreamID {
@@ -26,7 +33,7 @@ func RuntimeRules(c Config, headers map[string][]routing.Header) []routing.Rule 
 	return out
 }
 
-// RuntimeAccessKeys 解密调用方访问密钥；返回空切片表示不校验。
+// RuntimeAccessKeys 解密调用方访问密钥；返回空切片表示没有可用密钥，代理会拒绝全部请求。
 func RuntimeAccessKeys(c Config, codec SecretCodec) ([]string, error) {
 	if len(c.AccessKeys) == 0 {
 		return nil, nil

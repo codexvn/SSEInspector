@@ -37,10 +37,12 @@ type Direct struct {
 	RulesFunc func() []routing.Rule
 	// DecryptHeaders 在转发前就地解密带标识的请求头；为空时不解密。
 	DecryptHeaders func(header http.Header) error
-	// AuthKeys 是允许访问本机客户端的密钥；为空时不校验。
-	AuthKeys []string
-	NewID    func() (string, error)
-	OnError  func(error)
+	// AuthKeys 是允许访问本机客户端的密钥；至少一把，为空时拒绝全部请求。
+	// AuthKeysFunc 非空时优先使用它，保存配置后无需重启即可生效。
+	AuthKeys     []string
+	AuthKeysFunc func() []string
+	NewID        func() (string, error)
+	OnError      func(error)
 }
 
 type observedBody struct {
@@ -90,21 +92,32 @@ func (l proxyErrorLog) Write(message []byte) (int, error) {
 	return len(message), nil
 }
 
-// authorize 校验调用方访问密钥；未配置任何密钥时放行，避免本机回环场景被迫配置。
+// authorize 校验调用方访问密钥；未配置密钥时拒绝全部请求，避免本机代理成为开放转发端。
 func (d Direct) authorize(req *http.Request) bool {
-	if len(d.AuthKeys) == 0 {
-		return true
+	keys := d.AuthKeys
+	if d.AuthKeysFunc != nil {
+		keys = d.AuthKeysFunc()
+	}
+	if len(keys) == 0 {
+		return false
 	}
 	value := strings.TrimSpace(req.Header.Get("Authorization"))
 	if len(value) > 7 && strings.EqualFold(value[:7], "Bearer ") {
 		value = strings.TrimSpace(value[7:])
 	}
-	for _, key := range d.AuthKeys {
+	for _, key := range keys {
 		if subtle.ConstantTimeCompare([]byte(key), []byte(value)) == 1 {
 			return true
 		}
 	}
 	return false
+}
+
+func (d Direct) effectiveAuthKeys() []string {
+	if d.AuthKeysFunc != nil {
+		return d.AuthKeysFunc()
+	}
+	return d.AuthKeys
 }
 
 // ruleSet 返回当前生效的规则快照；保存配置后 RulesFunc 指向新的切片。
@@ -117,17 +130,22 @@ func (d Direct) ruleSet() []routing.Rule {
 
 func (d Direct) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	var err error
-	// 链路中的后续段由上一段客户端负责凭据；只有首段调用方需要出示访问密钥。
-	if _, chained := chain.ParseRequest(req.Header); !chained && !d.authorize(req) {
-		http.Error(w, "访问密钥无效", http.StatusUnauthorized)
-		return
-	}
+	// 先解密请求头，再校验访问密钥，使加密保存的凭据也能参与认证。
 	req, err = decryptRequestHeaders(req, d.DecryptHeaders)
 	if err != nil {
 		if d.OnError != nil {
 			d.OnError(errors.New("请求头解密失败"))
 		}
 		http.Error(w, "请求头解密失败", http.StatusBadRequest)
+		return
+	}
+	// 每一段客户端都校验访问密钥；链路头只用于记录关联，不承担身份认证。
+	if !d.authorize(req) {
+		if len(d.effectiveAuthKeys()) == 0 {
+			http.Error(w, "未配置访问密钥，请在管理页面添加", http.StatusUnauthorized)
+		} else {
+			http.Error(w, "访问密钥无效", http.StatusUnauthorized)
+		}
 		return
 	}
 	model := ""

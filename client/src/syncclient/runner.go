@@ -15,8 +15,10 @@ type Runner struct {
 	Sender Sender
 	Notify <-chan struct{}
 	// RetryNow 供网络恢复或用户手动重试时唤醒，不应与新事件通知复用。
-	RetryNow  <-chan struct{}
-	OnError   func(error)
+	RetryNow <-chan struct{}
+	OnError  func(error)
+	// OnState 接收不含凭据与请求内容的同步状态，供管理页面显示。
+	OnState   func(state string, err error)
 	RetryBase time.Duration
 	Heartbeat time.Duration
 	Now       func() time.Time
@@ -74,9 +76,23 @@ func (r Runner) Run(ctx context.Context) error {
 		// 事件优先：队列里有待发送事件时先上报，心跳只在队列为空时发送。
 		event, err := r.Queue.NextExcluding(ctx, blocked)
 		if err == nil {
-			err = syncEvent(ctx, r.Queue, r.Sender, event)
+			if r.OnState != nil {
+				r.OnState("syncing", nil)
+			}
+			var retried bool
+			retried, err = interruptible(ctx, &retryNow, func(attempt context.Context) error {
+				return syncEvent(attempt, r.Queue, r.Sender, event)
+			})
+			if retried {
+				clear(blocked)
+				delay = base
+				continue
+			}
 		}
 		if err == nil {
+			if r.OnState != nil {
+				r.OnState("connected", nil)
+			}
 			lastContact = now()
 			delay = base
 			continue
@@ -89,8 +105,19 @@ func (r Runner) Run(ctx context.Context) error {
 			// 队列为空时按固定间隔发送心跳，服务端据此判定客户端在线。
 			// 心跳与事件上报共用故障退避：服务端不可达时不会在心跳路径上单独产生请求风暴。
 			if now().Sub(lastContact) >= heartbeat {
-				beatErr := r.Sender.Heartbeat(ctx)
+				if r.OnState != nil {
+					r.OnState("checking", nil)
+				}
+				retried, beatErr := interruptible(ctx, &retryNow, r.Sender.Heartbeat)
+				if retried {
+					clear(blocked)
+					delay = base
+					continue
+				}
 				if beatErr == nil {
+					if r.OnState != nil {
+						r.OnState("connected", nil)
+					}
 					lastContact = now()
 					continue
 				}
@@ -99,6 +126,9 @@ func (r Runner) Run(ctx context.Context) error {
 				}
 				if r.OnError != nil {
 					r.OnError(beatErr)
+				}
+				if r.OnState != nil {
+					r.OnState("failed", beatErr)
 				}
 				var status *HTTPError
 				if errors.As(beatErr, &status) && status.Status < 500 && status.Status != 408 && status.Status != 429 {
@@ -130,6 +160,9 @@ func (r Runner) Run(ctx context.Context) error {
 		if r.OnError != nil {
 			r.OnError(&RequestError{RequestID: event.RequestID, Err: err})
 		}
+		if r.OnState != nil {
+			r.OnState("failed", err)
+		}
 		var status *HTTPError
 		if errors.Is(err, ErrMissingSequence) || (errors.As(err, &status) && (status.Status == 400 || status.Status == 409 || status.Status == 422)) {
 			blocked[event.RequestID] = struct{}{}
@@ -155,6 +188,32 @@ func (r Runner) Run(ctx context.Context) error {
 			delay *= 2
 		} else {
 			delay = maximum
+		}
+	}
+}
+
+// interruptible 只在用户明确重试时取消当前尝试；未确认的事件保持在队列中。
+func interruptible(ctx context.Context, retry *<-chan struct{}, operation func(context.Context) error) (bool, error) {
+	attempt, cancel := context.WithCancel(ctx)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- operation(attempt) }()
+	for {
+		select {
+		case err := <-done:
+			return false, err
+		case _, open := <-*retry:
+			if !open {
+				*retry = nil
+				continue
+			}
+			cancel()
+			<-done
+			return true, nil
+		case <-ctx.Done():
+			cancel()
+			<-done
+			return false, ctx.Err()
 		}
 	}
 }

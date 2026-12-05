@@ -11,7 +11,9 @@ import (
 	"strings"
 	"testing"
 
+	"sseinspector/client/src/config"
 	"sseinspector/client/src/queue"
+	"sseinspector/client/src/vault"
 	"sseinspector/client/src/webui"
 )
 
@@ -24,6 +26,10 @@ func newHandler(t *testing.T, configPath string) webui.Handler {
 				Queue: queue.Stats{Requests: 2, Events: 3, PayloadBytes: 4}}, nil
 		},
 		Retry: func() error { return nil },
+		// 测试用密封值只校验字段形状，真实加密由客户端主密钥完成。
+		Secrets: config.SecretCodec{Seal: func(_ context.Context, id string, _ []byte) (vault.Secret, error) {
+			return vault.Secret{Version: 1, ID: id, Generation: "keep-generation", Nonce: make([]byte, 12), Ciphertext: make([]byte, 16)}, nil
+		}},
 	}
 }
 
@@ -103,7 +109,7 @@ func TestHandlerUpdatesEditableConfigOnly(t *testing.T) {
 "fingerprint":"0123456789abcdef0123456789abcdef01234567","master_file":"` + filepath.ToSlash(dir) + `/master.gpg",
 "queue_file":"` + filepath.ToSlash(dir) + `/queue.db","generation":"keep-generation",
 "sync_token":{"version":1,"generation":"keep-generation","id":"sync-token","nonce":"AAECAwQFBgcICQoL","ciphertext":"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="},
-"upstreams":[{"id":"sseinspector","name":"SSEInspector","url":"http://localhost:8080","request_compression":"zstd"}],
+"upstreams":[{"id":"sseinspector","name":"SSEInspector","url":"http://localhost:8080","request_compression":"zstd","auth_token":{"version":1,"generation":"keep-generation","id":"upstream-auth-token:sseinspector","nonce":"AAECAwQFBgcICQoL","ciphertext":"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="}}],
 "rules":[]}`
 	if err := os.WriteFile(path, []byte(original), 0600); err != nil {
 		t.Fatal(err)
@@ -124,11 +130,23 @@ func TestHandlerUpdatesEditableConfigOnly(t *testing.T) {
 	if err = json.Unmarshal(data, &edit); err != nil {
 		t.Fatal(err)
 	}
+	upstreams := edit["upstreams"].([]any)
+	upstream := upstreams[0].(map[string]any)
+	upstream["has_auth_token"] = false
+	if response, _ := putJSON(t, server.URL+"/api/config", edit); response.StatusCode != http.StatusBadRequest {
+		t.Fatal("未设置上游认证令牌时应拒绝保存")
+	}
+	upstream["has_auth_token"] = true
 	edit["sync_url"] = "http://127.0.0.1:9999"
 	if response, _ := putJSON(t, server.URL+"/api/config", edit); response.StatusCode != http.StatusBadRequest {
 		t.Fatal("配置文件专属字段不应由页面修改")
 	}
 	delete(edit, "sync_url")
+	// 访问密钥必填：没有密钥时拒绝保存，补上后才能更新。
+	if response, _ := putJSON(t, server.URL+"/api/config", edit); response.StatusCode != http.StatusBadRequest {
+		t.Fatal("缺少访问密钥时应拒绝保存")
+	}
+	edit["access_keys"] = []any{map[string]any{"id": "access-1", "name": "测试", "token": "secret"}}
 	edit["listen"] = "127.0.0.1:9999"
 	if response, payload := putJSON(t, server.URL+"/api/config", edit); response.StatusCode != http.StatusNoContent {
 		t.Fatalf("更新配置失败: %d %s", response.StatusCode, payload)

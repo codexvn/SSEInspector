@@ -50,8 +50,8 @@ func TestResponseEncodingNegotiation(t *testing.T) {
 			rules := rootRules(target)
 			rules[0].ModelPattern = "test"
 			rules[0].ResponseCompression, rules[0].ReturnCompressed = []string{"gzip", "br"}, tc.passthrough
-			handler := proxy.Through{Direct: &proxy.Direct{Transport: transport, Recorder: capture.New(nil), NewID: testRequestCounter(), OnError: func(err error) { t.Error(err) }, Rules: rules}}
-			server := httptest.NewServer(handler)
+			handler := proxy.Through{Direct: &proxy.Direct{AuthKeys: []string{testAccessKey}, Transport: transport, Recorder: capture.New(nil), NewID: testRequestCounter(), OnError: func(err error) { t.Error(err) }, Rules: rules}}
+			server := newServer(handler)
 			defer server.Close()
 			request, _ := http.NewRequest(http.MethodPost, server.URL+"/v1/responses", strings.NewReader(`{"model":"test"}`))
 			request.Header.Set("Content-Type", "application/json")

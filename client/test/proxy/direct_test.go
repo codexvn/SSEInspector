@@ -63,10 +63,10 @@ func TestWebSocketSendsChainHeadersAndRecordsEvents(t *testing.T) {
 	transport.DisableCompression = true
 	defer transport.CloseIdleConnections()
 	finished := make(chan struct{})
-	direct := proxy.Direct{Transport: transport, Recorder: recorder, Rules: rootRules(target),
+	direct := proxy.Direct{AuthKeys: []string{testAccessKey}, Transport: transport, Recorder: recorder, Rules: rootRules(target),
 		NewID:   func() (string, error) { return connectionID, nil },
 		OnError: func(err error) { t.Errorf("代理错误: %v", err) }}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { direct.ServeHTTP(w, r); close(finished) }))
+	server := newServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { direct.ServeHTTP(w, r); close(finished) }))
 	defer server.Close()
 	client, _, err := (&websocket.Dialer{EnableCompression: true}).Dial("ws"+strings.TrimPrefix(server.URL, "http")+"/v1/responses", nil)
 	if err != nil {
@@ -139,7 +139,7 @@ func TestHTTPSendsChainHeadersAndRecordsEvents(t *testing.T) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.DisableCompression = true
 	defer transport.CloseIdleConnections()
-	server := httptest.NewServer(proxy.Through{Direct: &proxy.Direct{Transport: transport, Recorder: recorder, Rules: rootRules(target),
+	server := newServer(proxy.Through{Direct: &proxy.Direct{AuthKeys: []string{testAccessKey}, Transport: transport, Recorder: recorder, Rules: rootRules(target),
 		NewID: func() (string, error) { return requestID, nil }, OnError: func(err error) { t.Errorf("代理错误: %v", err) }}})
 	defer server.Close()
 	response, err := server.Client().Post(server.URL+"/v1/responses", "application/json", strings.NewReader(`{"model":"test"}`))
@@ -242,14 +242,16 @@ func TestDirectPreservesEncodedBodiesAndRecordsEvents(t *testing.T) {
 	transport.DisableCompression = true
 	defer transport.CloseIdleConnections()
 	var captureError error
-	handler := proxy.Direct{Rules: rootRules(target), Transport: transport, Recorder: recorder,
+	handler := proxy.Direct{AuthKeys: []string{testAccessKey}, Rules: rootRules(target), Transport: transport, Recorder: recorder,
 		NewID: func() (string, error) { return "request", nil }, OnError: func(err error) { captureError = err },
 		DecryptHeaders: func(header http.Header) error {
 			header.Set("Authorization", "Bearer replacement")
 			return nil
 		}}
+	// 解密后的调用方凭据参与认证。
+	handler.AuthKeys = []string{"replacement"}
 	served := make(chan struct{})
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := newServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		handler.ServeHTTP(w, r)
 		close(served)
 	}))
@@ -312,10 +314,12 @@ func TestDirectPreservesEncodedBodiesAndRecordsEvents(t *testing.T) {
 
 func TestDirectRejectsAutomaticDecompression(t *testing.T) {
 	target, _ := url.Parse("http://127.0.0.1")
-	handler := proxy.Direct{Rules: rootRules(target), Transport: http.DefaultTransport.(*http.Transport).Clone(), Recorder: capture.New(nil),
+	handler := proxy.Direct{AuthKeys: []string{testAccessKey}, Rules: rootRules(target), Transport: http.DefaultTransport.(*http.Transport).Clone(), Recorder: capture.New(nil),
 		NewID: func() (string, error) { return "request", nil }, OnError: func(error) {}}
 	response := httptest.NewRecorder()
-	handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/", nil))
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.Header.Set("Authorization", "Bearer "+testAccessKey)
+	handler.ServeHTTP(response, req)
 	if response.Code != http.StatusServiceUnavailable {
 		t.Fatal("自动解压未禁用时必须拒绝代理")
 	}
@@ -348,10 +352,10 @@ func TestDirectMarksIncompleteResponse(t *testing.T) {
 	defer transport.CloseIdleConnections()
 	var mu sync.Mutex
 	var failures int
-	handler := proxy.Direct{Rules: rootRules(target), Transport: transport, Recorder: recorder,
+	handler := proxy.Direct{AuthKeys: []string{testAccessKey}, Rules: rootRules(target), Transport: transport, Recorder: recorder,
 		NewID: func() (string, error) { return "request", nil }, OnError: func(error) { mu.Lock(); failures++; mu.Unlock() }}
 	served := make(chan struct{})
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := newServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer close(served)
 		handler.ServeHTTP(w, r)
 	}))
@@ -425,9 +429,9 @@ func TestDirectStreamsSSEBeforeUpstreamCompletes(t *testing.T) {
 	transport.DisableCompression = true
 	defer transport.CloseIdleConnections()
 	served := make(chan struct{})
-	handler := proxy.Direct{Rules: rootRules(target), Transport: transport, Recorder: recorder,
+	handler := proxy.Direct{AuthKeys: []string{testAccessKey}, Rules: rootRules(target), Transport: transport, Recorder: recorder,
 		NewID: func() (string, error) { return "request", nil }, OnError: func(error) { t.Error("代理或录制失败") }}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := newServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer close(served)
 		handler.ServeHTTP(w, r)
 	}))
@@ -500,12 +504,12 @@ func TestDirectSkipsModelRewriteWithoutBodyAndRecordsOriginalBytes(t *testing.T)
 	rules := rootRules(target)
 	rules[0].Prefix = "/"
 	rules[0].ModelRewrite = "upstream-model"
-	handler := proxy.Direct{Rules: rules, Transport: transport, Recorder: recorder,
+	handler := proxy.Direct{AuthKeys: []string{testAccessKey}, Rules: rules, Transport: transport, Recorder: recorder,
 		NewID: requestCounter(), OnError: func(err error) { t.Error(err) }}
 	// 响应返回时 handler 的 defer 可能尚未执行；等待它结束再关闭录制器，避免把正常的收尾误判为失败。
 	var served sync.WaitGroup
 	served.Add(2)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := newServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer served.Done()
 		handler.ServeHTTP(w, r)
 	}))
@@ -563,5 +567,76 @@ func requestCounter() func() (string, error) {
 	var count atomic.Int64
 	return func() (string, error) {
 		return strconv.FormatInt(count.Add(1), 10), nil
+	}
+}
+
+// 访问密钥必填：未配置密钥时拒绝全部请求，配置后只放行匹配的密钥；链路头不能替代认证。
+func TestDirectRequiresAccessKey(t *testing.T) {
+	var hits atomic.Int64
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		_, _ = io.Copy(io.Discard, r.Body)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer upstream.Close()
+	target, _ := url.Parse(upstream.URL)
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.DisableCompression = true
+	defer transport.CloseIdleConnections()
+	serve := func(keys []string) *httptest.Server {
+		direct := proxy.Direct{Transport: transport, Recorder: capture.New(nil), Rules: rootRules(target), AuthKeys: keys,
+			NewID: func() (string, error) { return "0123456789abcdef", nil }, OnError: func(err error) { t.Errorf("代理错误: %v", err) }}
+		return newServer(http.HandlerFunc(direct.ServeHTTP))
+	}
+	do := func(server *httptest.Server, key string) int {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodPost, server.URL+"/v1/responses", strings.NewReader(`{"model":"test"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if key != "" {
+			req.Header.Set("Authorization", "Bearer "+key)
+		}
+		response, err := server.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = response.Body.Close()
+		return response.StatusCode
+	}
+
+	unconfigured := serve(nil)
+	// 携带完整链路头也不能绕过访问密钥。
+	chained, err := http.NewRequest(http.MethodPost, unconfigured.URL+"/v1/responses", strings.NewReader(`{"model":"test"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	chained.Header.Set(chain.VersionHeader, chain.Version)
+	chained.Header.Set(chain.TraceHeader, "1234567890abcdef1234567890abcdef")
+	chained.Header.Set(chain.HopHeader, "0")
+	response, err := unconfigured.Client().Do(chained)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = response.Body.Close()
+	if response.StatusCode != http.StatusUnauthorized || hits.Load() != 0 {
+		t.Fatalf("未配置密钥应拒绝请求: status=%d hits=%d", response.StatusCode, hits.Load())
+	}
+	unconfigured.Close()
+
+	server := serve([]string{"secret"})
+	defer server.Close()
+	if status := do(server, ""); status != http.StatusUnauthorized {
+		t.Fatalf("缺少密钥应拒绝请求，实际 %d", status)
+	}
+	if status := do(server, "wrong"); status != http.StatusUnauthorized {
+		t.Fatalf("错误密钥应拒绝请求，实际 %d", status)
+	}
+	if status := do(server, "secret"); status != http.StatusOK {
+		t.Fatalf("正确密钥应放行，实际 %d", status)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("上游调用次数错误: %d", hits.Load())
 	}
 }

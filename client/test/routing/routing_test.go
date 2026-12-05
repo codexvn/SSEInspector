@@ -14,13 +14,13 @@ func TestResolve(t *testing.T) {
 		{Enabled: false, Prefix: "/", ModelPattern: "provider/model", Target: "disabled"},
 		{Enabled: true, Prefix: "/", ModelPattern: "provider/model", Target: "first", ModelRewrite: "actual"},
 		{Enabled: true, Prefix: "/", ModelPattern: "provider/model", Target: "second"},
-		{Enabled: true, Prefix: "/", ModelPattern: "provider/*", Target: "prefix-match"},
+		{Enabled: true, Prefix: "/", ModelPattern: "provider/.*", Target: "prefix-match"},
 	}
 	got := routing.Resolve("provider/model", "/v1/messages", rules)
 	if got.Target != "first" || got.UpstreamModel != "actual" {
 		t.Fatalf("模型路由不正确: %+v", got)
 	}
-	// 模型模式末尾的星号表示前缀匹配，排在精确规则之后时只接管其余模型。
+	// 正则规则排在精确规则之后，只接管其余符合表达式的模型。
 	if got = routing.Resolve("provider/other", "/v1/messages", rules); got.Target != "prefix-match" {
 		t.Fatalf("前缀模型模式应命中同前缀模型: %+v", got)
 	}
@@ -34,6 +34,20 @@ func TestResolve(t *testing.T) {
 }
 
 // 前缀按路径分段边界匹配且是一级必填条件；模型名是二级条件，填写时须与前缀同时满足。
+func TestModelRegexMatch(t *testing.T) {
+	rules := []routing.Rule{
+		{Enabled: true, Prefix: "/", ModelPattern: `gpt\.4`, Target: "escaped"},
+		{Enabled: true, Prefix: "/", ModelPattern: `gpt-[0-9]+(\.[0-9]+)?`, Target: "regex"},
+	}
+	for _, tc := range []struct{ model, target string }{
+		{"gpt.4", "escaped"}, {"gpt-4.1", "regex"}, {"xgpt-4", ""}, {"gptX4", ""},
+	} {
+		if got := routing.Resolve(tc.model, "/v1/responses", rules); got.Target != tc.target {
+			t.Fatalf("模型 %q 的目标为 %q，期望 %q", tc.model, got.Target, tc.target)
+		}
+	}
+}
+
 func TestResolvePrefix(t *testing.T) {
 	rules := []routing.Rule{
 		{Enabled: true, Prefix: "/outer", Target: "outer-only"},
@@ -131,9 +145,8 @@ func TestRuleValidate(t *testing.T) {
 		{Enabled: true, Prefix: "/outer", ModelPattern: "a", Target: "http://127.0.0.1:1"},
 		{Enabled: true, Prefix: "/", ModelPattern: "a", ModelRewrite: "b"},
 		{Enabled: true, Prefix: "/outer", ModelPattern: "a", UpstreamID: "upstream"},
-		{Enabled: true, Prefix: "/outer", ForceCompression: true},
-		{Enabled: true, Prefix: "/outer", Target: "http://127.0.0.1:1"},
-		{Enabled: true, Prefix: "/", Target: "http://127.0.0.1:1"},
+		{Enabled: true, Prefix: "/outer", PathPattern: "/*", Target: "http://127.0.0.1:1"},
+		{Enabled: true, Prefix: "/", ModelPattern: "gpt-[0-9]+", Target: "http://127.0.0.1:1"},
 		{Enabled: true, Prefix: "/gateway", PathPattern: "/gateway/health", UpstreamID: "upstream"},
 		{Enabled: true, Prefix: "/gateway", PathPattern: "/gateway/static/*", UpstreamID: "upstream"},
 	}
@@ -146,6 +159,8 @@ func TestRuleValidate(t *testing.T) {
 		{Enabled: true, ModelPattern: "a", Target: "http://127.0.0.1:1"},
 		{Enabled: true, ModelPattern: "a", ModelRewrite: "b"},
 		{Enabled: true, Prefix: "/outer"},
+		{Enabled: true, Prefix: "/outer", Target: "http://127.0.0.1:1"},
+		{Enabled: true, Prefix: "/outer", ModelPattern: "[", Target: "http://127.0.0.1:1"},
 		{Enabled: true, Prefix: "outer", Target: "http://127.0.0.1:1"},
 		{Enabled: true, Prefix: "/outer/", Target: "http://127.0.0.1:1"},
 		{Enabled: true, Prefix: "/outer?x=1", Target: "http://127.0.0.1:1"},
