@@ -41,6 +41,8 @@ type Rule struct {
 	ResponseCompression  []string `json:"-"`
 	ReturnCompressed     bool     `json:"-"`
 	WebSocketCompression bool     `json:"-"`
+	// HideChainHeaders 为真时，转发给该上游的请求不带 X-Ssei-* 客户端标识头。
+	HideChainHeaders bool `json:"-"`
 }
 
 // Header 是转发到某个上游时写入的请求头明文，只在运行时存在。
@@ -89,9 +91,11 @@ type Resolved struct {
 	ResponseCompression  []string
 	ReturnCompressed     bool
 	WebSocketCompression bool
-	Headers              []Header
-	RuleIndex            int
-	RuleID               string
+	// HideChainHeaders 表示本次转发隐藏客户端标识头。
+	HideChainHeaders bool
+	Headers          []Header
+	RuleIndex        int
+	RuleID           string
 }
 
 // Validate 拒绝启用了但没有实际作用的规则和不合法的标识；
@@ -202,7 +206,7 @@ func Resolve(model, path string, rules []Rule) Resolved {
 			if !matchPath(rule.PathPattern, relativePath) {
 				continue
 			}
-			return Resolved{Target: rule.Target, ForceCompression: rule.ForceCompression, RequestCompression: rule.RequestCompression, ResponseCompression: rule.ResponseCompression, ReturnCompressed: rule.ReturnCompressed, WebSocketCompression: rule.WebSocketCompression, Headers: rule.Headers, PrefixLength: len(rule.Prefix), PathRule: true,
+			return Resolved{Target: rule.Target, ForceCompression: rule.ForceCompression, RequestCompression: rule.RequestCompression, ResponseCompression: rule.ResponseCompression, ReturnCompressed: rule.ReturnCompressed, WebSocketCompression: rule.WebSocketCompression, HideChainHeaders: rule.HideChainHeaders, Headers: rule.Headers, PrefixLength: len(rule.Prefix), PathRule: true,
 				RuleIndex: index, RuleID: rule.ID}
 		}
 		if !matchModel(rule, model) {
@@ -212,12 +216,12 @@ func Resolve(model, path string, rules []Rule) Resolved {
 		if rule.RewriteModel != nil && !*rule.RewriteModel {
 			modelRewrite = ""
 		}
-		return Resolved{Target: rule.Target, UpstreamModel: modelRewrite, RestoreResponseModel: rule.RestoreResponseModel, ForceCompression: rule.ForceCompression, RequestCompression: rule.RequestCompression, ResponseCompression: rule.ResponseCompression, ReturnCompressed: rule.ReturnCompressed, WebSocketCompression: rule.WebSocketCompression, Headers: rule.Headers, PrefixLength: len(rule.Prefix),
+		return Resolved{Target: rule.Target, UpstreamModel: modelRewrite, RestoreResponseModel: rule.RestoreResponseModel, ForceCompression: rule.ForceCompression, RequestCompression: rule.RequestCompression, ResponseCompression: rule.ResponseCompression, ReturnCompressed: rule.ReturnCompressed, WebSocketCompression: rule.WebSocketCompression, HideChainHeaders: rule.HideChainHeaders, Headers: rule.Headers, PrefixLength: len(rule.Prefix),
 			RuleIndex: index, RuleID: rule.ID}
 	}
 	if defaultIndex >= 0 {
 		rule := rules[defaultIndex]
-		return Resolved{Target: rule.Target, ForceCompression: rule.ForceCompression, RequestCompression: rule.RequestCompression, ResponseCompression: rule.ResponseCompression, ReturnCompressed: rule.ReturnCompressed, WebSocketCompression: rule.WebSocketCompression, Headers: rule.Headers, PrefixLength: len(rule.Prefix), PathRule: true, RuleIndex: defaultIndex, RuleID: rule.ID}
+		return Resolved{Target: rule.Target, ForceCompression: rule.ForceCompression, RequestCompression: rule.RequestCompression, ResponseCompression: rule.ResponseCompression, ReturnCompressed: rule.ReturnCompressed, WebSocketCompression: rule.WebSocketCompression, HideChainHeaders: rule.HideChainHeaders, Headers: rule.Headers, PrefixLength: len(rule.Prefix), PathRule: true, RuleIndex: defaultIndex, RuleID: rule.ID}
 	}
 	return Resolved{RuleIndex: -1}
 }

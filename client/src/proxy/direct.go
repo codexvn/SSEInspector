@@ -214,6 +214,15 @@ func setOutgoingChain(header http.Header, outgoing chain.Request) {
 	header.Set(chain.HopHeader, strconv.Itoa(outgoing.Hop))
 }
 
+// writeChainHeaders 按上游开关决定是否写入链路标识头。
+// 隐藏时调用方看不到客户端特征，但也会失去与下游节点的链路去重。
+func writeChainHeaders(header http.Header, outgoing chain.Request, hide bool) {
+	if hide {
+		return
+	}
+	setOutgoingChain(header, outgoing)
+}
+
 // linkedResponse 判断相邻节点是否声明自己已负责完整记录。
 func linkedResponse(header http.Header) bool {
 	versions := header.Values(chain.VersionHeader)
@@ -277,7 +286,7 @@ func (d Direct) serveHTTP(w http.ResponseWriter, req *http.Request, selection ro
 		http.Error(w, "代理无法创建请求", http.StatusServiceUnavailable)
 		return
 	}
-	setOutgoingChain(req.Header, outgoing)
+	writeChainHeaders(req.Header, outgoing, selection.HideChainHeaders)
 	recorder := metrics.New()
 	var reported sync.Once
 	var requestEnded, responseEnded atomic.Bool
@@ -479,7 +488,7 @@ func (d Direct) serveWebSocket(w http.ResponseWriter, req *http.Request, selecti
 		http.Error(w, "代理无法创建请求", http.StatusServiceUnavailable)
 		return
 	}
-	setOutgoingChain(req.Header, outgoing)
+	writeChainHeaders(req.Header, outgoing, selection.HideChainHeaders)
 	var linked bool
 	// 非 101 的握手响应仍按 HTTP 正文判定完整性，规则与普通请求一致。
 	var handshakeResponse *http.Response

@@ -63,6 +63,8 @@ type Upstream struct {
 	ResponseCompression  []string `json:"response_compression,omitempty"`
 	ReturnCompressed     bool     `json:"return_compressed,omitempty"`
 	WebSocketCompression bool     `json:"websocket_compression,omitempty"`
+	// HideChainHeaders 为真时不向上游发送 X-Ssei-* 客户端标识头，避免暴露客户端特征。
+	HideChainHeaders bool `json:"hide_chain_headers,omitempty"`
 	// AuthScheme 与 AuthToken 是旧版单凭据字段，读取时等价于一把默认权重的凭据。
 	AuthScheme string       `json:"auth_scheme,omitempty"`
 	AuthToken  vault.Secret `json:"auth_token,omitempty"`

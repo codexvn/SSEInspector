@@ -241,7 +241,7 @@ function renderUpstreams(){
     return '<article class="rule-card" data-upstream-index="'+index+'"><header class="rule-head"><div class="rule-title"><span class="rule-number">'+String(index+1).padStart(2,'0')+'</span><span class="rule-title-text">'+escapeHtml(upstream.name||'未命名上游')+'</span></div><div class="rule-actions"><button type="button" class="tiny delete" data-remove-upstream>删除</button></div></header><div class="rule-body"><div class="rule-fields">'+
       '<label class="field"><span>别名</span><input data-upstream-field="name" value="'+escapeHtml(upstream.name||'')+'" placeholder="例如 模型服务"></label>'+
       '<label class="field"><span>地址</span><input data-upstream-field="url" class="mono" value="'+escapeHtml(upstream.url||'')+'" placeholder="https://example.com"></label>'+
-      '</div><details><summary>认证 <span data-auth-summary>'+escapeHtml(upstream.has_auth_token?'已设置':'未设置 · 必填')+'</span></summary><div class="rule-fields">'+
+      '<div class="field field-wide"><span>客户端标识</span><label class="alias-toggle"><input data-upstream-field="hide_chain_headers" type="checkbox" '+(upstream.hide_chain_headers?'checked':'')+'>隐藏客户端标识头（X-Ssei-*）</label><span class="help" data-identity-hint '+(upstream.hide_chain_headers?'':'hidden')+'>转发请求不携带链路头，上游无法识别本机客户端。经 SSEInspector 转发时请保持关闭，否则两侧都会记录。</span></div>'+'</div><details><summary>认证 <span data-auth-summary>'+escapeHtml(upstream.has_auth_token?'已设置':'未设置 · 必填')+'</span></summary><div class="rule-fields">'+
       '<label class="field"><span>认证方案</span><input data-upstream-field="auth_scheme" class="mono" value="'+escapeHtml(upstream.auth_scheme||'')+'" placeholder="Bearer（默认）"></label>'+
       '<label class="field"><span>令牌（Token）</span><input data-upstream-field="auth_token" type="password" autocomplete="new-password" value="" placeholder="'+tokenPlaceholder+'"></label>'+
       '</div></details><details><summary>请求头 <span>'+(upstream.headers||[]).length+' 项</span></summary>'+headerRows(upstream,index)+'</details>'+
@@ -546,6 +546,8 @@ $('upstreams-list').addEventListener('input',event=>{
   }
   const field=event.target.dataset.upstreamField;
   if(!field)return;
+  // 复选框由 change 事件处理，input 事件不能把 value 写进布尔字段。
+  if(event.target.type==='checkbox')return;
   upstreams[index][field]=event.target.value;
   if(field==='name'){
     const title=card.querySelector('.rule-title-text');
@@ -562,7 +564,11 @@ $('upstreams-list').addEventListener('change',event=>{
   const index=Number(event.target.closest('[data-upstream-index]')?.dataset.upstreamIndex);
   const field=event.target.dataset.upstreamField;
   if(!field||!upstreams[index])return;
-  upstreams[index][field]=event.target.value;
+  upstreams[index][field]=event.target.type==='checkbox'?event.target.checked:event.target.value;
+  if(field==='hide_chain_headers'){
+    const hint=event.target.closest('.field')?.querySelector('[data-identity-hint]');
+    if(hint)hint.hidden=!event.target.checked;
+  }
   updateSaveState();
 });
 $('upstreams-list').addEventListener('click',event=>{

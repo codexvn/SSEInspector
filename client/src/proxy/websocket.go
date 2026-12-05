@@ -170,7 +170,7 @@ func (d Direct) serveResponsesWebSocket(w http.ResponseWriter, req *http.Request
 		if chainErr != nil {
 			return nil, errors.New("生成链路标识失败")
 		}
-		setOutgoingChain(headers, outgoing)
+		writeChainHeaders(headers, outgoing, selection.HideChainHeaders)
 		// 来自上一段客户端的连接沿用其认证；只有调用方直连时才写入本段配置的请求头。
 		if !hasIncoming {
 			applyUpstreamHeaders(headers, selection.Headers)

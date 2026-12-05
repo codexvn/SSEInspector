@@ -46,6 +46,7 @@ type EditableUpstream struct {
 	ResponseCompression  []string `json:"response_compression,omitempty"`
 	ReturnCompressed     bool     `json:"return_compressed,omitempty"`
 	WebSocketCompression bool     `json:"websocket_compression,omitempty"`
+	HideChainHeaders     bool     `json:"hide_chain_headers,omitempty"`
 	AuthScheme           string   `json:"auth_scheme,omitempty"`
 	// AuthToken 是页面提交的新令牌明文；读取时必须为空，HasAuthToken 表示已保存过。
 	AuthToken    string           `json:"auth_token,omitempty"`
@@ -84,7 +85,8 @@ func ReadEditable(path string, codec SecretCodec) (Editable, error) {
 			ID: upstream.ID, Name: upstream.Name, URL: upstream.URL,
 			RequestCompression: upstream.RequestCompression, ResponseCompression: upstream.ResponseCompression,
 			ReturnCompressed: upstream.ReturnCompressed, WebSocketCompression: upstream.WebSocketCompression,
-			AuthScheme: upstream.AuthScheme, HasAuthToken: sealed(upstream.AuthToken),
+			HideChainHeaders: upstream.HideChainHeaders,
+			AuthScheme:       upstream.AuthScheme, HasAuthToken: sealed(upstream.AuthToken),
 		}
 		for _, header := range upstream.Headers {
 			name, err := codec.Reveal(header.Name)
@@ -165,6 +167,7 @@ func mergeUpstreams(ctx context.Context, old []Upstream, edits []EditableUpstrea
 			ID: edit.ID, Name: edit.Name, URL: edit.URL,
 			RequestCompression: edit.RequestCompression, ResponseCompression: edit.ResponseCompression,
 			ReturnCompressed: edit.ReturnCompressed, WebSocketCompression: edit.WebSocketCompression,
+			HideChainHeaders: edit.HideChainHeaders,
 		}
 		past := previous[edit.ID]
 		token := strings.TrimSpace(edit.AuthToken)

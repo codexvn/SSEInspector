@@ -128,4 +128,5 @@ func applyUpstream(rule *routing.Rule, upstream Upstream, headers []routing.Head
 	rule.ResponseCompression = append([]string(nil), upstream.ResponseCompression...)
 	rule.ReturnCompressed = upstream.ReturnCompressed
 	rule.WebSocketCompression = upstream.WebSocketCompression
+	rule.HideChainHeaders = upstream.HideChainHeaders
 }
