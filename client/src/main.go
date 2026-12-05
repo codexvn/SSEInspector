@@ -52,15 +52,31 @@ func run(ctx context.Context, path string) (result error) {
 	}
 	defer listener.Close()
 	client := syncclient.NewHTTPClient()
+	// 配置页保存时用同一份主密钥加密令牌与请求头；运行时解密后写入发往上游的请求。
+	secrets := config.SecretCodec{
+		Seal: func(ctx context.Context, id string, plaintext []byte) (vault.Secret, error) {
+			return vault.Seal(ctx, master, cfg.Generation, id, plaintext, q)
+		},
+		Reveal: func(secret vault.Secret) ([]byte, error) {
+			return vault.Open(master, cfg.Generation, secret.ID, secret)
+		},
+	}
+	headers, err := config.RuntimeHeaders(cfg, secrets)
+	if err != nil {
+		return err
+	}
+	accessKeys, err := config.RuntimeAccessKeys(cfg, secrets)
+	if err != nil {
+		return err
+	}
 	return (service.Service{Listener: listener, Queue: q,
 		Sender: syncclient.Sender{Client: client, BaseURL: cfg.SyncURL, Token: string(token)},
-		Rules:  config.RuntimeRules(cfg),
+		Rules:  config.RuntimeRules(cfg, headers),
 		DecryptHeaders: func(header http.Header) error {
 			return config.DecryptRequestHeaders(cfg, master, header)
 		},
-		SealHeaderValue: func(ctx context.Context, plaintext []byte) (string, error) {
-			return vault.SealHeaderValue(ctx, master, cfg.Generation, plaintext, q)
-		},
+		Secrets:    secrets,
+		AuthKeys:   accessKeys,
 		ConfigPath: path,
 		OnError:    func(err error) { fmt.Fprintln(os.Stderr, err) }}).Run(ctx)
 }

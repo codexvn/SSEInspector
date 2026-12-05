@@ -127,6 +127,41 @@ func TestResponsesWebSocketRoutesAndRestoresModel(t *testing.T) {
 	}
 }
 
+// 只有模型规则时，握手先按路径接入，再依据首条消息选择上游。
+func TestResponsesWebSocketHandshakeWithOnlyModelRule(t *testing.T) {
+	upgrader := websocket.Upgrader{}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, message, err := conn.ReadMessage()
+		if err == nil {
+			_ = conn.WriteMessage(websocket.TextMessage, message)
+		}
+	}))
+	defer upstream.Close()
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.DisableCompression = true
+	defer transport.CloseIdleConnections()
+	direct := proxy.Direct{Transport: transport, Recorder: capture.New(nil), NewID: testRequestCounter(), OnError: func(err error) { t.Error(err) }, Rules: []routing.Rule{{Enabled: true, Prefix: "/", ModelPattern: "alias", ModelRewrite: "actual", Target: upstream.URL}}}
+	server := httptest.NewServer(direct)
+	defer server.Close()
+	conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"/v1/responses", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"alias"}`)); err != nil {
+		t.Fatal(err)
+	}
+	_, message, err := conn.ReadMessage()
+	if err != nil || !strings.Contains(string(message), `"model":"actual"`) {
+		t.Fatalf("模型选路或改写失败: %s %v", message, err)
+	}
+}
+
 // 普通 WebSocket 转发路径同样参与链路识别：上游收到本段链路头，客户端收到未识别节点的完整上报。
 func TestPlainWebSocketSendsChainHeaders(t *testing.T) {
 	seen := make(chan http.Header, 1)

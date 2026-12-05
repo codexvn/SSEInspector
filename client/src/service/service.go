@@ -6,13 +6,17 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"sseinspector/client/src/capture"
+	"sseinspector/client/src/config"
 	"sseinspector/client/src/proxy"
 	"sseinspector/client/src/queue"
 	"sseinspector/client/src/routing"
@@ -30,9 +34,11 @@ type Service struct {
 	DecryptHeaders func(header http.Header) error
 	// ConfigPath 供管理页面读写可编辑配置；为空时配置接口返回不可用。
 	ConfigPath string
-	// SealHeaderValue 供管理页面加密一个请求头值，供用户写入调用工具的配置；为空时加密接口返回不可用。
-	SealHeaderValue func(ctx context.Context, plaintext []byte) (string, error)
-	OnError         func(error)
+	// Secrets 供管理页面读写上游认证令牌与请求头密文。
+	Secrets config.SecretCodec
+	// AuthKeys 是调用方访问密钥；为空时不校验。
+	AuthKeys []string
+	OnError  func(error)
 }
 
 func requestID() (string, error) {
@@ -86,10 +92,16 @@ func (s Service) Run(ctx context.Context) error {
 	recorder := capture.New(s.Queue)
 	recorder.Notify = notify
 	recorder.OnError = func(error) { s.OnError(errors.New("请求录制持久化失败，正在重试")) }
-	server, transport := s.buildServer(recorder, retrySync)
+	rules := &ruleSet{}
+	rules.Store(s.Rules)
+	listeners := &listenerSet{current: s.Listener, generation: 1, results: make(chan serveResult, 8)}
+	server, transport := s.buildServer(recorder, retrySync, rules, func() error {
+		return s.applyConfig(rules, listeners)
+	})
 	if server == nil {
 		return errors.New("客户端运行模式无效")
 	}
+	listeners.server = server
 	defer transport.CloseIdleConnections()
 
 	recorderDone := make(chan error, 1)
@@ -105,20 +117,24 @@ func (s Service) Run(ctx context.Context) error {
 		}
 		syncDone <- err
 	}()
-	serveDone := make(chan error, 1)
-	go func() { serveDone <- server.Serve(s.Listener) }()
+	go func() { listeners.results <- serveResult{1, server.Serve(s.Listener)} }()
 	var serveErr error
-	served := false
-	select {
-	case <-ctx.Done():
-	case serveErr = <-serveDone:
-		served = true
+wait:
+	for {
+		select {
+		case <-ctx.Done():
+			break wait
+		case result := <-listeners.results:
+			// 保存配置换过监听后，旧端口的 Serve 会随监听关闭返回；这类结果属于已被替换的一代。
+			if result.generation != listeners.currentGeneration() {
+				continue
+			}
+			serveErr = result.err
+			break wait
+		}
 	}
 	// 不设强制关闭时间，避免用户未授权时中断正在传输的请求。
 	shutdownErr := server.Shutdown(context.Background())
-	if !served {
-		serveErr = <-serveDone
-	}
 	recorder.CloseInput()
 	recordErr := <-recorderDone
 	stopSync()
@@ -145,22 +161,98 @@ func (s Service) validate() error {
 	return nil
 }
 
+// ruleSet 保存当前规则快照；保存配置时整体替换，进行中的请求继续使用取到的旧快照。
+type ruleSet struct {
+	value atomic.Pointer[[]routing.Rule]
+}
+
+// Store 发布一份新的规则快照。
+func (r *ruleSet) Store(rules []routing.Rule) { r.value.Store(&rules) }
+
+// Load 返回当前规则快照，供每个请求选路。
+func (r *ruleSet) Load() []routing.Rule {
+	if pointer := r.value.Load(); pointer != nil {
+		return *pointer
+	}
+	return nil
+}
+
+// serveResult 是某一代监听上 Serve 的返回；换代后旧一代的返回会被忽略。
+type serveResult struct {
+	generation int
+	err        error
+}
+
+// listenerSet 管理当前监听。保存新的监听地址时先绑定新端口，成功后再关闭旧端口，
+// 避免配置生效过程中出现端口空档。
+type listenerSet struct {
+	mu         sync.Mutex
+	current    net.Listener
+	generation int
+	server     *http.Server
+	results    chan serveResult
+}
+
+// currentGeneration 返回当前生效的监听代数。
+func (l *listenerSet) currentGeneration() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.generation
+}
+
+// swap 在地址变化时切换到新的监听；地址未变则直接返回。
+func (l *listenerSet) swap(addr string) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.current != nil && l.current.Addr().String() == addr {
+		return nil
+	}
+	next, err := net.Listen("tcp", addr)
+	if err != nil {
+		return fmt.Errorf("监听 %s 失败: %w", addr, err)
+	}
+	previous := l.current
+	l.current = next
+	l.generation++
+	generation := l.generation
+	server := l.server
+	go func() { l.results <- serveResult{generation, server.Serve(next)} }()
+	if previous != nil {
+		_ = previous.Close()
+	}
+	return nil
+}
+
+// applyConfig 重新读取配置文件并就地生效；监听地址变化时重新绑定。
+func (s Service) applyConfig(rules *ruleSet, listeners *listenerSet) error {
+	if s.ConfigPath == "" {
+		return errors.New("配置文件路径未设置")
+	}
+	cfg, err := config.Load(s.ConfigPath)
+	if err != nil {
+		return err
+	}
+	if err := listeners.swap(cfg.Listen); err != nil {
+		return err
+	}
+	headers, err := config.RuntimeHeaders(cfg, s.Secrets)
+	if err != nil {
+		return err
+	}
+	rules.Store(config.RuntimeRules(cfg, headers))
+	return nil
+}
+
 // buildServer 装配业务代理与本机管理页面；每个请求按命中的规则决定目标，未命中返回 404。
 // 返回的 Transport 由调用方负责关闭空闲连接。
-func (s Service) buildServer(recorder *capture.Recorder, retrySync chan struct{}) (*http.Server, *http.Transport) {
+func (s Service) buildServer(recorder *capture.Recorder, retrySync chan struct{}, rules *ruleSet, apply func() error) (*http.Server, *http.Transport) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.DisableCompression = true
-	direct := &proxy.Direct{Transport: transport, Recorder: recorder, Rules: s.Rules, DecryptHeaders: s.DecryptHeaders,
-		NewID: requestID, OnError: s.OnError}
+	direct := &proxy.Direct{Transport: transport, Recorder: recorder, Rules: s.Rules, RulesFunc: rules.Load,
+		DecryptHeaders: s.DecryptHeaders, NewID: requestID, OnError: s.OnError, AuthKeys: s.AuthKeys}
 	proxyHandler := proxy.Through{Transport: transport, Rules: s.Rules, Direct: direct}
 	management := webui.Handler{
-		Config: s.ConfigPath, OnError: s.OnError,
-		SealHeaderValue: func(ctx context.Context, plaintext []byte) (string, error) {
-			if s.SealHeaderValue == nil {
-				return "", errors.New("加密接口未配置")
-			}
-			return s.SealHeaderValue(ctx, plaintext)
-		},
+		Config: s.ConfigPath, OnError: s.OnError, Apply: apply, Secrets: s.Secrets,
 		Load: func(ctx context.Context) (webui.Snapshot, error) {
 			stats, err := s.Queue.Stats(ctx)
 			return webui.Snapshot{Queue: stats}, err

@@ -9,6 +9,7 @@ import (
 	"html/template"
 	"io"
 	"net/http"
+	"os"
 
 	"sseinspector/client/src/config"
 	"sseinspector/client/src/queue"
@@ -27,21 +28,16 @@ type Snapshot struct {
 	Queue queue.Stats `json:"queue"`
 }
 
-// SealRequest 描述一次请求头值加密：用户填写明文，拿到可直接写入调用工具配置的密文。
-type SealRequest struct {
-	Value string `json:"value"`
-}
-
-// SealFunc 使用主密钥加密一个请求头值，返回带 ssei_enc_v1. 标识的单行密文。
-type SealFunc func(ctx context.Context, plaintext []byte) (string, error)
-
 // Handler 将管理页面和状态接口挂在独立路径下；业务代理请求不会进入这里。
 type Handler struct {
-	Config          string
-	SealHeaderValue SealFunc
-	Load            func(context.Context) (Snapshot, error)
-	Retry           func() error
-	OnError         func(error)
+	Config string
+	// Secrets 用于在保存配置时加密令牌和请求头，并在读取时回显请求头名称。
+	Secrets config.SecretCodec
+	Load    func(context.Context) (Snapshot, error)
+	Retry   func() error
+	// Apply 在配置写回后立即让新配置生效；失败时页面还原文件并保留运行中的配置。
+	Apply   func() error
+	OnError func(error)
 }
 
 func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -84,7 +80,7 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusServiceUnavailable, "配置接口未配置")
 			return
 		}
-		edit, err := config.ReadEditable(h.Config)
+		edit, err := config.ReadEditable(h.Config, h.Secrets)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "读取客户端配置失败")
 			return
@@ -105,7 +101,11 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "请求体不是合法的配置 JSON")
 			return
 		}
-		if err := config.Update(h.Config, edit); err != nil {
+		previous, readErr := os.ReadFile(h.Config)
+		if readErr != nil {
+			previous = nil
+		}
+		if err := config.Update(r.Context(), h.Config, edit, h.Secrets); err != nil {
 			var validation *config.ValidationError
 			// 只有用户提交的内容不合法才返回 400；文件读写失败属于服务端问题。
 			if errors.As(err, &validation) {
@@ -115,32 +115,16 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "无法保存配置")
 			return
 		}
-		w.WriteHeader(http.StatusNoContent)
-	case r.URL.Path == "/api/seal" && r.Method == http.MethodPost:
-		if h.SealHeaderValue == nil {
-			writeError(w, http.StatusServiceUnavailable, "加密接口未配置")
-			return
-		}
-		decoder := json.NewDecoder(r.Body)
-		decoder.DisallowUnknownFields()
-		var request SealRequest
-		if err := decoder.Decode(&request); err != nil || decoder.Decode(new(any)) != io.EOF || request.Value == "" {
-			writeError(w, http.StatusBadRequest, "加密请求不完整")
-			return
-		}
-		plaintext := []byte(request.Value)
-		defer clear(plaintext)
-		sealed, err := h.SealHeaderValue(r.Context(), plaintext)
-		if err != nil {
-			if h.OnError != nil {
-				h.OnError(errors.New("请求头密文生成失败"))
+		if h.Apply != nil {
+			if err := h.Apply(); err != nil {
+				if previous != nil {
+					_ = os.WriteFile(h.Config, previous, 0o600)
+				}
+				writeError(w, http.StatusConflict, "配置未能生效，已还原："+err.Error())
+				return
 			}
-			writeError(w, http.StatusInternalServerError, "加密失败")
-			return
 		}
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		w.Header().Set("Cache-Control", "no-store")
-		_ = json.NewEncoder(w).Encode(map[string]string{"secret": sealed})
+		w.WriteHeader(http.StatusNoContent)
 	default:
 		writeError(w, http.StatusNotFound, "页面不存在")
 	}
@@ -159,30 +143,35 @@ var page = template.Must(template.New("client").Parse(`<!doctype html>
 :root{font-family:Inter,"Noto Sans SC",system-ui,sans-serif;color:#172033;background:#f4f6fa;--muted:#66738a;--soft:#8a96aa;--line:#e3e8f0;--primary:#515bd4;--primary-soft:#eef0ff;--surface:#fff;--green:#12805c;--green-soft:#e9f7f1;--amber:#85500e;--amber-soft:#fff5e7;--border:#e3e8f0;--text-primary:#172033;--text-secondary:#48546a;--text-muted:#66738a;--bg-inset:#f4f6fa;--accent:#515bd4;--font-mono:ui-monospace,Consolas,monospace}*{box-sizing:border-box}
 body{margin:0;padding:26px 24px 96px}.shell{max-width:1160px;margin:auto}.brandbar{display:flex;align-items:center;justify-content:space-between;margin-bottom:30px}.brand{display:flex;align-items:center;gap:11px}.brand-icon{display:grid;place-items:center;width:38px;height:38px;border-radius:12px;background:#5146ce;color:#fff;font-weight:750}.brand-name{font-size:15px;font-weight:730}.brand-label{font-size:12px;color:var(--muted);margin-top:2px}.page-head{display:flex;justify-content:space-between;align-items:flex-end;gap:20px;margin-bottom:20px}.eyebrow{margin:0 0 7px;color:var(--primary);font-size:12px;font-weight:650;letter-spacing:.06em}h1{font-size:27px;line-height:1.25;letter-spacing:-.03em;margin:0 0 7px}.sub{color:var(--muted);margin:0;font-size:14px}.status-pill{display:inline-flex;align-items:center;gap:8px;padding:7px 11px;border:1px solid #d9ebe2;border-radius:999px;background:#f5fbf8;color:var(--green);font-size:12px;white-space:nowrap}.status-dot{width:8px;height:8px;border-radius:50%;background:#98a2b3}.status-pill.online .status-dot{background:#18a873}.status-pill.offline{border-color:#f0d3d3;background:#fff8f8;color:#b42318}.status-pill.offline .status-dot{background:#d14343}
 .workspace{display:grid;grid-template-columns:minmax(0,1fr) 280px;gap:18px;align-items:start}.main-column{min-width:0}.panel{padding:20px;border:1px solid var(--line);border-radius:15px;background:var(--surface);box-shadow:0 8px 28px #17203308;margin-bottom:15px}.section-head{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;margin-bottom:16px}.section-head h2,.routes-head h2,.summary h2{font-size:16px;margin:0 0 5px;letter-spacing:-.02em}.section-head p{color:var(--muted);font-size:12px;line-height:1.5;margin:0}.restart-note{padding:6px 10px;border-radius:8px;background:#f7f8fc;color:var(--muted);font-size:11px;white-space:nowrap}.mode-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.mode-card{display:flex;align-items:flex-start;gap:10px;padding:13px;border:1px solid var(--line);border-radius:11px;cursor:pointer}.mode-card.selected{border-color:#a7afff;background:var(--primary-soft)}.mode-card input{width:16px;height:16px;flex:none;margin:2px 0 0;accent-color:var(--primary)}.mode-card strong{display:block;font-size:13px}.mode-card small{display:block;margin-top:4px;color:var(--muted);font-size:11px;line-height:1.45}.setting-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:14px}.field{display:flex;flex-direction:column;gap:6px;min-width:0}.field>span,.field>label{font-size:12px;font-weight:620;color:#48546a}.field input,.field select{height:39px;width:100%;padding:0 10px;border:1px solid #d8deea;border-radius:8px;font:inherit;font-size:12px;background:#fff;color:#172033}.field input:focus,.field select:focus{outline:3px solid #dfe2ff;border-color:#929cf2}.field input::placeholder{color:#98a2b3}.field input[type=checkbox]{height:16px;width:16px;padding:0;accent-color:var(--primary)}.alias-toggle{display:flex!important;flex-direction:row!important;align-items:center;gap:7px!important;font-size:11px!important;color:#48546a}.mono{font-family:ui-monospace,SFMono-Regular,Consolas,monospace}.help{font-size:11px;color:var(--soft);line-height:1.45}.notice{display:flex;gap:10px;padding:11px 12px;border:1px solid #f2dfbd;background:var(--amber-soft);border-radius:10px;color:var(--amber);font-size:11px;line-height:1.5;margin-bottom:15px}.notice-icon{display:grid;place-items:center;width:18px;height:18px;border-radius:50%;flex:none;background:#f0d8ae;color:#895613;font-weight:750}.notice strong{font-size:11px}
-button{border:0;border-radius:8px;padding:9px 12px;background:var(--primary);color:white;cursor:pointer;font:inherit;font-size:12px;font-weight:650}button.secondary,.tiny{background:#fff;border:1px solid var(--line);color:#465268}button:disabled{opacity:.46;cursor:default}button:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid #c7ccff;outline-offset:2px}.routes-head{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:12px}.routes-head h2{margin:0}.route-count{color:var(--muted);font-size:11px;font-weight:400;margin-left:7px}.add-rule{background:#fff;border:1px solid #cbd1f9;color:#414bbb}.rule-card{border:1px solid var(--line);border-radius:11px;margin:10px 0;overflow:hidden}.rule-head{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 12px;background:#fafbfe;border-bottom:1px solid var(--line)}.rule-title{display:flex;align-items:center;gap:8px;min-width:0;font-size:12px;font-weight:680}.rule-title-text{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.rule-number{font-size:10px;color:var(--muted);font-variant-numeric:tabular-nums}.rule-badge{border-radius:999px;padding:4px 7px;font-size:10px;font-weight:650;color:var(--green);background:var(--green-soft)}.rule-badge.off{background:#f1f3f6;color:#687386}.rule-actions{display:flex;align-items:center;gap:5px;flex:none}.tiny{padding:4px 7px;font-size:11px}.tiny.delete{color:#9f3541}.rule-body{padding:13px}.rule-fields{display:grid;grid-template-columns:1fr 1fr;gap:11px 12px}.alias-toggle{display:flex;align-items:center;gap:7px;font-size:11px;color:#48546a}.alias-toggle input{width:16px;height:16px;flex:none;margin:0;accent-color:var(--primary)}.destination{border-top:1px solid #edf0f5;margin-top:12px;padding-top:11px}.destination-title{font-size:12px;font-weight:650;margin-bottom:9px}.destination-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}.compression-row{display:grid;grid-template-columns:minmax(210px,1fr) 1fr;align-items:end;gap:12px;margin-top:11px;padding:10px;background:#f8f9fc;border:1px solid #edf0f5;border-radius:9px}.compression-note{font-size:10px;line-height:1.45;color:var(--muted);padding-bottom:2px}.editor-note{margin:11px 0 0;font-size:11px;color:var(--muted);line-height:1.5}.error{color:#b42318}.summary{position:sticky;top:16px;padding:17px}.summary h2{font-size:14px;margin-bottom:10px}.summary-row{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:9px 0;border-top:1px solid #edf0f5;font-size:11px}.summary-row span{color:var(--muted)}.summary-row strong{font-size:12px;text-align:right}.summary-note{margin-top:10px;padding:10px;border-radius:8px;background:#f6f7fb;color:var(--muted);font-size:10px;line-height:1.5}.summary-actions{display:flex;flex-direction:column;gap:5px;margin-top:12px}.message{font-size:10px;color:var(--muted);line-height:1.4}#retry-help{display:block;color:var(--soft)}.savebar{position:fixed;z-index:5;left:0;right:0;bottom:0;display:flex;align-items:center;justify-content:space-between;gap:14px;padding:10px max(20px,calc((100vw - 1160px)/2 + 20px));border-top:1px solid var(--line);background:#ffffffed;backdrop-filter:blur(10px)}.save-status{font-size:11px;color:var(--muted)}.save-status strong{color:#a45b0a;font-weight:650}.save-actions{display:flex;gap:7px}.save-error{font-size:11px;color:#b42318;margin-right:auto}[hidden]{display:none!important}
-.seal-row{display:flex;gap:8px;align-items:flex-end}.seal-row+.seal-row{margin-top:12px}.seal-row .field{flex:1}.seal-row button{height:39px;white-space:nowrap}.seal-row textarea{width:100%;min-height:64px;resize:vertical;padding:9px 10px;border:1px solid #d8deea;border-radius:8px;background:#f8f9fc;color:#172033;font:12px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace;overflow-wrap:anywhere}.seal-row textarea:focus-visible{outline:3px solid #c7ccff;outline-offset:2px}
+button{border:0;border-radius:8px;padding:9px 12px;background:var(--primary);color:white;cursor:pointer;font:inherit;font-size:12px;font-weight:650}button.secondary,.tiny{background:#fff;border:1px solid var(--line);color:#465268}button:disabled{opacity:.46;cursor:default}button:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid #c7ccff;outline-offset:2px}.routes-head{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:12px}.routes-head h2{margin:0}.route-count{color:var(--muted);font-size:11px;font-weight:400;margin-left:7px}.add-rule{background:#fff;border:1px solid #cbd1f9;color:#414bbb}.rule-card{border:1px solid var(--line);border-radius:11px;margin:10px 0;overflow:hidden}.rule-head{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 12px;background:#fafbfe;border-bottom:1px solid var(--line)}.rule-title{display:flex;align-items:center;gap:8px;min-width:0;font-size:12px;font-weight:680}.rule-title-text{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.rule-number{font-size:10px;color:var(--muted);font-variant-numeric:tabular-nums}.rule-badge{border-radius:999px;padding:4px 7px;font-size:10px;font-weight:650;color:var(--green);background:var(--green-soft)}.rule-badge.off{background:#f1f3f6;color:#687386}.rule-actions{display:flex;align-items:center;gap:5px;flex:none}.tiny{padding:4px 7px;font-size:11px}.tiny.delete{color:#9f3541}.rule-body{padding:13px}.required-mark{font-weight:500;color:#b42318;font-size:10px}.header-row{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto;gap:8px;margin-bottom:8px;align-items:center}.header-row input{height:36px;width:100%;padding:0 10px;border:1px solid #d8deea;border-radius:8px;font-size:12px;background:#fff;color:#172033}.header-row input:focus{outline:3px solid #dfe2ff;border-color:#929cf2}.rule-fields{display:grid;grid-template-columns:1fr 1fr;gap:11px 12px}.alias-toggle{display:flex;align-items:center;gap:7px;font-size:11px;color:#48546a}.alias-toggle input{width:16px;height:16px;flex:none;margin:0;accent-color:var(--primary)}.destination{border-top:1px solid #edf0f5;margin-top:12px;padding-top:11px}.destination-title{font-size:12px;font-weight:650;margin-bottom:9px}.destination-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}.compression-row{display:grid;grid-template-columns:minmax(210px,1fr) 1fr;align-items:end;gap:12px;margin-top:11px;padding:10px;background:#f8f9fc;border:1px solid #edf0f5;border-radius:9px}.compression-note{font-size:10px;line-height:1.45;color:var(--muted);padding-bottom:2px}.editor-note{margin:11px 0 0;font-size:11px;color:var(--muted);line-height:1.5}.error{color:#b42318}.summary{position:sticky;top:16px;padding:17px}.summary h2{font-size:14px;margin-bottom:10px}.summary-row{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:9px 0;border-top:1px solid #edf0f5;font-size:11px}.summary-row span{color:var(--muted)}.summary-row strong{font-size:12px;text-align:right}.summary-note{margin-top:10px;padding:10px;border-radius:8px;background:#f6f7fb;color:var(--muted);font-size:10px;line-height:1.5}.summary-actions{display:flex;flex-direction:column;gap:5px;margin-top:12px}.message{font-size:10px;color:var(--muted);line-height:1.4}#retry-help{display:block;color:var(--soft)}.savebar{position:fixed;z-index:5;left:0;right:0;bottom:0;display:flex;align-items:center;justify-content:space-between;gap:14px;padding:10px max(20px,calc((100vw - 1160px)/2 + 20px));border-top:1px solid var(--line);background:#ffffffed;backdrop-filter:blur(10px)}.save-status{font-size:11px;color:var(--muted)}.save-status strong{color:#a45b0a;font-weight:650}.save-actions{display:flex;gap:7px}.save-error{font-size:11px;color:#b42318;margin-right:auto}[hidden]{display:none!important}
+
 @media(max-width:900px){.workspace{grid-template-columns:1fr}.summary{position:static;order:2}.summary-grid{display:grid;grid-template-columns:1fr 1fr;gap:0 14px}.summary h2,.summary-note,.summary-actions{grid-column:1/-1}}
+.field-wide{grid-column:1/-1}.icon-edit{margin-left:-2px;padding:2px 5px;border:1px solid transparent;border-radius:6px;background:transparent;color:#8a93a6;font-size:12px;line-height:1;cursor:pointer}.icon-edit:hover{background:#eef0f9;border-color:#d5d9f5;color:#414bbb}.rule-title-input{height:26px;min-width:150px;max-width:320px;padding:0 6px;border:1px solid #929cf2;border-radius:6px;font:inherit;font-size:12px;background:#fff;color:#172033}
 @media(max-width:620px){body{padding:18px 13px 84px}.brandbar{margin-bottom:22px}.page-head{align-items:flex-start}.workspace{gap:10px}.panel{padding:15px;margin-bottom:11px}.section-head{flex-direction:column}.restart-note{white-space:normal}.mode-grid,.setting-grid,.rule-fields,.destination-grid{grid-template-columns:1fr}.compression-row{grid-template-columns:1fr}.rule-actions{gap:3px}.tiny{padding:4px 6px}.savebar{padding:9px 12px}.save-status{max-width:43%}.save-actions{gap:5px}.save-actions button{padding:8px 9px}}
+.route-layout{display:grid;grid-template-columns:minmax(190px,240px) minmax(0,1fr);gap:16px;align-items:start}#rules-tree{border:1px solid var(--line);border-radius:11px;padding:8px;min-width:0}#rules-list{min-width:0}#rules-list .rule-card{margin:0}.tree-prefix{padding:10px 8px 5px;font-size:12px;font-weight:650;overflow-wrap:anywhere}.tree-node{width:100%;display:flex;align-items:center;gap:8px;text-align:left;background:transparent;color:#465268;padding:10px 8px 10px 18px;font-weight:500}.tree-node:hover{background:#f3f4fa}.tree-node.selected{background:var(--primary-soft);color:#414bbb}.tree-index{font-size:10px;color:var(--muted)}.tree-label{min-width:0;overflow-wrap:anywhere}.tree-off{margin-left:auto;font-size:10px;color:var(--muted)}.tree-empty{margin:8px}@media(max-width:620px){.route-layout{grid-template-columns:1fr}}
 </style></head><body><div class="shell">
 <div class="brandbar"><div class="brand"><div class="brand-icon" aria-hidden="true">SI</div><div><div class="brand-name">SSEInspector</div><div class="brand-label">客户端代理</div></div></div><span class="status-pill" id="connection-state"><span class="status-dot"></span><span id="connection-label">正在连接</span></span></div>
-<header class="page-head"><div><div class="eyebrow">代理配置</div><h1>请求转发</h1><p class="sub">维护上游服务，并按模型名称或路径前缀指定转发目标。</p></div></header>
+<header class="page-head"><div><div class="eyebrow">代理配置</div><h1>请求转发</h1><p class="sub">维护上游服务，并按路径前缀、模型名称或路径指定转发目标。</p></div></header>
 <div class="workspace"><form id="config" class="main-column" novalidate>
-<section class="panel" aria-labelledby="mode-heading"><div class="section-head"><div><h2 id="mode-heading">代理地址</h2></div><span class="restart-note">保存后重启客户端生效</span></div>
+<section class="panel" aria-labelledby="mode-heading"><div class="section-head"><div><h2 id="mode-heading">代理地址</h2></div><span class="restart-note">保存后立即生效</span></div>
 <div class="setting-grid"><label class="field"><span>本机代理地址</span><input name="listen" required class="mono" placeholder="127.0.0.1:28474"></label></div></section>
+<section class="panel" aria-labelledby="access-heading"><div class="routes-head"><div><h2 id="access-heading">访问密钥</h2></div><button class="add-rule" type="button" id="add-access">＋ 添加密钥</button></div><div id="access-list"></div><p class="editor-note">调用方连接本机代理时需要携带其中一把密钥（Authorization: Bearer）。留空表示不校验。</p></section>
 <section class="panel" aria-labelledby="upstreams-heading"><div class="routes-head"><h2 id="upstreams-heading">上游服务</h2><button class="add-rule" type="button" id="add-upstream">＋ 添加上游</button></div><div id="upstreams-list"></div></section>
-<section class="panel" aria-labelledby="routes-heading"><div class="routes-head"><div><h2 id="routes-heading">转发规则 <span class="route-count" id="rule-count">0 条规则</span></h2></div><button class="add-rule" type="button" id="add-rule">＋ 添加规则</button></div><div id="rules-list"></div><p class="editor-note">规则按顺序匹配，使用第一条命中的规则。模型名称与路径前缀至少填一项，两者都填时须同时满足；未命中任何规则的请求返回 404。</p><p class="error help" id="route-error" role="alert"></p></section>
-<section class="panel" aria-labelledby="seal-heading"><div class="section-head"><div><h2 id="seal-heading">加密凭据</h2><p>将生成的密文填入调用工具，客户端会自动识别并解密请求头。</p></div></div><div class="seal-row"><label class="field"><span>凭据原文</span><input id="seal-value" type="password" autocomplete="new-password" placeholder="输入 API Key，不含 Bearer"></label><button type="button" class="secondary" id="seal-button">生成密文</button></div><div class="seal-row"><label class="field"><span>带标识的密文</span><textarea id="seal-output" rows="3" placeholder="生成后显示在这里" readonly></textarea></label><button type="button" class="secondary" id="seal-copy" disabled>复制密文</button></div><span class="error help" id="seal-error" role="alert"></span></section>
+<section class="panel" aria-labelledby="routes-heading"><div class="routes-head"><div><h2 id="routes-heading">转发规则 <span class="route-count" id="rule-count">0 条规则</span></h2></div><button class="add-rule" type="button" id="add-rule">＋ 新建前缀</button></div><div class="route-layout"><nav id="rules-tree" aria-label="转发规则"></nav><div id="rules-list"></div></div><p class="editor-note">按前缀分组，前缀内先匹配具体节点，「/* 默认路由」最后兜底；未命中时返回 404。</p><p class="error help" id="route-error" role="alert"></p></section>
 </form>
 <aside class="panel summary" aria-labelledby="summary-heading"><h2 id="summary-heading">运行概况</h2><div class="summary-grid"><div class="summary-row"><span>待同步请求</span><strong id="requests">—</strong></div><div class="summary-row"><span>待同步事件</span><strong id="events">—</strong></div><div class="summary-row"><span>待同步数据</span><strong id="bytes">—</strong></div></div><div class="summary-note">记录同步在后台进行。请求转发不依赖同步队列是否为空。</div><div class="summary-actions"><span class="message" id="message" role="status" aria-live="polite">状态每 5 秒自动刷新</span><small class="help" id="retry-help" hidden>当前没有可重试的同步事件；待同步事件生成后即可重试。</small><button class="secondary" id="retry" type="button" disabled>立即重试同步</button></div></aside></div></div>
-<footer class="savebar"><div class="save-status"><strong id="unsaved" hidden>有未保存的更改</strong><span id="save-hint">保存后重启客户端生效</span></div><span class="save-error help" id="config-error" role="alert"></span><div class="save-actions"><button class="secondary" id="reset" type="button" disabled>还原</button><button type="submit" id="save" form="config" disabled>保存配置</button></div></footer>
+<footer class="savebar"><div class="save-status"><strong id="unsaved" hidden>有未保存的更改</strong><span id="save-hint">保存后立即生效</span></div><span class="save-error help" id="config-error" role="alert"></span><div class="save-actions"><button class="secondary" id="reset" type="button" disabled>还原</button><button type="submit" id="save" form="config" disabled>保存配置</button></div></footer>
 <script>
 const $=id=>document.getElementById(id);
 const fmt=n=>new Intl.NumberFormat('zh-CN').format(n);
 const form=document.getElementById('config');
 const err=$('config-error');
 const rulesList=$('rules-list');
+let selectedRuleId='';
+let selectedPrefix=null;
 let rules=[];
 let upstreams=[];
+let accessKeys=[];
 let savedDraft='';
 let isDirty=false;
 
@@ -195,7 +184,7 @@ function draftSnapshot(){
 }
 
 function configPayload(){
-  return {version:3,listen:form.elements.listen.value,upstreams,rules};
+  return {version:3,listen:form.elements.listen.value,upstreams,rules,access_keys:accessKeys};
 }
 
 function updateSaveState(){
@@ -212,40 +201,102 @@ function ensureStableIds(rule){
   if(rule.upstream_id&&rule.target)rule.target='';
 }
 let compressionUnmount=[];
+// headerRows 生成一个上游的请求头编辑行；值只显示是否已保存，不回显明文。
+function headerRows(upstream,index){
+  const rows=(upstream.headers||[]).map((header,headerIndex)=>{
+    const placeholder=header.has_value?'已保存，留空保持不变':'值';
+    return '<div class="header-row" data-header-index="'+headerIndex+'">'+
+      '<input data-header-field="name" class="mono" value="'+escapeHtml(header.name||'')+'" placeholder="请求头名称" aria-label="请求头名称">'+
+      '<input data-header-field="value" class="mono" type="password" autocomplete="new-password" value="" placeholder="'+placeholder+'" aria-label="请求头值">'+
+      '<button type="button" class="tiny delete" data-remove-header>删除</button></div>';
+  }).join('');
+  return '<div data-headers-index="'+index+'">'+rows+'</div><button type="button" class="tiny" data-add-header>＋ 添加请求头</button>';
+}
+// renderAccessKeys 渲染访问密钥卡片；已保存的令牌只显示“已设置”，不回显。
+function renderAccessKeys(){
+  $('access-list').innerHTML=accessKeys.map((key,index)=>
+    '<article class="rule-card" data-access-index="'+index+'"><header class="rule-head"><div class="rule-title"><span class="rule-number">'+String(index+1).padStart(2,'0')+'</span><span class="rule-title-text">'+escapeHtml(key.name||'未命名密钥')+'</span>'+(key.has_token?'<span class="rule-badge">已设置</span>':'')+'</div><div class="rule-actions"><button type="button" class="tiny delete" data-remove-access>删除</button></div></header><div class="rule-body"><div class="rule-fields">'+
+    '<label class="field"><span>名称</span><input data-access-field="name" value="'+escapeHtml(key.name||'')+'" placeholder="例如 Codex"></label>'+
+    '<label class="field"><span>令牌</span><input data-access-field="token" type="password" autocomplete="new-password" value="" placeholder="'+(key.has_token?'已保存，留空保持不变':'填写调用方使用的密钥')+'"></label>'+
+    '</div></div></article>').join('');
+}
+
 function renderUpstreams(){
   compressionUnmount.forEach(unmount=>unmount());
   compressionUnmount=[];
   const cards=upstreams.map((upstream,index)=>{
+    const tokenPlaceholder=upstream.has_auth_token?'已保存，留空保持不变':'可选，仅保存密文';
     return '<article class="rule-card" data-upstream-index="'+index+'"><header class="rule-head"><div class="rule-title"><span class="rule-number">'+String(index+1).padStart(2,'0')+'</span><span class="rule-title-text">'+escapeHtml(upstream.name||'未命名上游')+'</span></div><div class="rule-actions"><button type="button" class="tiny delete" data-remove-upstream>删除</button></div></header><div class="rule-body"><div class="rule-fields">'+
       '<label class="field"><span>别名</span><input data-upstream-field="name" value="'+escapeHtml(upstream.name||'')+'" placeholder="例如 模型服务"></label>'+
       '<label class="field"><span>地址</span><input data-upstream-field="url" class="mono" value="'+escapeHtml(upstream.url||'')+'" placeholder="https://example.com"></label>'+
-      '</div><details><summary>压缩设置</summary><div data-compression-index="'+index+'"></div></details></div></article>';
+      '</div><details><summary>认证 <span data-auth-summary>'+escapeHtml(upstream.has_auth_token?'已设置':'未设置')+'</span></summary><div class="rule-fields">'+
+      '<label class="field"><span>方案</span><input data-upstream-field="auth_scheme" class="mono" value="'+escapeHtml(upstream.auth_scheme||'')+'" placeholder="Bearer"></label>'+
+      '<label class="field"><span>令牌</span><input data-upstream-field="auth_token" type="password" autocomplete="new-password" value="" placeholder="'+tokenPlaceholder+'"></label>'+
+      '</div></details><details><summary>请求头 <span>'+(upstream.headers||[]).length+' 项</span></summary>'+headerRows(upstream,index)+'</details>'+
+      '<details><summary>压缩设置 <span data-compression-summary>'+escapeHtml(compressionSummary(upstream))+'</span></summary><div data-compression-index="'+index+'"></div></details></div></article>';
   }).join('');
   $('upstreams-list').innerHTML=cards;
   upstreams.forEach((upstream,index)=>{
     const element=$('upstreams-list').querySelector('[data-compression-index="'+index+'"]');
+    if(!element)return;
     compressionUnmount.push(window.mountSSEICompression(element,{request:!upstream.request_compression||upstream.request_compression==='identity'?null:upstream.request_compression,response:upstream.response_compression||[],returnCompressed:!!upstream.return_compressed,websocket:!!upstream.websocket_compression},value=>{
-      upstream.request_compression=value.request||'identity';upstream.response_compression=value.response;upstream.return_compressed=value.returnCompressed;upstream.websocket_compression=!!value.websocket;updateSaveState();
+      upstream.request_compression=value.request||'identity';upstream.response_compression=value.response;upstream.return_compressed=value.returnCompressed;upstream.websocket_compression=!!value.websocket;
+      const summary=element.closest('details')?.querySelector('[data-compression-summary]');
+      if(summary)summary.textContent=compressionSummary(upstream);
+      updateSaveState();
     }));
   });
 }
-// ruleSummary 生成规则卡片的标题摘要，让列表在不展开的情况下也能看出每条规则匹配什么。
+// compressionSummary 与服务端规则卡片一致：展示请求压缩方式与响应协商算法。
+// upstreamUrl 返回规则所选上游的地址，让卡片直接显示请求最终会去哪里。
+function upstreamUrl(id){
+  const upstream=upstreams.find(item=>item.id===id);
+  return upstream?(upstream.url||'未填写地址'):'未选择上游';
+}
+function compressionSummary(upstream){
+  const request=upstream.request_compression&&upstream.request_compression!=='identity'?upstream.request_compression:'请求透传';
+  const response=upstream.response_compression&&upstream.response_compression.length?upstream.response_compression.join(' / '):'不主动协商';
+  return request+' · 响应 '+response;
+}
+// ruleSummary 生成规则卡片的标题摘要，让列表在不展开的情况下也能看出这条规则匹配什么。
 function ruleSummary(rule){
-  const parts=[];
-  if(rule.prefix)parts.push(rule.prefix);
-  if(rule.model_pattern)parts.push(rule.model_pattern);
-  return parts.length?parts.join(' · '):'未填写匹配条件';
+  const conditions=[];
+  if(rule.prefix)conditions.push(rule.prefix);
+  if(rule.path_pattern)conditions.push('路径 '+rule.path_pattern);
+  else if(rule.model_pattern)conditions.push(rule.model_pattern);
+  const base=conditions.length?conditions.join(' · '):'未填写匹配条件';
+  return rule.target_alias?rule.target_alias+' · '+base:base;
+}
+// 树按前缀分组展示；存储顺序保持不变，默认路由在解析时始终最后。
+function renderRuleTree(){
+  const prefixes=[...new Set(rules.map(rule=>rule.prefix))];
+  $('rules-tree').innerHTML=prefixes.map(prefix=>{
+    const items=rules.map((rule,index)=>({rule,index})).filter(item=>item.rule.prefix===prefix);
+    return '<div class="tree-prefix"><button type="button" class="tiny" data-select-prefix="'+escapeHtml(prefix)+'">'+escapeHtml(prefix||'未填写前缀')+'</button></div>'+items.map(({rule,index})=>{
+      const label=rule.target_alias||(rule.path_pattern?(rule.path_pattern==='/*'?'/* 默认路由':'路径 '+rule.path_pattern):rule.model_pattern||'全部模型');
+      return '<button type="button" class="tree-node '+(rule.id===selectedRuleId?'selected':'')+'" data-select-rule="'+index+'"><span class="tree-index">'+String(index+1).padStart(2,'0')+'</span><span class="tree-label">'+escapeHtml(label)+'</span>'+(rule.enabled?'':'<span class="tree-off">已停用</span>')+'</button>';
+    }).join('')+'<button type="button" class="tiny" data-add-model="'+escapeHtml(prefix)+'">＋ 模型</button> <button type="button" class="tiny" data-add-path="'+escapeHtml(prefix)+'">＋ 路径</button>';
+  }).join('')||'<p class="help tree-empty">暂无前缀</p>';
 }
 function renderRules(){
+  if(!rules.some(rule=>rule.id===selectedRuleId))selectedRuleId=rules[0]?.id||'';
+  renderRuleTree();
+  if(selectedPrefix!==null){
+    rulesList.innerHTML='<article class="rule-card"><header class="rule-head"><strong>前缀配置</strong></header><div class="rule-body"><label class="field"><span>路径前缀</span><input class="mono" data-prefix-value value="'+escapeHtml(selectedPrefix)+'"></label><button type="button" class="tiny" data-save-prefix>更新前缀</button></div></article>';
+    $('rule-count').textContent=rules.length+' 条规则';updateSaveState();return;
+  }
   rulesList.innerHTML=rules.map((rule,index)=>{
-    const enabled=rule.enabled?'已启用':'已停用';
-    return '<article class="rule-card" data-rule-index="'+index+'"><header class="rule-head"><div class="rule-title"><span class="rule-number">'+String(index+1).padStart(2,'0')+'</span><span class="rule-title-text">'+escapeHtml(ruleSummary(rule))+'</span><span class="rule-badge '+(rule.enabled?'':'off')+'" data-enabled-label>'+(rule.enabled?'已启用':'已停用')+'</span></div><div class="rule-actions"><label class="alias-toggle"><input data-field="enabled" type="checkbox" '+(rule.enabled?'checked':'')+'>启用</label><button type="button" class="tiny" data-action="move-up" aria-label="上移规则" '+(index===0?'disabled':'')+'>↑</button><button type="button" class="tiny" data-action="move-down" aria-label="下移规则" '+(index===rules.length-1?'disabled':'')+'>↓</button><button type="button" class="tiny delete" data-action="remove-rule">删除</button></div></header>'+
+    const kind=rule.path_pattern?'path':'model';
+    return '<article class="rule-card" data-rule-index="'+index+'" '+(rule.id===selectedRuleId?'':'hidden')+'><header class="rule-head"><div class="rule-title"><span class="rule-number">'+String(index+1).padStart(2,'0')+'</span><span class="rule-title-text">'+escapeHtml(ruleSummary(rule))+'</span><button type="button" class="icon-edit" data-action="rename-rule" title="重命名规则" aria-label="重命名规则">✎</button><span class="rule-badge '+(rule.enabled?'':'off')+'" data-enabled-label>'+(rule.enabled?'已启用':'已停用')+'</span></div><div class="rule-actions"><label class="alias-toggle"><input data-field="enabled" type="checkbox" '+(rule.enabled?'checked':'')+'>启用</label><button type="button" class="tiny" data-action="move-up" aria-label="上移规则" '+(index===0?'disabled':'')+'>↑</button><button type="button" class="tiny" data-action="move-down" aria-label="下移规则" '+(index===rules.length-1?'disabled':'')+'>↓</button><button type="button" class="tiny delete" data-action="remove-rule">删除</button></div></header>'+
       '<div class="rule-body"><div class="rule-fields">'+
-      '<label class="field"><span>请求中的模型名称</span><input data-field="model_pattern" class="mono" value="'+escapeHtml(rule.model_pattern||'')+'" placeholder="可选，例如 glm-5.4"></label>'+
-      '<label class="field"><span>路径前缀</span><input data-field="prefix" class="mono" value="'+escapeHtml(rule.prefix||'')+'" placeholder="可选，例如 /v1"></label>'+
-      '<div class="field"><label for="model-alias-'+index+'">实际请求的模型名称</label><input id="model-alias-'+index+'" data-field="model_rewrite" class="mono" value="'+escapeHtml(rule.model_rewrite||'')+'" placeholder="留空则不改写"><label class="alias-toggle"><input data-field="restore_response_model" type="checkbox" '+(rule.restore_response_model?'checked':'')+'>响应回填原模型名</label></div>'+
-      '<label class="field"><span>上游服务</span><select data-field="upstream_id"><option value="">请选择上游</option>'+upstreams.map(upstream=>'<option value="'+escapeHtml(upstream.id)+'" '+(rule.upstream_id===upstream.id?'selected':'')+'>'+escapeHtml(upstream.name||'未命名上游')+'</option>').join('')+'</select></label></div>'+
-      '</div></article>';
+      '<div class="field"><span>路径前缀</span><span class="mono">'+escapeHtml(rule.prefix||'')+'</span></div>'+
+      '<label class="field"><span>上游服务</span><select data-field="upstream_id"><option value="">请选择上游</option>'+upstreams.map(upstream=>'<option value="'+escapeHtml(upstream.id)+'" '+(rule.upstream_id===upstream.id?'selected':'')+'>'+escapeHtml(upstream.name||'未命名上游')+'</option>').join('')+'</select><span class="help mono" data-target-hint>'+escapeHtml(upstreamUrl(rule.upstream_id))+'</span></label>'+
+      '<label class="field"><span>匹配方式</span><select data-field="rule_kind"><option value="model"'+(kind==='model'?' selected':'')+'>按模型名称</option><option value="path"'+(kind==='path'?' selected':'')+'>按路径</option></select></label>'+
+      (kind==='path'
+        ?'<label class="field"><span>匹配路径 <span class="required-mark">必填</span></span><input data-field="path_pattern" required class="mono" value="'+escapeHtml(rule.path_pattern||'')+'" placeholder="/v1/models 或 /static/*"><span class="help">填写去除前缀后的路径。</span></label>'
+        :'<label class="field"><span>请求中的模型名称</span><input data-field="model_pattern" class="mono" value="'+escapeHtml(rule.model_pattern||'')+'" placeholder="可选，空则匹配该前缀下的全部模型"></label>')+
+      (kind==='path'?'':'<div class="field field-wide"><label for="model-alias-'+index+'">实际请求的模型名称</label><input id="model-alias-'+index+'" data-field="model_rewrite" class="mono" value="'+escapeHtml(rule.model_rewrite||'')+'" placeholder="留空则不改写"><label class="alias-toggle"><input data-field="restore_response_model" type="checkbox" '+(rule.restore_response_model?'checked':'')+'>响应回填原模型名</label></div>')+
+      '</div></div></article>';
   }).join('');
   $('rule-count').textContent=rules.length+' 条规则';
   updateSaveState();
@@ -255,15 +306,30 @@ function updateRuleField(event){
   const index=Number(event.target.closest('[data-rule-index]')?.dataset.ruleIndex);
   const field=event.target.dataset.field;
   if(!Number.isInteger(index)||!field||!rules[index])return;
+  if(field==='rule_kind'){
+    // 两类规则互斥：切换时清掉另一类条件，避免保存出无法解释的配置。
+    if(event.target.value==='path'){
+      rules[index].path_pattern=rules[index].path_pattern||'/*';
+      rules[index].model_pattern='';
+      rules[index].model_rewrite='';
+      rules[index].rewrite_model=false;
+      rules[index].restore_response_model=false;
+    }else{
+      rules[index].path_pattern='';
+    }
+    renderRules();updateSaveState();return;
+  }
   if(field==='upstream_id'){
     rules[index].upstream_id=event.target.value;
     rules[index].target='';
     rules[index].force_compression=false;
+    const hint=event.target.closest('[data-rule-index]').querySelector('[data-target-hint]');
+    if(hint)hint.textContent=upstreamUrl(rules[index].upstream_id);
     updateSaveState();return;
   }
   else rules[index][field]=event.target.type==='checkbox'?event.target.checked:event.target.value;
   if(field==='model_rewrite')rules[index].rewrite_model=Boolean(event.target.value);
-  if(field==='model_pattern'||field==='prefix'){
+  if(field==='model_pattern'||field==='path_pattern'||field==='prefix'){
     const title=event.target.closest('[data-rule-index]').querySelector('.rule-title-text');
     title.textContent=ruleSummary(rules[index]);
   }
@@ -272,6 +338,7 @@ function updateRuleField(event){
     badge.textContent=rules[index].enabled?'已启用':'已停用';
     badge.classList.toggle('off',!rules[index].enabled);
   }
+  renderRuleTree();
   updateSaveState();
 }
 
@@ -326,7 +393,9 @@ async function loadConfig(){
     form.elements.listen.value=value.listen||'';
     rules=Array.isArray(value.rules)?value.rules:[];
     upstreams=Array.isArray(value.upstreams)?value.upstreams:[];
+    accessKeys=Array.isArray(value.access_keys)?value.access_keys:[];
     rules.forEach(ensureStableIds);
+    renderAccessKeys();
     renderUpstreams();
     renderRules();
     savedDraft=draftSnapshot();
@@ -337,7 +406,38 @@ async function loadConfig(){
 form.elements.listen.addEventListener('input',updateSaveState);
 rulesList.addEventListener('input',event=>{if(event.target.dataset.field)updateRuleField(event)});
 rulesList.addEventListener('change',event=>{if(event.target.dataset.field)updateRuleField(event)});
+$('rules-tree').addEventListener('click',event=>{
+  const group=event.target.closest('[data-select-prefix]');
+  if(group){selectedPrefix=group.dataset.selectPrefix;selectedRuleId='';renderRules();return}
+  const edit=event.target.closest('[data-edit-prefix]');
+  if(edit){
+    const old=edit.dataset.editPrefix;
+    const next=window.prompt('修改路径前缀',old);
+    if(next===null||next===old)return;
+    if(rules.some(rule=>rule.prefix===next)){$('route-error').textContent='路径前缀已存在';return}
+    rules.filter(rule=>rule.prefix===old).forEach(rule=>{rule.prefix=next});
+    renderRules();return;
+  }
+  const add=event.target.closest('[data-add-model],[data-add-path]');
+  if(add){
+    const isPath=add.hasAttribute('data-add-path');
+    const prefix=isPath?add.dataset.addPath:add.dataset.addModel;
+    const rule={id:stableId(),enabled:true,prefix,model_pattern:'',path_pattern:isPath?'/':'',target:'',target_alias:'',model_rewrite:'',rewrite_model:false,force_compression:false};
+    const index=rules.findIndex(item=>item.prefix===prefix&&item.path_pattern==='/*');
+    rules.splice(index<0?rules.length:index,0,rule);selectedPrefix=null;selectedRuleId=rule.id;renderRules();return;
+  }
+  const button=event.target.closest('[data-select-rule]');
+  if(!button)return;
+  const rule=rules[Number(button.dataset.selectRule)];
+  if(rule){selectedPrefix=null;selectedRuleId=rule.id;renderRules()}
+});
 rulesList.addEventListener('click',async event=>{
+  if(event.target.closest('[data-save-prefix]')){
+    const next=rulesList.querySelector('[data-prefix-value]').value.trim();
+    if(!next||rules.some(rule=>rule.prefix===next&&rule.prefix!==selectedPrefix)){$('route-error').textContent='路径前缀为空或已存在';return}
+    rules.filter(rule=>rule.prefix===selectedPrefix).forEach(rule=>{rule.prefix=next});
+    selectedPrefix=next;$('route-error').textContent='';renderRules();return;
+  }
   const button=event.target.closest('[data-action]');
   if(!button)return;
   const card=button.closest('[data-rule-index]');
@@ -345,6 +445,34 @@ rulesList.addEventListener('click',async event=>{
   const rule=rules[ruleIndex];
   if(!rule)return;
   switch(button.dataset.action){
+    case 'rename-rule':{
+      const title=card.querySelector('.rule-title-text');
+      if(!title)break;
+      const input=document.createElement('input');
+      input.className='rule-title-input mono';
+      input.value=rule.target_alias||'';
+      input.placeholder='规则名称（可选）';
+      input.setAttribute('aria-label','规则名称');
+      title.replaceWith(input);
+      input.focus();input.select();
+      let done=false;
+      const commit=()=>{
+        if(done)return;done=true;
+        rule.target_alias=input.value.trim();
+        const span=document.createElement('span');
+        span.className='rule-title-text';
+        span.textContent=ruleSummary(rule);
+        input.replaceWith(span);
+        renderRuleTree();
+        updateSaveState();
+      };
+      input.addEventListener('keydown',event=>{
+        if(event.key==='Enter'){event.preventDefault();input.blur()}
+        if(event.key==='Escape'){event.preventDefault();input.value=rule.target_alias||'';input.blur()}
+      });
+      input.addEventListener('blur',commit);
+      break;
+    }
     case 'remove-rule':
       rules.splice(ruleIndex,1);renderRules();updateSaveState();
       break;
@@ -357,20 +485,59 @@ rulesList.addEventListener('click',async event=>{
   }
 });
 $('add-rule').addEventListener('click',()=>{
-  rules.push({id:stableId(),source_index:0,enabled:true,model_pattern:'',prefix:'',target:'',target_alias:'',model_rewrite:'',rewrite_model:false,force_compression:false});
+  const prefix='';
+  if(rules.some(rule=>rule.prefix===prefix)){$('route-error').textContent='请先填写新前缀';return}
+  rules.push({id:stableId(),source_index:0,enabled:true,prefix,path_pattern:'/*',model_pattern:'',target:'',target_alias:'',model_rewrite:'',rewrite_model:false,force_compression:false});
+  selectedPrefix=prefix;
+  selectedRuleId=rules[rules.length-1].id;
   renderRules();updateSaveState();
 });
+$('add-access').addEventListener('click',()=>{accessKeys.push({id:stableId(),name:'',token:'',has_token:false});renderAccessKeys();updateSaveState()});
 $('add-upstream').addEventListener('click',()=>{upstreams.push({id:stableId(),name:'',url:'',request_compression:'identity'});renderUpstreams();renderRules();updateSaveState()});
 // 上游名称变化时同步更新卡片标题和规则中的上游选项。
+$('access-list').addEventListener('input',event=>{
+  const index=Number(event.target.closest('[data-access-index]')?.dataset.accessIndex);
+  const field=event.target.dataset.accessField;
+  if(!accessKeys[index]||!field)return;
+  accessKeys[index][field]=event.target.value;
+  if(field==='token'&&event.target.value)accessKeys[index].has_token=true;
+  if(field==='name'){
+    const title=event.target.closest('[data-access-index]').querySelector('.rule-title-text');
+    title.textContent=event.target.value||'未命名密钥';
+  }
+  updateSaveState();
+});
+$('access-list').addEventListener('click',event=>{
+  if(!event.target.closest('[data-remove-access]'))return;
+  const index=Number(event.target.closest('[data-access-index]')?.dataset.accessIndex);
+  if(!accessKeys[index])return;
+  accessKeys.splice(index,1);renderAccessKeys();updateSaveState();
+});
 $('upstreams-list').addEventListener('input',event=>{
-  const index=Number(event.target.closest('[data-upstream-index]')?.dataset.upstreamIndex);
+  const card=event.target.closest('[data-upstream-index]');
+  const index=Number(card?.dataset.upstreamIndex);
+  if(!Number.isInteger(index)||!upstreams[index])return;
+  const headerField=event.target.dataset.headerField;
+  if(headerField){
+    const headerIndex=Number(event.target.closest('[data-header-index]')?.dataset.headerIndex);
+    const header=upstreams[index].headers?.[headerIndex];
+    if(!header)return;
+    header[headerField]=event.target.value;
+    if(headerField==='value'&&event.target.value)header.has_value=true;
+    updateSaveState();return;
+  }
   const field=event.target.dataset.upstreamField;
-  if(!field||!upstreams[index])return;
+  if(!field)return;
   upstreams[index][field]=event.target.value;
   if(field==='name'){
-    const title=event.target.closest('[data-upstream-index]').querySelector('.rule-title-text');
+    const title=card.querySelector('.rule-title-text');
     title.textContent=event.target.value||'未命名上游';
     renderRules();
+  }
+  if(field==='auth_token'&&event.target.value){
+    upstreams[index].has_auth_token=true;
+    const summary=card.querySelector('[data-auth-summary]');
+    if(summary)summary.textContent='已设置';
   }
   updateSaveState();
 });
@@ -382,10 +549,26 @@ $('upstreams-list').addEventListener('change',event=>{
   updateSaveState();
 });
 $('upstreams-list').addEventListener('click',event=>{
+  const card=event.target.closest('[data-upstream-index]');
+  const upstreamIndex=Number(card?.dataset.upstreamIndex);
+  if(event.target.closest('[data-add-header]')){
+    const upstream=upstreams[upstreamIndex];
+    if(!upstream)return;
+    upstream.headers=upstream.headers||[];
+    upstream.headers.push({name:'',value:'',has_value:false});
+    renderUpstreams();updateSaveState();return;
+  }
+  if(event.target.closest('[data-remove-header]')){
+    const upstream=upstreams[upstreamIndex];
+    const headerIndex=Number(event.target.closest('[data-header-index]')?.dataset.headerIndex);
+    if(!upstream||!upstream.headers?.[headerIndex])return;
+    upstream.headers.splice(headerIndex,1);
+    renderUpstreams();updateSaveState();return;
+  }
   const button=event.target.closest('[data-remove-upstream]');if(!button)return;
   const index=Number(button.closest('[data-upstream-index]').dataset.upstreamIndex);
   if(!upstreams[index])return;
-  if(rules.some(rule=>rule.upstream_id===upstreams[index].id)){$('route-error').textContent='该上游仍被模型规则使用，请先修改规则。';return}
+  if(rules.some(rule=>rule.upstream_id===upstreams[index].id)){$('route-error').textContent='该上游仍被分流规则使用，请先修改规则。';return}
   upstreams.splice(index,1);renderUpstreams();renderRules();updateSaveState();
 });
 
@@ -395,35 +578,26 @@ $('reset').addEventListener('click',async()=>{
   await loadConfig();
 });
 
-$('seal-button').addEventListener('click',async()=>{
-  const value=$('seal-value').value;
-  $('seal-error').textContent='';
-  $('seal-output').value='';
-  $('seal-copy').disabled=true;
-  if(!value){
-    $('seal-error').textContent='请填写明文值。';return;
-  }
-  $('seal-button').disabled=true;
-  try{
-    const response=await fetch('./api/seal',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({value})});
-    const result=await response.json();
-    if(!response.ok)throw new Error(result.error||'加密失败');
-    $('seal-output').value=result.secret;
-    $('seal-copy').disabled=false;
-  }catch(error){$('seal-error').textContent=error.message||'加密失败'}
-  finally{$('seal-value').value='';$('seal-button').disabled=false}
-});
-$('seal-copy').addEventListener('click',async()=>{
-  try{await navigator.clipboard.writeText($('seal-output').value);$('seal-error').textContent='已复制密文。'}
-  catch{$('seal-error').textContent='复制失败，请手动选择密文。'}
-});
-
 window.addEventListener('beforeunload',event=>{if(isDirty){event.preventDefault();event.returnValue=''}});
 form.onsubmit=async event=>{
   event.preventDefault();
   err.textContent='';
   const button=$('save');
   button.disabled=true;
+  // 路径前缀是必填项，先在页面拦下空值，避免提交后才收到服务端校验错误。
+  const missing=rules.findIndex(rule=>rule.enabled&&!String(rule.prefix||'').trim());
+  if(missing>=0){
+    err.textContent='第 '+(missing+1)+' 条规则的路径前缀必填：覆盖全部路径请填写 /';
+    updateSaveState();
+    return;
+  }
+  // 路径规则必须有以 / 开头的匹配路径；服务端同样会校验，这里先给出定位到具体规则的提示。
+  const badPath=rules.findIndex(rule=>rule.enabled&&rule.path_pattern&&!String(rule.path_pattern).startsWith('/'));
+  if(badPath>=0){
+    err.textContent='第 '+(badPath+1)+' 条路径规则的匹配路径须以 / 开头';
+    updateSaveState();
+    return;
+  }
   try{
     const body=configPayload();
     const response=await fetch('./api/config',{method:'PUT',headers:{'content-type':'application/json'},body:JSON.stringify(body)});
@@ -433,6 +607,8 @@ form.onsubmit=async event=>{
     updateSaveState();
     $('message').textContent='配置已保存。';
     $('message').className='message';
+    // 保存成功后重新读取，清空页面上的令牌与请求头明文，只保留“已设置”标记。
+    await loadConfig();
   }catch(error){err.textContent=error.message||'无法保存配置'}
   finally{updateSaveState()}
 };

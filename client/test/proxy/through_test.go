@@ -111,7 +111,7 @@ func TestThroughCompressesRoutedUpstream(t *testing.T) {
 			transport := http.DefaultTransport.(*http.Transport).Clone()
 			transport.DisableCompression = true
 			defer transport.CloseIdleConnections()
-			handler := proxy.Through{Direct: &proxy.Direct{Transport: transport, Recorder: capture.New(nil), NewID: testRequestCounter(), OnError: func(error) { t.Error("代理报告失败") }, Rules: []routing.Rule{{Enabled: true, ModelPattern: "chosen", Target: upstream.URL, RequestCompression: algorithm}}}}
+			handler := proxy.Through{Direct: &proxy.Direct{Transport: transport, Recorder: capture.New(nil), NewID: testRequestCounter(), OnError: func(error) { t.Error("代理报告失败") }, Rules: []routing.Rule{{Enabled: true, Prefix: "/", ModelPattern: "chosen", Target: upstream.URL, RequestCompression: algorithm}}}}
 			server := httptest.NewServer(handler)
 			defer server.Close()
 			request, _ := http.NewRequest(http.MethodPost, server.URL+"/v1/messages", strings.NewReader(`{"model":"chosen","content":"payload"}`))
@@ -210,7 +210,7 @@ func TestThroughRestoresResponseModel(t *testing.T) {
 			transport := http.DefaultTransport.(*http.Transport).Clone()
 			transport.DisableCompression = true
 			defer transport.CloseIdleConnections()
-			handler := proxy.Through{Direct: &proxy.Direct{Transport: transport, Recorder: capture.New(nil), NewID: testRequestCounter(), OnError: func(error) { t.Error("代理报告失败") }, Rules: []routing.Rule{{Enabled: true, ModelPattern: "alias", Target: upstream.URL, ModelRewrite: "actual", RestoreResponseModel: true}}}}
+			handler := proxy.Through{Direct: &proxy.Direct{Transport: transport, Recorder: capture.New(nil), NewID: testRequestCounter(), OnError: func(error) { t.Error("代理报告失败") }, Rules: []routing.Rule{{Enabled: true, Prefix: "/", ModelPattern: "alias", Target: upstream.URL, ModelRewrite: "actual", RestoreResponseModel: true}}}}
 			server := httptest.NewServer(handler)
 			defer server.Close()
 			request, _ := http.NewRequest(http.MethodPost, server.URL+"/v1/responses", strings.NewReader(`{"model":"alias"}`))
@@ -257,7 +257,7 @@ func TestThroughRestoresJSONModelAndRespectsNoTransform(t *testing.T) {
 			transport := http.DefaultTransport.(*http.Transport).Clone()
 			transport.DisableCompression = true
 			defer transport.CloseIdleConnections()
-			handler := proxy.Through{Direct: &proxy.Direct{Transport: transport, Recorder: capture.New(nil), NewID: testRequestCounter(), OnError: func(error) {}, Rules: []routing.Rule{{Enabled: true, ModelPattern: "alias", Target: upstream.URL, ModelRewrite: "actual", RestoreResponseModel: true}}}}
+			handler := proxy.Through{Direct: &proxy.Direct{Transport: transport, Recorder: capture.New(nil), NewID: testRequestCounter(), OnError: func(error) {}, Rules: []routing.Rule{{Enabled: true, Prefix: "/", ModelPattern: "alias", Target: upstream.URL, ModelRewrite: "actual", RestoreResponseModel: true}}}}
 			server := httptest.NewServer(handler)
 			defer server.Close()
 			request, _ := http.NewRequest(http.MethodPost, server.URL+"/v1/messages", strings.NewReader(`{"model":"alias"}`))
@@ -295,7 +295,7 @@ func TestThroughRestoresBrotliResponse(t *testing.T) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.DisableCompression = true
 	defer transport.CloseIdleConnections()
-	handler := proxy.Through{Direct: &proxy.Direct{Transport: transport, Recorder: capture.New(nil), NewID: testRequestCounter(), OnError: func(error) { t.Error("代理报告失败") }, Rules: []routing.Rule{{Enabled: true, ModelPattern: "alias", Target: upstream.URL, ModelRewrite: "actual", RestoreResponseModel: true}}}}
+	handler := proxy.Through{Direct: &proxy.Direct{Transport: transport, Recorder: capture.New(nil), NewID: testRequestCounter(), OnError: func(error) { t.Error("代理报告失败") }, Rules: []routing.Rule{{Enabled: true, Prefix: "/", ModelPattern: "alias", Target: upstream.URL, ModelRewrite: "actual", RestoreResponseModel: true}}}}
 	server := httptest.NewServer(handler)
 	defer server.Close()
 	request, _ := http.NewRequest(http.MethodPost, server.URL+"/v1/messages", strings.NewReader(`{"model":"alias"}`))
@@ -378,8 +378,8 @@ func TestThroughAppliesFirstMatchingModelAlias(t *testing.T) {
 	defer transport.CloseIdleConnections()
 	server := httptest.NewServer(proxy.Through{Direct: &proxy.Direct{Transport: transport, Recorder: capture.New(nil), NewID: testRequestCounter(),
 		Rules: []routing.Rule{
-			{Enabled: true, ModelPattern: "glm-5.4", Target: upstream.URL, ModelRewrite: "upstream-model"},
-			{Enabled: true, ModelPattern: "*", Target: upstream.URL, ModelRewrite: "too-late"},
+			{Enabled: true, Prefix: "/", ModelPattern: "glm-5.4", Target: upstream.URL, ModelRewrite: "upstream-model"},
+			{Enabled: true, Prefix: "/", ModelPattern: "*", Target: upstream.URL, ModelRewrite: "too-late"},
 		}, OnError: func(error) { t.Error("代理报告失败") }}})
 	defer server.Close()
 	request, _ := http.NewRequest(http.MethodPost, server.URL+"/v1/messages", strings.NewReader(`{"model":"glm-5.4","other":"preserved"}`))
@@ -391,6 +391,42 @@ func TestThroughAppliesFirstMatchingModelAlias(t *testing.T) {
 	response.Body.Close()
 	if response.StatusCode != http.StatusNoContent {
 		t.Fatal("模型别名响应不一致")
+	}
+}
+
+// 路径规则把非模型接口转发到另一个上游：剥离前缀后原样转发正文，不解析也不改写模型名。
+func TestThroughForwardsPathRule(t *testing.T) {
+	var gotPath, gotBody string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		gotPath, gotBody = r.URL.Path, string(body)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer upstream.Close()
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.DisableCompression = true
+	defer transport.CloseIdleConnections()
+	server := httptest.NewServer(proxy.Through{Direct: &proxy.Direct{Transport: transport, Recorder: capture.New(nil), NewID: testRequestCounter(),
+		Rules: []routing.Rule{
+			{Enabled: true, Prefix: "/gateway", PathPattern: "/upload/*", Target: upstream.URL},
+			{Enabled: true, Prefix: "/gateway", ModelPattern: "alias", ModelRewrite: "actual", Target: upstream.URL},
+		}, OnError: func(error) { t.Error("代理报告失败") }}})
+	defer server.Close()
+	request, _ := http.NewRequest(http.MethodPost, server.URL+"/gateway/upload/blob", strings.NewReader("raw-bytes"))
+	request.Header.Set("Content-Type", "application/octet-stream")
+	response, err := server.Client().Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response.Body.Close()
+	if response.StatusCode != http.StatusNoContent {
+		t.Fatalf("路径规则转发失败: %d", response.StatusCode)
+	}
+	if gotPath != "/upload/blob" {
+		t.Fatalf("上游路径 = %q，期望剥离前缀后的 /upload/blob", gotPath)
+	}
+	if gotBody != "raw-bytes" {
+		t.Fatalf("上游正文 = %q，路径规则不应改写正文", gotBody)
 	}
 }
 

@@ -55,7 +55,6 @@ func TestRunnerHeartbeat(t *testing.T) {
 			default:
 				t.Error("事件上报早于测试预期")
 			}
-			uploads.Add(1)
 			decoded, err := transport.NewDecoder(r.Body, transport.Zstd)
 			if err != nil {
 				t.Error(err)
@@ -83,6 +82,8 @@ func TestRunnerHeartbeat(t *testing.T) {
 				return
 			}
 			_, _ = fmt.Fprintf(w, `{"receipts":[{"epoch":%q,"request_id":%q,"committed_through":%d}]}`, manifest.Epoch, manifest.RequestID, manifest.Sequence)
+			// 完整读取 multipart 后才通知测试，避免测试过早取消正在发送的请求。
+			uploads.Add(1)
 		default:
 			t.Errorf("意外的请求路径: %s", r.URL.Path)
 			w.WriteHeader(http.StatusNotFound)

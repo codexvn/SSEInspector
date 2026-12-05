@@ -99,9 +99,9 @@ func TestLoadLegacyHeaders(t *testing.T) {
 		rules   string
 		invalid bool
 	}{
-		{`[{"enabled":true,"model_pattern":"example","model_rewrite":"actual","headers":null}]`, false},
-		{`[{"enabled":true,"model_pattern":"example","model_rewrite":"actual","headers":[]}]`, false},
-		{`[{"enabled":true,"model_pattern":"example","model_rewrite":"actual","headers":[{"name":"Authorization","value":"old-secret"}]}]`, true},
+		{`[{"enabled":true,"prefix":"/","model_pattern":"example","model_rewrite":"actual","headers":null}]`, false},
+		{`[{"enabled":true,"prefix":"/","model_pattern":"example","model_rewrite":"actual","headers":[]}]`, false},
+		{`[{"enabled":true,"prefix":"/","model_pattern":"example","model_rewrite":"actual","headers":[{"name":"Authorization","value":"old-secret"}]}]`, true},
 	} {
 		doc["rules"] = json.RawMessage(value.rules)
 		encoded, err := json.Marshal(doc)

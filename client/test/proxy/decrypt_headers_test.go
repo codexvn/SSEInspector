@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -25,7 +24,6 @@ import (
 	"sseinspector/client/src/queue"
 	"sseinspector/client/src/routing"
 	"sseinspector/client/src/vault"
-	"sseinspector/client/src/webui"
 )
 
 // 加密结果来自真实页面接口，再经 HTTP 或 WebSocket 转发；直连录制只保留调用方的密文。
@@ -59,23 +57,12 @@ func TestEncryptedHeaderForwarding(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer q.Close()
-			seal := httptest.NewServer(webui.Handler{SealHeaderValue: func(ctx context.Context, value []byte) (string, error) {
-				return vault.SealHeaderValue(ctx, master, "generation", value, q)
-			}})
-			defer seal.Close()
-			response, err := http.Post(seal.URL+"/api/seal", "application/json", strings.NewReader(`{"value":"test-key"}`))
+			sealed, err := vault.SealHeaderValue(ctx, master, "generation", []byte("test-key"), q)
 			if err != nil {
 				t.Fatal(err)
 			}
-			var result struct {
-				Secret string `json:"secret"`
-			}
-			if err := json.NewDecoder(response.Body).Decode(&result); err != nil {
-				t.Fatal(err)
-			}
-			response.Body.Close()
-			if response.StatusCode != http.StatusOK || !strings.HasPrefix(result.Secret, vault.HeaderValuePrefix) {
-				t.Fatal("页面接口未返回带标识的密文")
+			if !strings.HasPrefix(sealed, vault.HeaderValuePrefix) {
+				t.Fatal("未生成带标识的密文")
 			}
 
 			seen := make(chan http.Header, 1)
@@ -130,7 +117,7 @@ func TestEncryptedHeaderForwarding(t *testing.T) {
 				handler.ServeHTTP(w, r)
 			}))
 			defer server.Close()
-			headers := http.Header{"Authorization": {"Bearer " + result.Secret}, "X-Api-Key": {result.Secret}, "X-Other": {result.Secret}, "X-Plain": {"untouched"}}
+			headers := http.Header{"Authorization": {"Bearer " + sealed}, "X-Api-Key": {sealed}, "X-Other": {sealed}, "X-Plain": {"untouched"}}
 			if tc.websocket {
 				conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+tc.path, headers)
 				if err != nil {

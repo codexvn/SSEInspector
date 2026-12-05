@@ -498,7 +498,7 @@ func TestDirectSkipsModelRewriteWithoutBodyAndRecordsOriginalBytes(t *testing.T)
 	transport.DisableCompression = true
 	defer transport.CloseIdleConnections()
 	rules := rootRules(target)
-	rules[0].Prefix = ""
+	rules[0].Prefix = "/"
 	rules[0].ModelRewrite = "upstream-model"
 	handler := proxy.Direct{Rules: rules, Transport: transport, Recorder: recorder,
 		NewID: requestCounter(), OnError: func(err error) { t.Error(err) }}

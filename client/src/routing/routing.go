@@ -11,17 +11,22 @@ import (
 	"strings"
 )
 
-// Rule 按配置顺序匹配：ModelPattern 精确匹配模型名，Prefix 匹配路径前缀，两者都填时须同时满足。
-// Prefix 命中后从转发路径中剥离，因此同一个前缀只会被消费一次，不会与服务端的前缀规则叠加。
-// ModelRewrite 为空表示保留客户端模型名。
+// Rule 是分流中的一条：Prefix 是一级（路径前缀），二级条件是模型名或路径模式。
+// 前缀必填且在命中后从转发路径中剥离。二级条件分两类：
+// 模型规则按请求正文的模型名匹配，可改写模型名并回填响应；模型名为空时匹配该前缀下的全部模型，
+// 支持末尾 * 的前缀匹配（如 orca/*）。路径规则按请求路径匹配（类似 nginx location），
+// 用于把非模型接口转发到其他上游，不读取也不改写正文。
 type Rule struct {
 	ID string `json:"id,omitempty"`
 	// SourceIndex 仅供管理页面保存时关联原规则，不写入配置文件。
-	SourceIndex  int    `json:"source_index,omitempty"`
-	Enabled      bool   `json:"enabled"`
+	SourceIndex int  `json:"source_index,omitempty"`
+	Enabled     bool `json:"enabled"`
+	// Prefix 是一级匹配的路径前缀，必填；命中后从转发路径中剥离。
+	Prefix       string `json:"prefix"`
 	ModelPattern string `json:"model_pattern"`
-	// Prefix 是以单个 / 开头的路径前缀；为空表示不按路径匹配。
-	Prefix               string `json:"prefix,omitempty"`
+	// PathPattern 非空时表示路径规则：按请求路径匹配，可写 /v1/models 这类精确路径或 /static/* 这类前缀。
+	// 路径规则与模型规则互斥，同一路径下按规则顺序取第一条命中项。
+	PathPattern          string `json:"path_pattern,omitempty"`
 	Target               string `json:"target"`
 	UpstreamID           string `json:"upstream_id,omitempty"`
 	TargetAlias          string `json:"target_alias,omitempty"`
@@ -30,10 +35,17 @@ type Rule struct {
 	RestoreResponseModel bool   `json:"restore_response_model,omitempty"`
 	ForceCompression     bool   `json:"force_compression,omitempty"`
 	// 以下字段由所引用的上游解析，仅在运行时使用。
+	Headers              []Header `json:"-"`
 	RequestCompression   string   `json:"-"`
 	ResponseCompression  []string `json:"-"`
 	ReturnCompressed     bool     `json:"-"`
 	WebSocketCompression bool     `json:"-"`
+}
+
+// Header 是转发到某个上游时写入的请求头明文，只在运行时存在。
+type Header struct {
+	Name  string
+	Value string
 }
 
 // ErrLegacyHeaderOverrides 提示旧版规则内的请求头覆盖需要由调用方配置替代。
@@ -65,15 +77,18 @@ func (r *Rule) UnmarshalJSON(data []byte) error {
 // Resolved 是单个请求命中的规则结果，包含上游地址和上游模型名。
 type Resolved struct {
 	Target string
-	// PrefixLength 是命中的前缀长度，供代理从转发路径中剥离；未命中前缀时为 0。
+	// PrefixLength 是命中的前缀长度，供代理从转发路径中剥离。
 	PrefixLength         int
 	UpstreamModel        string
 	RestoreResponseModel bool
+	// PathRule 表示命中项是路径规则：转发时不读写正文，也不涉及模型名。
+	PathRule             bool
 	ForceCompression     bool
 	RequestCompression   string
 	ResponseCompression  []string
 	ReturnCompressed     bool
 	WebSocketCompression bool
+	Headers              []Header
 	RuleIndex            int
 	RuleID               string
 }
@@ -84,20 +99,51 @@ func (r Rule) Validate() error {
 	if !r.Enabled {
 		return r.validateIdentity()
 	}
-	if (r.ModelPattern == "" && r.Prefix == "") ||
-		(r.Target == "" && r.UpstreamID == "" && r.ModelRewrite == "" && !r.ForceCompression) {
-		return errors.New("模型规则无效：需要模型名称或路径前缀，以及目标或模型别名之一")
+	// 前缀是一级匹配条件，必填：它决定这条规则覆盖哪些路径，也决定转发时剥离哪一段。
+	if r.Prefix == "" {
+		return errors.New("路径前缀必填：覆盖全部路径请填写 /")
 	}
-	if r.Prefix != "" && (!strings.HasPrefix(r.Prefix, "/") || strings.HasSuffix(r.Prefix, "/") && r.Prefix != "/" ||
-		strings.ContainsAny(r.Prefix, "?#") || strings.Contains(r.Prefix, "//")) {
+	if !strings.HasPrefix(r.Prefix, "/") || strings.HasSuffix(r.Prefix, "/") && r.Prefix != "/" ||
+		strings.ContainsAny(r.Prefix, "?#") || strings.Contains(r.Prefix, "//") {
 		return errors.New("路径前缀无效：须以 / 开头、不以 / 结尾且不含查询串")
+	}
+	if r.PathPattern != "" {
+		// 路径规则只按路径转发，读写模型名会让同一前缀下的两类规则互相干扰。
+		if r.ModelPattern != "" || r.ModelRewrite != "" || (r.RewriteModel != nil && *r.RewriteModel) || r.RestoreResponseModel {
+			return errors.New("路径规则不能同时配置模型名称或模型改写")
+		}
+		if err := validatePathPattern(r.PathPattern); err != nil {
+			return err
+		}
+		if r.Target == "" && r.UpstreamID == "" {
+			return errors.New("路径规则需要选择上游")
+		}
+		return r.validateIdentity()
+	}
+	// 模型名是二级条件，可空；空表示该前缀下的全部模型。
+	if strings.ContainsAny(r.ModelPattern, " \t\r\n()") {
+		return errors.New("模型名称不能包含空白或括号")
+	}
+	if r.Target == "" && r.UpstreamID == "" && r.ModelRewrite == "" && !r.ForceCompression {
+		return errors.New("规则无效：需要目标地址或模型别名之一")
 	}
 	return r.validateIdentity()
 }
 
+// validatePathPattern 接受两种写法：以 / 开头的完整路径（精确匹配），末尾带 * 表示前缀匹配。
+func validatePathPattern(pattern string) error {
+	if !strings.HasPrefix(pattern, "/") {
+		return errors.New("路径规则须以 / 开头，例如 /v1/models 或 /static/*")
+	}
+	if strings.ContainsAny(pattern, " \t\r\n?#") || strings.Contains(pattern, "**") || strings.Contains(pattern, "*") && !strings.HasSuffix(pattern, "*") {
+		return errors.New("路径规则无效：只支持末尾一个 * 表示前缀匹配")
+	}
+	return nil
+}
+
 func (r Rule) validateIdentity() error {
 	if r.ID != "" && !validID(r.ID) {
-		return errors.New("模型规则标识无效")
+		return errors.New("规则标识无效")
 	}
 	return nil
 }
@@ -120,34 +166,95 @@ func validID(value string) bool {
 	return true
 }
 
-// Resolve 返回首个启用且匹配的规则；未命中时返回 RuleIndex 为 -1 的空结果，由调用方转发到兜底地址。
+// Resolve 按配置顺序返回首个启用、前缀与二级条件都匹配的规则；未命中时 RuleIndex 为 -1。
+// 前缀是一级条件；二级条件为模型名或路径模式，模型名为空的模型规则匹配该前缀下的全部模型。
 func Resolve(model, path string, rules []Rule) Resolved {
+	// 前缀按配置顺序选择，默认路径仅在该前缀下其他规则未命中时使用。
+	prefix := ""
+	for _, rule := range rules {
+		if rule.Enabled && pathHasPrefix(path, rule.Prefix) {
+			prefix = rule.Prefix
+			break
+		}
+	}
+	if prefix == "" {
+		return Resolved{RuleIndex: -1}
+	}
+	defaultIndex := -1
 	for index, rule := range rules {
-		if !rule.Enabled {
+		if !rule.Enabled || rule.Prefix != prefix {
 			continue
 		}
-		if rule.ModelPattern != "" && rule.ModelPattern != model {
+		if rule.PathPattern == "/*" {
+			if defaultIndex < 0 {
+				defaultIndex = index
+			}
 			continue
 		}
-		if rule.Prefix != "" && !pathHasPrefix(path, rule.Prefix) {
+		if rule.PathPattern != "" {
+			relativePath := strings.TrimPrefix(path, rule.Prefix)
+			if !strings.HasPrefix(relativePath, "/") {
+				relativePath = "/" + relativePath
+			}
+			if !matchPath(rule.PathPattern, relativePath) {
+				continue
+			}
+			return Resolved{Target: rule.Target, ForceCompression: rule.ForceCompression, RequestCompression: rule.RequestCompression, ResponseCompression: rule.ResponseCompression, ReturnCompressed: rule.ReturnCompressed, WebSocketCompression: rule.WebSocketCompression, Headers: rule.Headers, PrefixLength: len(rule.Prefix), PathRule: true,
+				RuleIndex: index, RuleID: rule.ID}
+		}
+		if !matchModel(rule.ModelPattern, model) {
 			continue
 		}
 		modelRewrite := rule.ModelRewrite
 		if rule.RewriteModel != nil && !*rule.RewriteModel {
 			modelRewrite = ""
 		}
-		return Resolved{Target: rule.Target, UpstreamModel: modelRewrite, RestoreResponseModel: rule.RestoreResponseModel, ForceCompression: rule.ForceCompression, RequestCompression: rule.RequestCompression, ResponseCompression: rule.ResponseCompression, ReturnCompressed: rule.ReturnCompressed, WebSocketCompression: rule.WebSocketCompression, PrefixLength: len(rule.Prefix),
+		return Resolved{Target: rule.Target, UpstreamModel: modelRewrite, RestoreResponseModel: rule.RestoreResponseModel, ForceCompression: rule.ForceCompression, RequestCompression: rule.RequestCompression, ResponseCompression: rule.ResponseCompression, ReturnCompressed: rule.ReturnCompressed, WebSocketCompression: rule.WebSocketCompression, Headers: rule.Headers, PrefixLength: len(rule.Prefix),
 			RuleIndex: index, RuleID: rule.ID}
+	}
+	if defaultIndex >= 0 {
+		rule := rules[defaultIndex]
+		return Resolved{Target: rule.Target, ForceCompression: rule.ForceCompression, RequestCompression: rule.RequestCompression, ResponseCompression: rule.ResponseCompression, ReturnCompressed: rule.ReturnCompressed, WebSocketCompression: rule.WebSocketCompression, Headers: rule.Headers, PrefixLength: len(rule.Prefix), PathRule: true, RuleIndex: defaultIndex, RuleID: rule.ID}
 	}
 	return Resolved{RuleIndex: -1}
 }
 
 // pathHasPrefix 要求前缀结束在路径分段边界上，避免 /v1 误匹配 /v10。
+// 空前缀不参与匹配：规则校验要求启用规则必须填写前缀。
 func pathHasPrefix(path, prefix string) bool {
+	if prefix == "" {
+		return false
+	}
 	if prefix == "/" {
 		return strings.HasPrefix(path, "/")
 	}
-	return path == prefix || (strings.HasPrefix(path, prefix) && path[len(prefix)] == '/')
+	return path == prefix || (strings.HasPrefix(path, prefix) && len(path) > len(prefix) && path[len(prefix)] == '/')
+}
+
+// matchPath 匹配路径规则：/static/* 这类末尾星号按分段前缀匹配，其余为精确匹配。
+func matchPath(pattern, path string) bool {
+	if pattern == "*" {
+		return true
+	}
+	if !strings.HasSuffix(pattern, "*") {
+		return path == pattern
+	}
+	literal := strings.TrimSuffix(pattern, "*")
+	if !strings.HasSuffix(literal, "/") {
+		return pathHasPrefix(path, literal)
+	}
+	return strings.HasPrefix(path, literal) || path == strings.TrimSuffix(literal, "/")
+}
+
+// matchModel 匹配模型名：空模式匹配全部；末尾 * 表示前缀匹配；其余为精确匹配。
+func matchModel(pattern, model string) bool {
+	if pattern == "" || pattern == "*" {
+		return true
+	}
+	if strings.HasSuffix(pattern, "*") {
+		return strings.HasPrefix(model, strings.TrimSuffix(pattern, "*"))
+	}
+	return pattern == model
 }
 
 var (

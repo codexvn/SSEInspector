@@ -3,6 +3,7 @@ package config
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -12,6 +13,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strconv"
+	"strings"
 
 	"sseinspector/client/src/routing"
 	"sseinspector/client/src/vault"
@@ -47,9 +49,12 @@ type Config struct {
 	SyncToken   vault.Secret   `json:"sync_token"`
 	Upstreams   []Upstream     `json:"upstreams"`
 	Rules       []routing.Rule `json:"rules"`
+	// AccessKeys 是调用方访问本机客户端时使用的密钥；为空时不校验调用方凭据。
+	AccessKeys []AccessKey `json:"access_keys,omitempty"`
 }
 
 // Upstream 是可由多条模型规则共同引用的目标服务。
+// 认证令牌与请求头覆盖项在配置文件中只保存密文，运行时解密后写入发往上游的请求。
 type Upstream struct {
 	ID                   string   `json:"id"`
 	Name                 string   `json:"name"`
@@ -58,6 +63,55 @@ type Upstream struct {
 	ResponseCompression  []string `json:"response_compression,omitempty"`
 	ReturnCompressed     bool     `json:"return_compressed,omitempty"`
 	WebSocketCompression bool     `json:"websocket_compression,omitempty"`
+	// AuthScheme 与 AuthToken 是旧版单凭据字段，读取时等价于一把默认权重的凭据。
+	AuthScheme string       `json:"auth_scheme,omitempty"`
+	AuthToken  vault.Secret `json:"auth_token,omitempty"`
+	Headers    []Header     `json:"headers,omitempty"`
+}
+
+// AccessKey 是调用方访问本机客户端时使用的凭据；令牌只以密文保存。
+type AccessKey struct {
+	ID    string       `json:"id"`
+	Name  string       `json:"name,omitempty"`
+	Token vault.Secret `json:"token"`
+}
+
+// Header 是上游请求头覆盖项；名称与值都只以密文保存。
+type Header struct {
+	Name  vault.Secret `json:"name"`
+	Value vault.Secret `json:"value"`
+}
+
+// SecretCodec 让配置读写在不持有主密钥的前提下完成加密与解密。
+// Seal 使用给定标识绑定密文身份；Reveal 解密配置中已有的密文字段。
+type SecretCodec struct {
+	Seal   func(ctx context.Context, id string, plaintext []byte) (vault.Secret, error)
+	Reveal func(secret vault.Secret) ([]byte, error)
+}
+
+// AuthTokenID 返回某个上游认证令牌的密文标识；标识参与认证，避免密文被挪用到其他字段。
+func AuthTokenID(upstreamID string) string { return "upstream-auth-token:" + upstreamID }
+
+// AccessKeyTokenID 返回调用方访问密钥的密文标识。
+func AccessKeyTokenID(id string) string { return "access-key:" + id }
+
+// HeaderNameID 与 HeaderValueID 返回请求头名称和值的密文标识，按上游与序号绑定。
+func HeaderNameID(upstreamID string, index int) string {
+	return "upstream-header-name:" + upstreamID + ":" + strconv.Itoa(index)
+}
+
+// HeaderValueID 返回请求头值的密文标识。
+func HeaderValueID(upstreamID string, index int) string {
+	return "upstream-header-value:" + upstreamID + ":" + strconv.Itoa(index)
+}
+
+// sealed 判断一个密文字段是否已设置：未设置的字段整体为零值。
+func sealed(secret vault.Secret) bool { return secret.Version != 0 }
+
+// validSealed 校验密文的版本、密钥代、身份和形状；不接触明文。
+func validSealed(secret vault.Secret, generation, id string) bool {
+	return secret.Version == 1 && secret.Generation == generation && secret.ID == id &&
+		len(secret.Nonce) == 12 && len(secret.Ciphertext) >= 16
 }
 
 // Validate 在启动网络服务前拒绝开放监听、无效目标和未绑定的凭据。
@@ -90,6 +144,23 @@ func (c Config) Validate() error {
 				return errors.New("上游响应编码无效")
 			}
 		}
+		// 认证令牌与请求头密文必须属于当前密钥代并绑定到本上游，避免密文被挪用到其他字段。
+		if sealed(upstream.AuthToken) {
+			if !validSealed(upstream.AuthToken, c.Generation, AuthTokenID(upstream.ID)) {
+				return errors.New("上游认证令牌密文无效")
+			}
+			if upstream.AuthScheme != "" && strings.ContainsAny(upstream.AuthScheme, " \t\r\n") {
+				return errors.New("上游认证方案无效")
+			}
+		} else if upstream.AuthScheme != "" {
+			return errors.New("上游认证方案缺少令牌")
+		}
+		for index, header := range upstream.Headers {
+			if !validSealed(header.Name, c.Generation, HeaderNameID(upstream.ID, index)) ||
+				!validSealed(header.Value, c.Generation, HeaderValueID(upstream.ID, index)) {
+				return errors.New("上游请求头密文无效")
+			}
+		}
 		upstreams[upstream.ID] = upstream
 	}
 	for _, rule := range c.Rules {
@@ -106,6 +177,16 @@ func (c Config) Validate() error {
 				u.Scheme != "http" && u.Scheme != "https" {
 				return errors.New("规则目标地址无效")
 			}
+		}
+	}
+	seenAccess := make(map[string]bool, len(c.AccessKeys))
+	for _, key := range c.AccessKeys {
+		if key.ID == "" || seenAccess[key.ID] {
+			return errors.New("访问密钥标识无效或重复")
+		}
+		seenAccess[key.ID] = true
+		if !validSealed(key.Token, c.Generation, AccessKeyTokenID(key.ID)) {
+			return errors.New("访问密钥密文无效")
 		}
 	}
 	if c.Version != currentVersion || c.GPGPath == "" || !filepath.IsAbs(c.GPGHome) || !filepath.IsAbs(c.MasterFile) ||

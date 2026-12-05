@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"bytes"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -50,13 +51,29 @@ func (d Direct) serveResponsesWebSocket(w http.ResponseWriter, req *http.Request
 	originalURL := *req.URL
 	originalRequest := req.Clone(req.Context())
 	originalRequest.URL = &originalURL
-	pathSelection, pathTarget, ok := selectTarget(w, req, "", d.Rules)
+	rules := d.ruleSet()
+	_, _, hasPathRoute := resolveTarget(w, req, "", rules)
+	if !hasPathRoute {
+		// 握手时尚无模型名；只检查是否有可能匹配路径的模型规则，真正的选路留到首条消息。
+		for _, rule := range rules {
+			if !rule.Enabled || rule.PathPattern != "" || rule.ModelPattern == "" {
+				continue
+			}
+			probe := rule
+			probe.ModelPattern = ""
+			if _, _, ok := resolveTarget(w, req, "", []routing.Rule{probe}); ok {
+				rules = []routing.Rule{probe}
+				break
+			}
+		}
+	}
+	pathSelection, pathTarget, ok := selectTarget(w, req, "", rules)
 	if !ok {
 		return
 	}
 	// 客户端连接只在至少一个可能的上游开启压缩时才提出协商，具体每段连接仍各自协商。
 	allowCompression := pathSelection.WebSocketCompression
-	for _, rule := range d.Rules {
+	for _, rule := range d.ruleSet() {
 		allowCompression = allowCompression || (rule.Enabled && rule.WebSocketCompression)
 	}
 	upgrader := websocket.Upgrader{EnableCompression: allowCompression, Subprotocols: websocket.Subprotocols(req), CheckOrigin: func(*http.Request) bool { return true }}
@@ -153,8 +170,19 @@ func (d Direct) serveResponsesWebSocket(w http.ResponseWriter, req *http.Request
 			return nil, errors.New("生成链路标识失败")
 		}
 		setOutgoingChain(headers, outgoing)
+		// 来自上一段客户端的连接沿用其认证；只有调用方直连时才写入本段配置的请求头。
+		if !hasIncoming {
+			applyUpstreamHeaders(headers, selection.Headers)
+		}
+		// HTTP 传输的 TLS 配置会协商 h2，而 WebSocket 握手只存在于 HTTP/1.1；
+		// 直接复用该配置会让服务端按 h2 回应，gorilla 随即报协议不支持。
+		tlsConfig := &tls.Config{}
+		if base := d.Transport.TLSClientConfig; base != nil {
+			tlsConfig = base.Clone()
+		}
+		tlsConfig.NextProtos = []string{"http/1.1"}
 		dialer := websocket.Dialer{EnableCompression: selection.WebSocketCompression, Proxy: d.Transport.Proxy,
-			NetDialContext: d.Transport.DialContext, TLSClientConfig: d.Transport.TLSClientConfig}
+			NetDialContext: d.Transport.DialContext, TLSClientConfig: tlsConfig}
 		if protocol := client.Subprotocol(); protocol != "" {
 			dialer.Subprotocols = []string{protocol}
 		}
@@ -164,10 +192,15 @@ func (d Direct) serveResponsesWebSocket(w http.ResponseWriter, req *http.Request
 		}
 		connection, response, dialErr := dialer.DialContext(ctx, address.String(), headers)
 		if dialErr != nil {
-			if response != nil && response.Body != nil {
-				_ = response.Body.Close()
+			// 非 101 响应只会得到 bad handshake，带上上游状态码与地址才能定位是哪一层拒绝。
+			if response != nil {
+				status := response.StatusCode
+				if response.Body != nil {
+					_ = response.Body.Close()
+				}
+				return nil, fmt.Errorf("%w（上游 %s 返回 %d）", dialErr, address.String(), status)
 			}
-			return nil, dialErr
+			return nil, fmt.Errorf("%w（拨号 %s 失败）", dialErr, address.String())
 		}
 		if client.Subprotocol() != connection.Subprotocol() {
 			_ = connection.Close()
@@ -281,11 +314,14 @@ func (d Direct) serveResponsesWebSocket(w http.ResponseWriter, req *http.Request
 			active := current
 			mu.Unlock()
 			if active == nil {
+				if !hasPathRoute {
+					return
+				}
 				// 非 Responses 消息仍须转发，不能因缺少模型字段而丢弃；没有上一轮时发往握手路径选中的上游。
 				selection := pathSelection
 				active, err = open(pathTarget, selection, nil)
 				if err != nil {
-					d.OnError(errors.New("WebSocket 上游连接失败"))
+					d.OnError(fmt.Errorf("WebSocket 上游连接失败: %w", err))
 					return
 				}
 				mu.Lock()
@@ -306,7 +342,7 @@ func (d Direct) serveResponsesWebSocket(w http.ResponseWriter, req *http.Request
 		selection := lastSelection
 		if model != "" {
 			// 使用原始路径匹配，避免握手剥离前缀后模型规则不再命中。
-			resolved, _, resolvedOK := resolveTarget(w, originalRequest, model, d.Rules)
+			resolved, _, resolvedOK := resolveTarget(w, originalRequest, model, d.ruleSet())
 			if !resolvedOK {
 				// 未命中规则：没有可去的上游，关闭连接让调用方得到明确失败。
 				_ = client.Close()
@@ -318,6 +354,9 @@ func (d Direct) serveResponsesWebSocket(w http.ResponseWriter, req *http.Request
 			model = lastModel
 			// 从未出现过模型名时沿用握手路径选中的上游。
 			if lastSelection.RuleIndex < 0 {
+				if !hasPathRoute {
+					return
+				}
 				selection = pathSelection
 			}
 		}
@@ -334,7 +373,7 @@ func (d Direct) serveResponsesWebSocket(w http.ResponseWriter, req *http.Request
 		if upstream == nil {
 			upstream, err = open(target, selection, turnMetrics)
 			if err != nil {
-				d.OnError(errors.New("WebSocket 上游连接失败"))
+				d.OnError(fmt.Errorf("WebSocket 上游连接失败: %w", err))
 				return
 			}
 			mu.Lock()

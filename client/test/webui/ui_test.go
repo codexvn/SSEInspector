@@ -3,7 +3,6 @@ package webui_test
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -44,98 +43,6 @@ func putJSON(t *testing.T, url string, body any) (*http.Response, string) {
 	return response, string(payload)
 }
 
-// 加密接口按配置中的现有请求头绑定密文，测试使用独立配置文件。
-func headerConfig(t *testing.T, contents string) string {
-	t.Helper()
-	path := filepath.Join(t.TempDir(), "config.json")
-	if err := os.WriteFile(path, []byte(contents), 0600); err != nil {
-		t.Fatal(err)
-	}
-	return path
-}
-
-// 加密接口把明文交给注入的密封函数并返回密文；未配置时拒绝服务，响应不回显明文。
-func TestHandlerSealsHeader(t *testing.T) {
-	handler := newHandler(t, headerConfig(t, `{"version":3,"rules":[{}, {"headers":[{}, {}, {"name":"Authorization"}]}]}`))
-	handler.SealHeaderValue = func(_ context.Context, plaintext []byte) (string, error) {
-		if string(plaintext) != "secret-value" {
-			t.Errorf("密封函数收到错误参数: %q", plaintext)
-		}
-		return `{"version":1}`, nil
-	}
-	server := httptest.NewServer(handler)
-	defer server.Close()
-	request, _ := http.NewRequest(http.MethodPost, server.URL+"/api/seal",
-		strings.NewReader(`{"value":"secret-value"}`))
-	response, err := http.DefaultClient.Do(request)
-	if err != nil {
-		t.Fatal(err)
-	}
-	payload, _ := io.ReadAll(response.Body)
-	response.Body.Close()
-	if response.StatusCode != http.StatusOK || !strings.Contains(string(payload), `"secret":"{\"version\":1}"`) ||
-		strings.Contains(string(payload), "secret-value") {
-		t.Fatalf("加密接口响应不正确: %d %s", response.StatusCode, payload)
-	}
-
-	missing := newHandler(t, "")
-	missingServer := httptest.NewServer(missing)
-	defer missingServer.Close()
-	request, _ = http.NewRequest(http.MethodPost, missingServer.URL+"/api/seal", strings.NewReader(`{"value":"v"}`))
-	response, err = http.DefaultClient.Do(request)
-	if err != nil {
-		t.Fatal(err)
-	}
-	response.Body.Close()
-	if response.StatusCode != http.StatusServiceUnavailable {
-		t.Fatalf("未配置密封函数时应返回 503: %d", response.StatusCode)
-	}
-}
-
-// 加密接口拒绝合法 JSON 之后的尾随内容，并且不调用密封函数。
-func TestHandlerSealRejectsTrailingJSON(t *testing.T) {
-	called := false
-	handler := newHandler(t, "")
-	handler.SealHeaderValue = func(context.Context, []byte) (string, error) {
-		called = true
-		return "secret", nil
-	}
-	server := httptest.NewServer(handler)
-	defer server.Close()
-	request, _ := http.NewRequest(http.MethodPost, server.URL+"/api/seal",
-		strings.NewReader(`{"value":"value"} {}`))
-	response, err := http.DefaultClient.Do(request)
-	if err != nil {
-		t.Fatal(err)
-	}
-	response.Body.Close()
-	if response.StatusCode != http.StatusBadRequest || called {
-		t.Fatalf("应拒绝尾随 JSON 且不加密: status=%d called=%t", response.StatusCode, called)
-	}
-}
-
-// 密文生成失败会留下不含明文或底层错误信息的诊断记录。
-func TestHandlerSealFailureReportsSafeError(t *testing.T) {
-	var logged string
-	handler := newHandler(t, headerConfig(t, `{"version":3,"rules":[{"headers":[{"name":"Authorization"}]}]}`))
-	handler.SealHeaderValue = func(context.Context, []byte) (string, error) {
-		return "", errors.New("sensitive-value")
-	}
-	handler.OnError = func(err error) { logged = err.Error() }
-	server := httptest.NewServer(handler)
-	defer server.Close()
-	request, _ := http.NewRequest(http.MethodPost, server.URL+"/api/seal",
-		strings.NewReader(`{"value":"sensitive-value"}`))
-	response, err := http.DefaultClient.Do(request)
-	if err != nil {
-		t.Fatal(err)
-	}
-	response.Body.Close()
-	if response.StatusCode != http.StatusInternalServerError || logged != "请求头密文生成失败" || strings.Contains(logged, "sensitive-value") {
-		t.Fatalf("加密失败处理不安全: status=%d log=%q", response.StatusCode, logged)
-	}
-}
-
 // 配置文件读取或写入失败属于服务端问题，不应作为表单错误返回。
 func TestHandlerConfigReadFailureReturnsInternalError(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "missing", "config.json")
@@ -165,7 +72,7 @@ func TestHandlerServesStatusAndRetry(t *testing.T) {
 	page.Body.Close()
 	if err != nil || !strings.Contains(string(body), "SSEInspector 客户端") ||
 		!strings.Contains(string(body), "上游服务") || !strings.Contains(string(body), "转发规则") ||
-		strings.Contains(string(body), "内网直连上报") || strings.Contains(string(body), "经 SSEInspector 中转") || strings.Contains(string(body), "token") {
+		strings.Contains(string(body), "内网直连上报") || strings.Contains(string(body), "经 SSEInspector 中转") || strings.Contains(string(body), "ssei_enc_v1.") {
 		t.Fatal("管理页面内容无效")
 	}
 	status, err := http.Get(server.URL + "/api/status")

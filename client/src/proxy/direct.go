@@ -20,6 +20,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"crypto/subtle"
+
 	"sseinspector/client/src/capture"
 	"sseinspector/client/src/chain"
 	"sseinspector/client/src/metrics"
@@ -31,10 +33,14 @@ type Direct struct {
 	Transport *http.Transport
 	Recorder  *capture.Recorder
 	Rules     []routing.Rule
+	// RulesFunc 在非空时优先于 Rules，供管理页面保存后无需重启即可切换规则。
+	RulesFunc func() []routing.Rule
 	// DecryptHeaders 在转发前就地解密带标识的请求头；为空时不解密。
 	DecryptHeaders func(header http.Header) error
-	NewID          func() (string, error)
-	OnError        func(error)
+	// AuthKeys 是允许访问本机客户端的密钥；为空时不校验。
+	AuthKeys []string
+	NewID    func() (string, error)
+	OnError  func(error)
 }
 
 type observedBody struct {
@@ -84,9 +90,38 @@ func (l proxyErrorLog) Write(message []byte) (int, error) {
 	return len(message), nil
 }
 
-// ServeHTTP 解析请求命中的上游并直连转发。Responses WebSocket 按每轮消息选路，因此交给消息级代理。
+// authorize 校验调用方访问密钥；未配置任何密钥时放行，避免本机回环场景被迫配置。
+func (d Direct) authorize(req *http.Request) bool {
+	if len(d.AuthKeys) == 0 {
+		return true
+	}
+	value := strings.TrimSpace(req.Header.Get("Authorization"))
+	if len(value) > 7 && strings.EqualFold(value[:7], "Bearer ") {
+		value = strings.TrimSpace(value[7:])
+	}
+	for _, key := range d.AuthKeys {
+		if subtle.ConstantTimeCompare([]byte(key), []byte(value)) == 1 {
+			return true
+		}
+	}
+	return false
+}
+
+// ruleSet 返回当前生效的规则快照；保存配置后 RulesFunc 指向新的切片。
+func (d Direct) ruleSet() []routing.Rule {
+	if d.RulesFunc != nil {
+		return d.RulesFunc()
+	}
+	return d.Rules
+}
+
 func (d Direct) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	var err error
+	// 链路中的后续段由上一段客户端负责凭据；只有首段调用方需要出示访问密钥。
+	if _, chained := chain.ParseRequest(req.Header); !chained && !d.authorize(req) {
+		http.Error(w, "访问密钥无效", http.StatusUnauthorized)
+		return
+	}
 	req, err = decryptRequestHeaders(req, d.DecryptHeaders)
 	if err != nil {
 		if d.OnError != nil {
@@ -107,7 +142,7 @@ func (d Direct) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		model = req.URL.Query().Get("model")
 	} else {
 		var body []byte
-		model, body, err = readModel(req, d.Rules)
+		model, body, err = readModel(req, d.ruleSet())
 		if err != nil {
 			http.Error(w, "请求正文读取失败", http.StatusBadRequest)
 			return
@@ -115,7 +150,7 @@ func (d Direct) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		// 规则未要求读取正文时 body 为 nil，此时只按路径前缀选路。
 		requestBody = body
 	}
-	selection, _, ok := selectTarget(w, req, model, d.Rules)
+	selection, _, ok := selectTarget(w, req, model, d.ruleSet())
 	if !ok {
 		return
 	}
@@ -124,6 +159,13 @@ func (d Direct) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	d.serveHTTP(w, req, selection, requestBody)
+}
+
+// applyUpstreamHeaders 把配置的认证与请求头写入发往上游的请求，覆盖同名头。
+func applyUpstreamHeaders(header http.Header, list []routing.Header) {
+	for _, item := range list {
+		header.Set(item.Name, item.Value)
+	}
 }
 
 // incomingChain 返回上游客户端发来的链路身份；链路头在选路前保存，转发时替换为本段的新值。
@@ -183,7 +225,11 @@ func (d Direct) serveHTTP(w http.ResponseWriter, req *http.Request, selection ro
 		return
 	}
 	originalHeaders := recordedRequestHeaders(req)
-	model, _, _ := routing.RewriteModel(body, "")
+	// 路径规则不涉及模型名，省去一次正文解析。
+	model := ""
+	if !selection.PathRule {
+		model, _, _ = routing.RewriteModel(body, "")
+	}
 	target, err := url.Parse(selection.Target)
 	if err != nil || target.Host == "" || target.User != nil || target.RawQuery != "" || target.Fragment != "" ||
 		(target.Scheme != "http" && target.Scheme != "https") {
@@ -203,6 +249,10 @@ func (d Direct) serveHTTP(w http.ResponseWriter, req *http.Request, selection ro
 		return
 	}
 	incoming, hasIncoming := incomingChain(req)
+	// 请求来自链路中的上一段客户端时，认证与请求头已由它配置；本段跳过覆盖，避免覆盖调用方的凭据。
+	if !hasIncoming {
+		applyUpstreamHeaders(req.Header, selection.Headers)
+	}
 	outgoing, err := outgoingChain(incoming, hasIncoming)
 	if err != nil {
 		d.OnError(errors.New("生成链路标识失败"))
@@ -438,6 +488,10 @@ func (d Direct) serveWebSocket(w http.ResponseWriter, req *http.Request, selecti
 		FlushInterval: -1,
 		Rewrite: func(out *httputil.ProxyRequest) {
 			out.SetURL(target)
+			// 与 HTTP 路径一致：来自上一段客户端的连接沿用其认证，本段不覆盖。
+			if !hasIncoming {
+				applyUpstreamHeaders(out.Out.Header, selection.Headers)
+			}
 			// 非 Responses 连接不改写帧，让两端自行协商 WebSocket 扩展。
 			for _, value := range out.In.Header.Values("Connection") {
 				for _, name := range strings.Split(value, ",") {
