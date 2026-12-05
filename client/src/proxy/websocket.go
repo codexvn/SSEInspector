@@ -14,38 +14,48 @@ import (
 
 	"github.com/gorilla/websocket"
 
-	"sseinspector/client/src/config"
+	"sseinspector/client/src/chain"
 	"sseinspector/client/src/metrics"
 	"sseinspector/client/src/routing"
 )
 
 // wsTurn 将一个 response.create 与其响应和本机耗时关联，避免把整条长连接当成一次请求。
 type wsTurn struct {
-	id, model string
-	restore   bool
-	linked    bool
-	recorder  *metrics.Recorder
-	finished  bool
+	id, model  string
+	turnNumber uint64
+	restore    bool
+	upstream   *wsUpstream
+	recorder   *metrics.Recorder
+	finished   bool
 }
 
 type wsUpstream struct {
-	conn         *websocket.Conn
-	turns        map[string]*wsTurn
-	latest       *wsTurn
-	connectionID string
-	turnCount    uint64
+	conn       *websocket.Conn
+	turns      map[string]*wsTurn
+	latest     *wsTurn
+	turnCount  uint64
+	chain      chain.Request
+	linkedDown bool
 }
 
-// defaultURL 把解析结果中的上游地址转成拨号使用的 URL；地址已由配置校验保证合法。
-func defaultURL(selection routing.Resolved) *url.URL {
+// upstreamURL 把解析结果中的上游地址转成拨号使用的 URL；地址已由配置校验保证合法。
+func upstreamURL(selection routing.Resolved) *url.URL {
 	target, _ := url.Parse(selection.Target)
 	return target
 }
 
 // serveResponsesWebSocket 以消息为单位选路；各上游连接独立协商 permessage-deflate。
 func (d Direct) serveResponsesWebSocket(w http.ResponseWriter, req *http.Request) {
+	// 每轮规则仍需匹配调用方的原始路径；握手选路会原地剥离前缀。
+	originalURL := *req.URL
+	originalRequest := req.Clone(req.Context())
+	originalRequest.URL = &originalURL
+	pathSelection, pathTarget, ok := selectTarget(w, req, "", d.Rules)
+	if !ok {
+		return
+	}
 	// 客户端连接只在至少一个可能的上游开启压缩时才提出协商，具体每段连接仍各自协商。
-	allowCompression := d.Default.WebSocketCompression
+	allowCompression := pathSelection.WebSocketCompression
 	for _, rule := range d.Rules {
 		allowCompression = allowCompression || (rule.Enabled && rule.WebSocketCompression)
 	}
@@ -64,6 +74,7 @@ func (d Direct) serveResponsesWebSocket(w http.ResponseWriter, req *http.Request
 	var lastModel string
 	lastSelection := routing.Resolved{RuleIndex: -1}
 	var reportOnce sync.Once
+	incoming, hasIncoming := incomingChain(req)
 	record := func(id, kind string, metadata any, payload []byte) {
 		encoded, encodeErr := json.Marshal(metadata)
 		if encodeErr == nil {
@@ -78,15 +89,31 @@ func (d Direct) serveResponsesWebSocket(w http.ResponseWriter, req *http.Request
 			return
 		}
 		turn.finished = true
+		// 归属确认发生在握手阶段；后续每轮事件按该归属写入指标或完整记录。
+		metricsMetadata, _ := json.Marshal(turn.recorder.Snapshot())
 		if incomplete {
 			record(turn.id, "capture.incomplete", map[string]any{"reason": "websocket_incomplete"}, nil)
-		} else if !turn.linked {
+		} else if !turn.upstream.linkedDown {
 			record(turn.id, "response.completed", struct{}{}, nil)
 		}
 		turn.recorder.Finish()
-		record(turn.id, "metrics.completed", turn.recorder.Snapshot(), nil)
-		if err := d.Recorder.Finish(turn.id); err != nil {
-			reportOnce.Do(func() { d.OnError(errors.New("WebSocket 请求录制无法结束")) })
+		if turn.upstream.linkedDown {
+			chainRequest := turn.upstream.chain
+			chainRequest.Trace = fmt.Sprintf("%s:%d", chainRequest.Trace, turn.turnNumber)
+			chainStart := chainMetricsMetadata(chainRequest)
+			if err := d.Recorder.CompleteHeldMetrics(turn.id, chainStart, string(metricsMetadata)); err != nil {
+				reportOnce.Do(func() { d.OnError(errors.New("WebSocket 链路指标转换失败")) })
+			}
+		} else {
+			if err := d.Recorder.ReleaseHeld(turn.id); err != nil {
+				reportOnce.Do(func() { d.OnError(errors.New("WebSocket 完整记录恢复失败")) })
+			}
+			record(turn.id, "metrics.completed", turn.recorder.Snapshot(), nil)
+		}
+		if !turn.upstream.linkedDown {
+			if err := d.Recorder.Finish(turn.id); err != nil {
+				reportOnce.Do(func() { d.OnError(errors.New("WebSocket 请求录制无法结束")) })
+			}
 		}
 	}
 	defer func() {
@@ -107,33 +134,25 @@ func (d Direct) serveResponsesWebSocket(w http.ResponseWriter, req *http.Request
 		for _, key := range []string{"Connection", "Upgrade", "Sec-Websocket-Key", "Sec-Websocket-Version", "Sec-Websocket-Extensions", "Sec-Websocket-Protocol", "Host"} {
 			headers.Del(key)
 		}
-		headers.Del("X-SSEI-Client-Token")
-		headers.Del("X-SSEI-Transport-Encoding")
-		headers.Del("X-SSEI-Client-Request-ID")
-		headers.Del("X-SSEI-Client-Connection-ID")
-		headers, err = routing.ApplyHeaders(headers, selection.Headers)
-		if err != nil {
-			return nil, err
-		}
 		address := *target
 		if address.Scheme == "https" {
 			address.Scheme = "wss"
 		} else {
 			address.Scheme = "ws"
 		}
-		address.Path = strings.TrimRight(address.Path, "/") + req.URL.Path
-		address.RawQuery = req.URL.RawQuery
-		// 目标为 SSEInspector 时附带客户端身份，使服务端能把每一轮记录与本地指标关联。
-		through := selection.UpstreamKind == config.SSEInspectorKind && d.SSEInspectorToken != ""
-		connectionID := ""
-		if through {
-			connectionID, err = d.NewID()
-			if err != nil || connectionID == "" {
-				return nil, errors.New("生成连接标识失败")
-			}
-			headers.Set("X-SSEI-Client-Token", d.SSEInspectorToken)
-			headers.Set("X-SSEI-Client-Connection-ID", connectionID)
+		// 不同模型规则可能消费不同前缀，拨号路径必须使用该轮规则的前缀长度。
+		forwardPath := originalURL.Path[selection.PrefixLength:]
+		if !strings.HasPrefix(forwardPath, "/") {
+			forwardPath = "/" + forwardPath
 		}
+		address.Path = strings.TrimRight(address.Path, "/") + forwardPath
+		address.RawPath = ""
+		address.RawQuery = req.URL.RawQuery
+		outgoing, chainErr := outgoingChain(incoming, hasIncoming)
+		if chainErr != nil {
+			return nil, errors.New("生成链路标识失败")
+		}
+		setOutgoingChain(headers, outgoing)
 		dialer := websocket.Dialer{EnableCompression: selection.WebSocketCompression, Proxy: d.Transport.Proxy,
 			NetDialContext: d.Transport.DialContext, TLSClientConfig: d.Transport.TLSClientConfig}
 		if protocol := client.Subprotocol(); protocol != "" {
@@ -154,7 +173,10 @@ func (d Direct) serveResponsesWebSocket(w http.ResponseWriter, req *http.Request
 			_ = connection.Close()
 			return nil, errors.New("上游未接受客户端子协议")
 		}
-		return &wsUpstream{conn: connection, turns: make(map[string]*wsTurn), connectionID: connectionID}, nil
+		// 链路头要在清除之前读取，清除后无法再判断相邻节点是否已记录。
+		linked := linkedResponse(response.Header)
+		chain.ClearHeaders(response.Header)
+		return &wsUpstream{conn: connection, turns: make(map[string]*wsTurn), chain: outgoing, linkedDown: linked}, nil
 	}
 
 	readUpstream := func(upstream *wsUpstream) {
@@ -206,7 +228,7 @@ func (d Direct) serveResponsesWebSocket(w http.ResponseWriter, req *http.Request
 				turn.recorder.FirstResponse()
 				_, _ = io.Copy(io.Discard, turn.recorder.ResponseBody(bytes.NewReader(payload)))
 				// 保存解压后的原始消息；SSE 合并所需的格式由服务端展示层构造。
-				if !turn.linked {
+				if !turn.upstream.linkedDown {
 					record(turn.id, "response.body_chunk", struct{}{}, append(append([]byte(nil), payload...), '\n'))
 				}
 				if turn.restore {
@@ -259,15 +281,15 @@ func (d Direct) serveResponsesWebSocket(w http.ResponseWriter, req *http.Request
 			active := current
 			mu.Unlock()
 			if active == nil {
-				// 非 Responses 消息仍须转发，不能因缺少模型字段而丢弃；没有上一轮时发往默认上游。
-				selection := d.Default
-				active, err = open(defaultURL(d.Default), selection, nil)
+				// 非 Responses 消息仍须转发，不能因缺少模型字段而丢弃；没有上一轮时发往握手路径选中的上游。
+				selection := pathSelection
+				active, err = open(pathTarget, selection, nil)
 				if err != nil {
 					d.OnError(errors.New("WebSocket 上游连接失败"))
 					return
 				}
 				mu.Lock()
-				connections[fmt.Sprintf("%s\x00%d", selection.Target, selection.RuleIndex)] = active
+				connections[fmt.Sprintf("%s\x00%d", pathTarget.String(), selection.RuleIndex)] = active
 				current = active
 				mu.Unlock()
 				startReader(active)
@@ -283,23 +305,20 @@ func (d Direct) serveResponsesWebSocket(w http.ResponseWriter, req *http.Request
 		turnMetrics := metrics.New()
 		selection := lastSelection
 		if model != "" {
-			selection = routing.Resolve(model, d.Rules)
-			if selection.RuleIndex < 0 {
-				selection = d.Default
-			} else if selection.Target == "" || selection.UpstreamKind == config.SSEInspectorKind {
-				// 规则只提供模型改写与请求头，地址和压缩沿用 SSEInspector 上游。
-				selection.Target, selection.UpstreamKind = d.Default.Target, d.Default.UpstreamKind
-				selection.WebSocketCompression = d.Default.WebSocketCompression
+			// 使用原始路径匹配，避免握手剥离前缀后模型规则不再命中。
+			resolved, _, resolvedOK := resolveTarget(w, originalRequest, model, d.Rules)
+			if !resolvedOK {
+				// 未命中规则：没有可去的上游，关闭连接让调用方得到明确失败。
+				_ = client.Close()
+				return
 			}
+			selection = resolved
 			lastModel, lastSelection = model, selection
 		} else {
 			model = lastModel
-		}
-		if d.ResolveHeaders != nil {
-			selection.Headers, err = d.ResolveHeaders(selection)
-			if err != nil {
-				d.OnError(errors.New("请求头配置解密失败"))
-				return
+			// 从未出现过模型名时沿用握手路径选中的上游。
+			if lastSelection.RuleIndex < 0 {
+				selection = pathSelection
 			}
 		}
 		target, err := url.Parse(selection.Target)
@@ -307,7 +326,7 @@ func (d Direct) serveResponsesWebSocket(w http.ResponseWriter, req *http.Request
 			d.OnError(errors.New("上游地址无效"))
 			return
 		}
-		// 相同地址但不同请求头规则必须使用各自握手，避免凭据串用。
+		// 同一地址的不同规则可能配置了不同的压缩方式，应分别协商。
 		key := fmt.Sprintf("%s\x00%d", target.String(), selection.RuleIndex)
 		mu.Lock()
 		upstream := connections[key]
@@ -328,35 +347,31 @@ func (d Direct) serveResponsesWebSocket(w http.ResponseWriter, req *http.Request
 		mu.Lock()
 		current = upstream
 		mu.Unlock()
-		id := ""
-		var idErr error
-		if upstream.connectionID != "" {
-			upstream.turnCount++
-			id = fmt.Sprintf("%s:%d", upstream.connectionID, upstream.turnCount)
-		} else {
-			id, idErr = d.NewID()
-		}
-		if idErr != nil || id == "" {
-			d.OnError(errors.New("生成请求标识失败"))
-			return
-		}
-		turn := &wsTurn{id: id, model: model,
-			restore: selection.RestoreResponseModel && model != "", linked: upstream.connectionID != "", recorder: turnMetrics}
+		upstream.turnCount++
+		id := fmt.Sprintf("%s:%d", upstream.chain.Trace, upstream.turnCount)
+		turn := &wsTurn{id: id, model: model, turnNumber: upstream.turnCount,
+			restore: selection.RestoreResponseModel && model != "", upstream: upstream, recorder: turnMetrics}
 		mu.Lock()
 		if previous := upstream.turns[event.StreamID]; previous != nil {
 			finish(previous, true)
 		}
 		upstream.turns[event.StreamID] = turn
 		upstream.latest = turn
-		if turn.linked {
-			record(id, "request.started", map[string]any{"mode": "through_sseinspector", "protocol": "websocket"}, nil)
-		} else {
-			record(id, "request.started", map[string]any{"method": "WS", "path": req.URL.RequestURI(),
-				"timestamp": time.Now().UTC().Format(time.RFC3339Nano), "upstream": target.String(),
-				"headers": req.Header, "mode": "direct_report", "protocol": "websocket"}, nil)
+		start := map[string]any{"method": "WS", "path": req.URL.RequestURI(),
+			"timestamp": time.Now().UTC().Format(time.RFC3339Nano), "upstream": target.String(),
+			"headers": recordedRequestHeaders(req), "mode": "direct_report", "protocol": "websocket",
+			"trace_id": id}
+		startMetadata, startErr := json.Marshal(start)
+		if startErr != nil {
+			d.OnError(errors.New("WebSocket 请求录制元数据无效"))
+			return
+		}
+		// 与 HTTP 相同：完整采集先暂缓，归属在握手阶段已确定，结束时转换为指标或释放。
+		if err := d.Recorder.RecordHeld(id, "request.started", string(startMetadata), nil); err != nil {
+			reportOnce.Do(func() { d.OnError(errors.New("WebSocket 请求录制不可用")) })
 		}
 		_, _ = io.Copy(io.Discard, turn.recorder.RequestBody(bytes.NewReader(payload)))
-		if !turn.linked {
+		if !upstream.linkedDown {
 			record(id, "request.body_chunk", struct{}{}, payload)
 			record(id, "request.body_completed", struct{}{}, nil)
 			record(id, "response.started", map[string]any{"status": 101, "headers": map[string]string{}}, nil)

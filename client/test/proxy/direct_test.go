@@ -24,14 +24,14 @@ import (
 
 	"github.com/gorilla/websocket"
 	"sseinspector/client/src/capture"
+	"sseinspector/client/src/chain"
 	"sseinspector/client/src/proxy"
 	"sseinspector/client/src/queue"
-	"sseinspector/client/src/routing"
 	"sseinspector/client/src/vault"
 )
 
-// 中转 WebSocket 以连接标识和轮次上报指标，避免与服务端记录重复。
-func TestWebSocketThroughRecordsLinkedMetrics(t *testing.T) {
+// WebSocket 转发携带链路版本标识；未识别节点时保留完整记录上报。
+func TestWebSocketSendsChainHeadersAndRecordsEvents(t *testing.T) {
 	const connectionID = "1234567890abcdef1234567890abcdef"
 	seen := make(chan http.Header, 1)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -63,8 +63,8 @@ func TestWebSocketThroughRecordsLinkedMetrics(t *testing.T) {
 	transport.DisableCompression = true
 	defer transport.CloseIdleConnections()
 	finished := make(chan struct{})
-	direct := proxy.Direct{Transport: transport, Recorder: recorder, SSEInspectorToken: "test-token", SSEInspectorURL: target,
-		Default: serverUpstream(target), NewID: func() (string, error) { return connectionID, nil },
+	direct := proxy.Direct{Transport: transport, Recorder: recorder, Rules: rootRules(target),
+		NewID:   func() (string, error) { return connectionID, nil },
 		OnError: func(err error) { t.Errorf("代理错误: %v", err) }}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { direct.ServeHTTP(w, r); close(finished) }))
 	defer server.Close()
@@ -82,33 +82,45 @@ func TestWebSocketThroughRecordsLinkedMetrics(t *testing.T) {
 	_ = client.Close()
 	<-finished
 	headers := <-seen
-	if headers.Get("X-SSEI-Client-Token") != "test-token" || headers.Get("X-SSEI-Client-Connection-ID") != connectionID {
-		t.Fatal("中转握手缺少关联信息")
+	if headers.Get("X-Ssei-Protocol") != "1" || !chain.ValidTrace(headers.Get("X-Ssei-Trace")) || headers.Get("X-Ssei-Hop") != "0" {
+		t.Fatal("转发握手缺少链路标识")
 	}
 	recorder.CloseInput()
 	if err := recorder.Run(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	id := connectionID + ":1"
-	first, err := q.Next(context.Background())
-	if err != nil || first.RequestID != id || first.Kind != "request.started" || !strings.Contains(first.Metadata, `"through_sseinspector"`) {
-		t.Fatalf("关联事件错误: %+v %v", first, err)
+	id := headers.Get("X-Ssei-Trace") + ":1"
+	var kinds []string
+	for {
+		event, nextErr := q.Next(context.Background())
+		if errors.Is(nextErr, sql.ErrNoRows) {
+			break
+		}
+		if nextErr != nil {
+			t.Fatal(nextErr)
+		}
+		if event.RequestID != id {
+			t.Fatalf("请求标识错误: %+v", event)
+		}
+		if event.Sequence == 0 && (event.Kind != "request.started" || !strings.Contains(event.Metadata, `"direct_report"`)) {
+			t.Fatalf("关联事件错误: %+v", event)
+		}
+		kinds = append(kinds, event.Kind)
+		if err := q.Acknowledge(context.Background(), id, event.Sequence); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if err := q.Acknowledge(context.Background(), id, first.Sequence); err != nil {
-		t.Fatal(err)
-	}
-	last, err := q.Next(context.Background())
-	if err != nil || last.RequestID != id || last.Kind != "metrics.completed" {
-		t.Fatalf("指标事件错误: %+v %v", last, err)
+	if len(kinds) < 6 || kinds[len(kinds)-1] != "metrics.completed" {
+		t.Fatalf("录制事件顺序无效: %v", kinds)
 	}
 }
 
-// 经 SSEInspector 转发时，只上报指标并使用相同标识关联服务端记录。
-func TestThroughRecordsLinkedMetrics(t *testing.T) {
+// HTTP 转发携带链路标识；普通上游不返回节点声明时保留完整记录上报。
+func TestHTTPSendsChainHeadersAndRecordsEvents(t *testing.T) {
 	const requestID = "1234567890abcdef1234567890abcdef"
 	seen := make(chan string, 1)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		seen <- r.Header.Get("X-SSEI-Client-Request-ID")
+		seen <- r.Header.Get("X-Ssei-Trace")
 		_, _ = io.Copy(io.Discard, r.Body)
 		_, _ = w.Write([]byte("response"))
 	}))
@@ -127,8 +139,8 @@ func TestThroughRecordsLinkedMetrics(t *testing.T) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.DisableCompression = true
 	defer transport.CloseIdleConnections()
-	server := httptest.NewServer(proxy.Through{Target: target, Transport: transport, ClientToken: "test-token", Default: serverUpstream(target), Recorder: recorder,
-		NewID: func() (string, error) { return requestID, nil }, OnError: func(err error) { t.Errorf("代理错误: %v", err) }})
+	server := httptest.NewServer(proxy.Through{Direct: &proxy.Direct{Transport: transport, Recorder: recorder, Rules: rootRules(target),
+		NewID: func() (string, error) { return requestID, nil }, OnError: func(err error) { t.Errorf("代理错误: %v", err) }}})
 	defer server.Close()
 	response, err := server.Client().Post(server.URL+"/v1/responses", "application/json", strings.NewReader(`{"model":"test"}`))
 	if err != nil {
@@ -139,34 +151,46 @@ func TestThroughRecordsLinkedMetrics(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = response.Body.Close()
-	if got := <-seen; got != requestID {
-		t.Fatalf("关联标识错误: %s", got)
+	trace := <-seen
+	if !chain.ValidTrace(trace) {
+		t.Fatalf("关联标识错误: %s", trace)
 	}
 	recorder.CloseInput()
 	if err := recorder.Run(context.Background()); err != nil {
 		t.Fatal(err)
-	}
-	first, err := q.Next(context.Background())
-	if err != nil || first.Kind != "request.started" {
-		t.Fatalf("请求开始事件错误: %v", err)
-	}
-	if err := q.Acknowledge(context.Background(), requestID, first.Sequence); err != nil {
-		t.Fatal(err)
-	}
-	last, err := q.Next(context.Background())
-	if err != nil || last.Kind != "metrics.completed" {
-		t.Fatalf("指标事件错误: %v", err)
 	}
 	var metrics struct {
 		Total         int64 `json:"total_ns"`
 		RequestBytes  int64 `json:"request_bytes"`
 		ResponseBytes int64 `json:"response_bytes"`
 	}
-	if err := json.Unmarshal([]byte(last.Metadata), &metrics); err != nil {
-		t.Fatal(err)
+	var kinds []string
+	for {
+		event, nextErr := q.Next(context.Background())
+		if errors.Is(nextErr, sql.ErrNoRows) {
+			break
+		}
+		if nextErr != nil {
+			t.Fatal(nextErr)
+		}
+		if event.RequestID != requestID {
+			t.Fatalf("请求标识错误: %+v", event)
+		}
+		if event.Sequence == 0 && (event.Kind != "request.started" || !strings.Contains(event.Metadata, `"trace_id"`)) {
+			t.Fatalf("请求开始事件错误: %+v", event)
+		}
+		kinds = append(kinds, event.Kind)
+		if event.Kind == "metrics.completed" {
+			if err := json.Unmarshal([]byte(event.Metadata), &metrics); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := q.Acknowledge(context.Background(), requestID, event.Sequence); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if metrics.Total <= 0 || metrics.RequestBytes == 0 || metrics.ResponseBytes == 0 {
-		t.Fatalf("指标不完整: %+v", metrics)
+	if len(kinds) < 5 || kinds[len(kinds)-1] != "metrics.completed" || metrics.Total <= 0 || metrics.RequestBytes == 0 || metrics.ResponseBytes == 0 {
+		t.Fatalf("录制事件或指标不完整: %v %+v", kinds, metrics)
 	}
 }
 
@@ -193,7 +217,7 @@ func TestDirectPreservesEncodedBodiesAndRecordsEvents(t *testing.T) {
 			t.Error("逐跳头泄露到上游")
 		}
 		if r.Header.Get("Authorization") != "Bearer replacement" {
-			t.Error("认证覆盖未生效")
+			t.Error("认证请求头解密未生效")
 		}
 		w.Header().Set("Content-Encoding", "gzip")
 		_, _ = w.Write(wire)
@@ -218,12 +242,12 @@ func TestDirectPreservesEncodedBodiesAndRecordsEvents(t *testing.T) {
 	transport.DisableCompression = true
 	defer transport.CloseIdleConnections()
 	var captureError error
-	handler := proxy.Direct{Default: directUpstream(target), SSEInspectorURL: target, Transport: transport, Recorder: recorder,
-		Rules: []routing.Rule{{Enabled: true, ModelPattern: "*", Headers: []routing.HeaderRule{
-			{Name: "Authorization", Mode: "set", Value: "Bearer replacement"},
-			{Name: "X-Internal-Hop", Mode: "set", Value: "configured"},
-		}}},
-		NewID: func() (string, error) { return "request", nil }, OnError: func(err error) { captureError = err }}
+	handler := proxy.Direct{Rules: rootRules(target), Transport: transport, Recorder: recorder,
+		NewID: func() (string, error) { return "request", nil }, OnError: func(err error) { captureError = err },
+		DecryptHeaders: func(header http.Header) error {
+			header.Set("Authorization", "Bearer replacement")
+			return nil
+		}}
 	served := make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		handler.ServeHTTP(w, r)
@@ -288,7 +312,7 @@ func TestDirectPreservesEncodedBodiesAndRecordsEvents(t *testing.T) {
 
 func TestDirectRejectsAutomaticDecompression(t *testing.T) {
 	target, _ := url.Parse("http://127.0.0.1")
-	handler := proxy.Direct{Default: directUpstream(target), Transport: http.DefaultTransport.(*http.Transport).Clone(), Recorder: capture.New(nil),
+	handler := proxy.Direct{Rules: rootRules(target), Transport: http.DefaultTransport.(*http.Transport).Clone(), Recorder: capture.New(nil),
 		NewID: func() (string, error) { return "request", nil }, OnError: func(error) {}}
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/", nil))
@@ -324,7 +348,7 @@ func TestDirectMarksIncompleteResponse(t *testing.T) {
 	defer transport.CloseIdleConnections()
 	var mu sync.Mutex
 	var failures int
-	handler := proxy.Direct{Default: directUpstream(target), SSEInspectorURL: target, Transport: transport, Recorder: recorder,
+	handler := proxy.Direct{Rules: rootRules(target), Transport: transport, Recorder: recorder,
 		NewID: func() (string, error) { return "request", nil }, OnError: func(error) { mu.Lock(); failures++; mu.Unlock() }}
 	served := make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -401,7 +425,7 @@ func TestDirectStreamsSSEBeforeUpstreamCompletes(t *testing.T) {
 	transport.DisableCompression = true
 	defer transport.CloseIdleConnections()
 	served := make(chan struct{})
-	handler := proxy.Direct{Default: directUpstream(target), SSEInspectorURL: target, Transport: transport, Recorder: recorder,
+	handler := proxy.Direct{Rules: rootRules(target), Transport: transport, Recorder: recorder,
 		NewID: func() (string, error) { return "request", nil }, OnError: func(error) { t.Error("代理或录制失败") }}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer close(served)
@@ -473,8 +497,10 @@ func TestDirectSkipsModelRewriteWithoutBodyAndRecordsOriginalBytes(t *testing.T)
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.DisableCompression = true
 	defer transport.CloseIdleConnections()
-	handler := proxy.Direct{Default: directUpstream(target), SSEInspectorURL: target, Transport: transport, Recorder: recorder,
-		Rules: []routing.Rule{{Enabled: true, ModelPattern: "*", ModelRewrite: "upstream-model"}},
+	rules := rootRules(target)
+	rules[0].Prefix = ""
+	rules[0].ModelRewrite = "upstream-model"
+	handler := proxy.Direct{Rules: rules, Transport: transport, Recorder: recorder,
 		NewID: requestCounter(), OnError: func(err error) { t.Error(err) }}
 	// 响应返回时 handler 的 defer 可能尚未执行；等待它结束再关闭录制器，避免把正常的收尾误判为失败。
 	var served sync.WaitGroup

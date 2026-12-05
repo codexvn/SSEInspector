@@ -151,6 +151,8 @@ export function createWsConnectionCapture(
         startedAt: at,
         timestamp: new Date(at).toISOString(),
         streamId: laneId || undefined,
+        // 每个 turn 使用独立链路标识：客户端按 <trace>:<轮次> 汇总指标，两头必须同形。
+        chainTraceId: metadata.chainTraceId === undefined ? undefined : `${metadata.chainTraceId}:${turnCounter}`,
       },
     });
     hooks.dispatch({ type: 'capture.request_chunk', id: turn.turnId, chunk: payload });

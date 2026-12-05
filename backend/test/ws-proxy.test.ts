@@ -89,6 +89,7 @@ interface ClientConnection {
   socket: import('node:net').Socket;
   messages: unknown[];
   send(payload: Buffer): void;
+  headers?: IncomingHttpHeaders;
 }
 
 /** 手工 WebSocket 客户端：http.request 发起升级，升级成功后可收发原始帧 */
@@ -107,11 +108,12 @@ function dial(port: number, requestPath: string, extraHeaders: Record<string, st
         ...extraHeaders,
       },
     });
-    req.on('upgrade', (_res, socket) => {
+    req.on('upgrade', (res, socket) => {
       const connection: ClientConnection = {
         socket,
         messages: [],
         send: payload => socket.write(payload),
+        headers: res.headers,
       };
       const parser = createWebSocketFrameParser({ allowCompression: true });
       socket.on('data', chunk => {
@@ -326,6 +328,7 @@ async function main(): Promise<void> {
   initRouting({ cliUpstream: `http://127.0.0.1:${upstreamPort}`, filePath: routingFile });
   replaceRoutingConfig({
     defaultUpstream: `http://127.0.0.1:${upstreamPort}`,
+    defaultCompression: { request: null, response: [], returnCompressed: false, websocket: false },
     routes: [
       { id: 'ws-b', name: '第二上游', enabled: true, prefix: '/other', upstream: `http://127.0.0.1:${upstreamBPort}` },
     ],
@@ -347,6 +350,9 @@ async function main(): Promise<void> {
   // ---- 场景 C：完整桥接与录制 ----
   const client = await dial(proxyPort, '/v1/responses?x=1', {
     'sec-websocket-extensions': 'permessage-deflate; client_max_window_bits',
+    'x-ssei-protocol': '1',
+    'x-ssei-trace': '0123456789abcdef0123456789abcdef',
+    'x-ssei-hop': '0',
     cookie: 'first=1; X-Inspector-Session-3001=secret; second=2',
   });
   client.send(compressedJsonFrame({ type: 'response.create', stream_id: 't1', model: 'gpt-test' }, true));
@@ -363,6 +369,8 @@ async function main(): Promise<void> {
   assert.equal(upstreamHeaders.authorization, 'Bearer test-token');
   assert.equal(upstreamHeaders.cookie, 'first=1; second=2');
   assert.equal(upstreamHeaders['sec-websocket-extensions'], 'permessage-deflate; client_max_window_bits');
+  assert.equal(upstreamHeaders['x-ssei-protocol'], undefined, '链路私有头不能透传给上游');
+  assert.equal(client.headers?.['x-ssei-node'], 'server', '透传桥应在 101 响应声明节点身份');
 
   // 录制：连接级 ws_open 元数据正确（按路径排除场景 F 的分流连接）
   assert.equal(observation.opens.filter(open => open.path === '/v1/responses').length, 1);
@@ -373,7 +381,7 @@ async function main(): Promise<void> {
   assert.equal(open.path, '/v1/responses');
   assert.equal(open.apiType, 'openai');
   assert.equal(open.apiEndpoint, 'openai-responses');
-  assert.equal(open.requestHeaders.authorization, 'Bearer test-token');
+  assert.equal(open.requestHeaders.authorization, 'Bearer …');
 
   // 录制：两个方向的 tee 字节都能完整解析回帧
   await waitFor(() => (parseTextEvents(concatDir('response')).length >= 2 ? true : undefined));

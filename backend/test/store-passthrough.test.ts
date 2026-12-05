@@ -72,6 +72,20 @@ async function main(): Promise<void> {
     assert.equal(detail?.path, '/v1/models');
     assert.equal(detail?.method, 'GET');
 
+    // 链路数据按需初始化；详情查询在未初始化及各段乱序到达时均应正常工作。
+    const { initializeClientSyncJournal } = await import('../src/recorder/client-sync-journal');
+    await initializeClientSyncJournal(AppDataSource);
+    const traceId = '0123456789abcdef0123456789abcdef';
+    await AppDataSource.query('INSERT INTO client_sync_chain_records (trace_id, record_id) VALUES (?, ?)', [traceId, 'pt-1']);
+    await AppDataSource.query('INSERT INTO client_sync_chain_metrics (trace_id, client_id, epoch, request_id, hop, metrics) VALUES (?, ?, ?, ?, ?, ?)',
+      [traceId, 'second', 'epoch', 'two', 1, JSON.stringify({ total_ns: 2000000, request_bytes: 17 })]);
+    await AppDataSource.query('INSERT INTO client_sync_chain_metrics (trace_id, client_id, epoch, request_id, hop, metrics) VALUES (?, ?, ?, ?, ?, ?)',
+      [traceId, 'first', 'epoch', 'one', 0, JSON.stringify({ total_ns: 1000000, response_bytes: 23 })]);
+    const chainDetail = await getById('pt-1');
+    assert.deepEqual(chainDetail?.clientTimings?.map(item => [item.clientId, item.hop, item.totalMs]), [['first', 0, 1], ['second', 1, 2]]);
+    assert.equal(chainDetail?.clientTimings?.[0].responseBytes, 23);
+    assert.equal(chainDetail?.clientTimings?.[1].requestBytes, 17);
+
     const page = await getAll(1, 10, 'passthrough') as {
       items: Array<{ id: string; apiType: string; apiEndpoint: string; preview: string }>;
       counts?: { openai: number; anthropic: number; passthrough: number; streaming: number; error: number };

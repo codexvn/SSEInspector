@@ -20,6 +20,7 @@ import (
 
 	"sseinspector/client/src/config"
 	"sseinspector/client/src/queue"
+	"sseinspector/client/src/routing"
 	"sseinspector/client/src/vault"
 )
 
@@ -125,7 +126,8 @@ func TestInitializeEncryptedConfig(t *testing.T) {
 	cliDir := t.TempDir()
 	cli := c
 	cli.Listen, cli.SyncURL = listen, "https://127.0.0.1:1"
-	cli.Upstreams = []config.Upstream{{ID: "sseinspector", Name: "SSEInspector", URL: upstream.URL, Kind: config.SSEInspectorKind, RequestCompression: "zstd"}}
+	cli.Upstreams = []config.Upstream{{ID: "sseinspector", Name: "SSEInspector", URL: upstream.URL, RequestCompression: "zstd"}}
+	cli.Rules = []routing.Rule{{Enabled: true, Prefix: "/", UpstreamID: "sseinspector"}}
 	cli.MasterFile, cli.QueueFile = filepath.Join(cliDir, "master.gpg"), filepath.Join(cliDir, "queue.db")
 	cli.Generation, cli.SyncToken = "", vault.Secret{}
 	template, err := json.Marshal(cli)

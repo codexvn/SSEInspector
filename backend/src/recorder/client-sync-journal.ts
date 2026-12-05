@@ -25,19 +25,52 @@ export interface ClientSyncReceipt {
   missing: Array<{ from: number; to: number }>;
 }
 
+/** 在线判定只依据服务端最近一次收到心跳或上报的时间；空闲超过该时长即视为离线。 */
+export const CLIENT_SYNC_ONLINE_WINDOW_MS = 90_000;
+
+export interface ClientSyncFailure {
+  requestId: string;
+  error: string;
+  failedAt: number;
+}
+
 /** 统计已接收请求的处理状态，不包含正文或认证信息。 */
-export async function clientSyncStatus(db: DataSource): Promise<Array<{ clientId: string; pending: number; completed: number; failed: number }>> {
-  return db.query(`SELECT r.client_id AS clientId,
+export async function clientSyncStatus(db: DataSource): Promise<Array<{
+  clientId: string; pending: number; completed: number; failed: number; lastSeenAt: number | null;
+}>> {
+  // 先按客户端聚合请求状态，再与在线信息合并；两者按 client_id 一对一，不会放大计数。
+  // 以心跳表补上尚未上报过请求的客户端：在线状态独立于请求记录，不能因为请求被清理就消失。
+  return db.query(`SELECT c.client_id AS clientId,
+    COALESCE(s.pending, 0) AS pending, COALESCE(s.completed, 0) AS completed, COALESCE(s.failed, 0) AS failed,
+    p.last_seen_at AS lastSeenAt
+    FROM (SELECT client_id FROM client_sync_requests UNION SELECT client_id FROM client_sync_presence) c
+    LEFT JOIN (SELECT r.client_id,
     SUM(CASE WHEN m.state IS NULL OR m.state = 'retry' THEN 1 ELSE 0 END) AS pending,
     SUM(CASE WHEN m.state = 'completed' THEN 1 ELSE 0 END) AS completed,
     SUM(CASE WHEN m.state = 'failed' THEN 1 ELSE 0 END) AS failed
     FROM client_sync_requests r LEFT JOIN client_sync_materializations m USING (client_id, epoch, request_id)
-    GROUP BY r.client_id`);
+    GROUP BY r.client_id) s ON s.client_id = c.client_id
+    LEFT JOIN client_sync_presence p ON p.client_id = c.client_id`);
+}
+
+/**
+ * 记录客户端最近一次联系。心跳不进入事件日志，也不产生确认序号；
+ * 调用方必须已通过令牌认证，clientId 不能来自请求体。
+ */
+export async function touchClientSyncPresence(db: DataSource, clientId: string, at: number): Promise<void> {
+  await db.query(`INSERT INTO client_sync_presence (client_id, last_seen_at) VALUES (?, ?)
+    ON CONFLICT (client_id) DO UPDATE SET last_seen_at = excluded.last_seen_at`, [clientId, at]);
+}
+
+/** 按客户端列出当前失败记录及服务端记录的原因；原因文本不含正文或凭据。 */
+export async function clientSyncFailures(db: DataSource, clientId: string): Promise<ClientSyncFailure[]> {
+  return db.query(`SELECT request_id AS requestId, error, failed_at AS failedAt FROM client_sync_materializations
+    WHERE client_id = ? AND state = 'failed' ORDER BY failed_at DESC, request_id`, [clientId]);
 }
 
 /** 保留接收日志和标记，将处理失败的请求重新交给恢复流程。 */
 export async function retryClientSyncFailures(db: DataSource, clientId: string): Promise<number> {
-  await db.query("UPDATE client_sync_materializations SET state = 'retry', error = NULL WHERE client_id = ? AND state = 'failed'", [clientId]);
+  await db.query("UPDATE client_sync_materializations SET state = 'retry', error = NULL, failed_at = NULL WHERE client_id = ? AND state = 'failed'", [clientId]);
   const rows: Array<{ count: number }> = await db.query('SELECT changes() AS count');
   return rows[0].count;
 }
@@ -80,9 +113,28 @@ export async function initializeClientSyncJournal(db: DataSource): Promise<void>
     record_id TEXT, state TEXT NOT NULL, error TEXT,
     PRIMARY KEY (client_id, epoch, request_id)
   )`);
+  await db.query(`CREATE TABLE IF NOT EXISTS client_sync_presence (
+    client_id TEXT PRIMARY KEY, last_seen_at INTEGER NOT NULL
+  )`);
+  const materializationColumns: Array<{ name: string }> = await db.query("PRAGMA table_info(client_sync_materializations)");
+  if (!materializationColumns.some(column => column.name === 'failed_at')) {
+    await db.query('ALTER TABLE client_sync_materializations ADD COLUMN failed_at INTEGER');
+  }
   // 客户端与服务端各自使用单调时钟，指标按记录关联，不直接相减。
   await db.query(`CREATE TABLE IF NOT EXISTS client_sync_linked_metrics (
     record_id TEXT PRIMARY KEY, metrics TEXT NOT NULL
+  )`);
+  // 每段客户端独立上报，按链路标识与已认证的客户端身份保留指标，避免后到的一段覆盖前一段。
+  await db.query(`CREATE TABLE IF NOT EXISTS client_sync_chain_metrics (
+    trace_id TEXT NOT NULL, client_id TEXT NOT NULL, epoch TEXT NOT NULL,
+    request_id TEXT NOT NULL, hop INTEGER NOT NULL, metrics TEXT NOT NULL,
+    PRIMARY KEY (client_id, epoch, request_id)
+  )`);
+  await db.query('CREATE INDEX IF NOT EXISTS idx_client_sync_chain_metrics_trace ON client_sync_chain_metrics (trace_id, hop)');
+  // 链路记录可能晚于指标到达，因此映射与分段指标分开持久化。
+  await db.query(`CREATE TABLE IF NOT EXISTS client_sync_chain_records (
+    trace_id TEXT PRIMARY KEY, record_id TEXT NOT NULL UNIQUE,
+    FOREIGN KEY (record_id) REFERENCES requests(id) ON DELETE CASCADE
   )`);
   // 空文件名的附加库仅属于当前连接，关闭时自动清理；不改动连接的 temp_store。
   const attached: Array<{ name: string }> = await db.query('PRAGMA database_list');

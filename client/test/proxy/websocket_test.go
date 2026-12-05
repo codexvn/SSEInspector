@@ -1,6 +1,12 @@
 package proxy_test
 
 import (
+	"context"
+	"database/sql"
+	"errors"
+	"path/filepath"
+	"time"
+
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -12,8 +18,11 @@ import (
 	"github.com/gorilla/websocket"
 
 	"sseinspector/client/src/capture"
+	"sseinspector/client/src/chain"
 	"sseinspector/client/src/proxy"
+	"sseinspector/client/src/queue"
 	"sseinspector/client/src/routing"
+	"sseinspector/client/src/vault"
 )
 
 // 每次 response.create 根据模型分流，后续省略模型的消息保留前一轮会话。
@@ -22,6 +31,9 @@ func TestResponsesWebSocketRoutesAndRestoresModel(t *testing.T) {
 	server := func(label string) *httptest.Server {
 		upgrader := websocket.Upgrader{EnableCompression: true}
 		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.RequestURI() != "/v1/responses?test=1" {
+				t.Errorf("转发路径或查询参数不正确: %s", r.URL.RequestURI())
+			}
 			seen <- label + ":" + r.Header.Get("Sec-WebSocket-Extensions")
 			conn, err := upgrader.Upgrade(w, r, nil)
 			if err != nil {
@@ -59,24 +71,25 @@ func TestResponsesWebSocketRoutesAndRestoresModel(t *testing.T) {
 	defer first.Close()
 	second := server("second")
 	defer second.Close()
-	target, _ := url.Parse(first.URL)
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.DisableCompression = true
 	defer transport.CloseIdleConnections()
 	var sequence atomic.Int32
-	def := directUpstream(target)
-	def.WebSocketCompression = true
-	direct := proxy.Direct{Default: def, SSEInspectorURL: target, Transport: transport, Recorder: capture.New(nil),
+
+	direct := proxy.Direct{Transport: transport, Recorder: capture.New(nil),
 		NewID:   func() (string, error) { return string(rune('a' + sequence.Add(1))), nil },
 		OnError: func(err error) { t.Errorf("代理错误: %v", err) },
 		Rules: []routing.Rule{
-			{Enabled: true, ModelPattern: "alias-a", ModelRewrite: "actual-a", RestoreResponseModel: true},
-			{Enabled: true, ModelPattern: "alias-b", ModelRewrite: "actual-b", Target: second.URL, RestoreResponseModel: true, WebSocketCompression: true},
+			// 两条模型规则各自声明目标地址与压缩设置，验证连接内的逐轮选路。
+			// 握手阶段只按路径选择，带模型名的轮次仍按原始路径与模型选择。
+			{Enabled: true, Prefix: "/outer", ModelPattern: "alias-a", ModelRewrite: "actual-a", Target: first.URL, RestoreResponseModel: true, WebSocketCompression: true},
+			{Enabled: true, Prefix: "/outer", ModelPattern: "alias-b", ModelRewrite: "actual-b", Target: second.URL, RestoreResponseModel: true, WebSocketCompression: true},
+			{Enabled: true, Prefix: "/outer", Target: first.URL, WebSocketCompression: true},
 		}}
 	proxyServer := httptest.NewServer(direct)
 	defer proxyServer.Close()
 	dialer := websocket.Dialer{EnableCompression: true}
-	conn, response, err := dialer.Dial("ws"+strings.TrimPrefix(proxyServer.URL, "http")+"/v1/responses", nil)
+	conn, response, err := dialer.Dial("ws"+strings.TrimPrefix(proxyServer.URL, "http")+"/outer/v1/responses?test=1", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -114,6 +127,88 @@ func TestResponsesWebSocketRoutesAndRestoresModel(t *testing.T) {
 	}
 }
 
+// 普通 WebSocket 转发路径同样参与链路识别：上游收到本段链路头，客户端收到未识别节点的完整上报。
+func TestPlainWebSocketSendsChainHeaders(t *testing.T) {
+	seen := make(chan http.Header, 1)
+	upgrader := websocket.Upgrader{EnableCompression: true}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen <- r.Header.Clone()
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		for {
+			if _, _, readErr := conn.ReadMessage(); readErr != nil {
+				return
+			}
+			if conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"event"}`)) != nil {
+				return
+			}
+		}
+	}))
+	defer upstream.Close()
+	target, _ := url.Parse(upstream.URL)
+	ctx := context.Background()
+	master, err := vault.GenerateMaster()
+	if err != nil {
+		t.Fatal(err)
+	}
+	q, err := queue.Open(ctx, filepath.Join(t.TempDir(), "queue.db"), master, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer q.Close()
+	recorder := capture.New(q)
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.DisableCompression = true
+	defer transport.CloseIdleConnections()
+	direct := proxy.Direct{Rules: rootRules(target), Transport: transport, Recorder: recorder,
+		NewID:   func() (string, error) { return "0123456789abcdef", nil },
+		OnError: func(err error) { t.Errorf("代理错误: %v", err) }}
+	proxyServer := httptest.NewServer(direct)
+	defer proxyServer.Close()
+	dialer := websocket.Dialer{EnableCompression: true}
+	conn, response, err := dialer.Dial("ws"+strings.TrimPrefix(proxyServer.URL, "http")+"/v1/events", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	headers := <-seen
+	if headers.Get("X-Ssei-Protocol") != "1" || !chain.ValidTrace(headers.Get("X-Ssei-Trace")) || headers.Get("X-Ssei-Hop") != "0" {
+		t.Fatalf("普通 WebSocket 上游未收到链路头: %v", headers)
+	}
+	if response.Header.Get("X-Ssei-Node") != "" {
+		t.Fatal("未识别节点不应向客户端声明链路身份")
+	}
+	if err := conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"ping"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = conn.ReadMessage(); err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.Close()
+	time.Sleep(100 * time.Millisecond)
+	recorder.CloseInput()
+	if err := recorder.Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		event, nextErr := q.Next(ctx)
+		if errors.Is(nextErr, sql.ErrNoRows) {
+			break
+		}
+		if nextErr != nil {
+			t.Fatal(nextErr)
+		}
+		if event.RequestID != "0123456789abcdef" {
+			t.Fatalf("普通 WebSocket 记录标识错误: %+v", event)
+		}
+		if err := q.Acknowledge(ctx, event.RequestID, event.Sequence); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 // 关闭压缩后，客户端主动提出的 permessage-deflate 不会被代理接受，也不会被转发到上游。
 func TestResponsesWebSocketCompressionDisabled(t *testing.T) {
 	extensions := make(chan string, 4)
@@ -141,7 +236,7 @@ func TestResponsesWebSocketCompressionDisabled(t *testing.T) {
 	transport.DisableCompression = true
 	defer transport.CloseIdleConnections()
 	var sequence atomic.Int32
-	direct := proxy.Direct{Default: directUpstream(target), SSEInspectorURL: target, Transport: transport, Recorder: capture.New(nil),
+	direct := proxy.Direct{Rules: rootRules(target), Transport: transport, Recorder: capture.New(nil),
 		NewID:   func() (string, error) { return string(rune('a' + sequence.Add(1))), nil },
 		OnError: func(err error) { t.Errorf("代理错误: %v", err) }}
 	proxyServer := httptest.NewServer(direct)

@@ -18,11 +18,16 @@ type Runner struct {
 	RetryNow  <-chan struct{}
 	OnError   func(error)
 	RetryBase time.Duration
+	Heartbeat time.Duration
+	Now       func() time.Time
 	// RetryMax 限制两次故障重试之间的间隔，不限制重试次数或持续时间。
 	RetryMax time.Duration
 }
 
-const defaultRetryMax = 30 * time.Second
+const (
+	defaultRetryMax  = 30 * time.Second
+	defaultHeartbeat = 30 * time.Second
+)
 
 // RequestError 标识需要处理的请求；错误不携带请求正文或凭据。
 type RequestError struct {
@@ -50,6 +55,15 @@ func (r Runner) Run(ctx context.Context) error {
 		maximum = base
 	}
 	delay := base
+	heartbeat := r.Heartbeat
+	if heartbeat <= 0 {
+		heartbeat = defaultHeartbeat
+	}
+	now := r.Now
+	if now == nil {
+		now = time.Now
+	}
+	lastContact := now()
 	notify := r.Notify
 	retryNow := r.RetryNow
 	blocked := make(map[string]struct{})
@@ -57,11 +71,13 @@ func (r Runner) Run(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		// 事件优先：队列里有待发送事件时先上报，心跳只在队列为空时发送。
 		event, err := r.Queue.NextExcluding(ctx, blocked)
 		if err == nil {
 			err = syncEvent(ctx, r.Queue, r.Sender, event)
 		}
 		if err == nil {
+			lastContact = now()
 			delay = base
 			continue
 		}
@@ -70,6 +86,38 @@ func (r Runner) Run(ctx context.Context) error {
 		}
 		if errors.Is(err, sql.ErrNoRows) {
 			delay = base
+			// 队列为空时按固定间隔发送心跳，服务端据此判定客户端在线。
+			// 心跳与事件上报共用故障退避：服务端不可达时不会在心跳路径上单独产生请求风暴。
+			if now().Sub(lastContact) >= heartbeat {
+				beatErr := r.Sender.Heartbeat(ctx)
+				if beatErr == nil {
+					lastContact = now()
+					continue
+				}
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				if r.OnError != nil {
+					r.OnError(beatErr)
+				}
+				var status *HTTPError
+				if errors.As(beatErr, &status) && status.Status < 500 && status.Status != 408 && status.Status != 429 {
+					return beatErr
+				}
+				// 退避期间仍监听新事件：事件到达时立即回到上报路径，心跳留到下一轮队列为空时再发。
+				retry, waitErr := wait(ctx, &notify, &retryNow, delay)
+				if waitErr != nil {
+					return waitErr
+				}
+				if retry {
+					delay = base
+				} else if delay <= maximum/2 {
+					delay *= 2
+				} else {
+					delay = maximum
+				}
+				continue
+			}
 			retry, waitErr := wait(ctx, &notify, &retryNow, time.Second)
 			if waitErr != nil {
 				return waitErr

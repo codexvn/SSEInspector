@@ -36,6 +36,35 @@ type HTTPError struct{ Status int }
 
 func (e *HTTPError) Error() string { return fmt.Sprintf("同步服务返回 HTTP %d", e.Status) }
 
+// Heartbeat 告知服务端客户端仍在运行；不携带事件，也不产生确认序号。
+// 服务端不可达时返回错误，由调用方按故障退避处理。
+func (s Sender) Heartbeat(ctx context.Context) error {
+	base, err := url.Parse(s.BaseURL)
+	if err != nil || (base.Scheme != "https" && base.Scheme != "http") || base.Host == "" || base.User != nil ||
+		base.RawQuery != "" || base.Fragment != "" || s.Client == nil || s.Token == "" || strings.ContainsAny(s.Token, "\r\n") {
+		return errors.New("同步服务配置无效")
+	}
+	endpoint := base.JoinPath("client-sync", "v1", "heartbeat")
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint.String(), http.NoBody)
+	if err != nil {
+		return fmt.Errorf("创建心跳请求失败: %w", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+s.Token)
+	req.Header.Set("Accept-Encoding", "identity")
+	client := *s.Client
+	// 同步凭据只发往配置的服务端，不跟随重定向。
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	response, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("连接同步服务失败: %w", err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusNoContent {
+		return &HTTPError{Status: response.StatusCode}
+	}
+	return nil
+}
+
 type manifest struct {
 	Version       int    `json:"version"`
 	Epoch         string `json:"epoch"`

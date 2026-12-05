@@ -169,6 +169,8 @@ export interface RecordedRequest {
   upstreamUrl: string;
   requestHeaders: Record<string, string>;
   credentialHash?: string;
+  /** 脱敏前计算的凭据简写，用于筛选下拉框显示。 */
+  credentialHint?: string;
   upstreamRequestEncoding?: string;
   clientResponseEncoding?: string;
   responseHeaders?: Record<string, string>;
@@ -204,6 +206,8 @@ export interface RecordedRequest {
   connectionReused?: boolean;
   /** 客户端至 SSEInspector 这一段的单调时钟指标。 */
   clientTiming?: { totalMs: number; dnsMs?: number; connectMs?: number; tlsMs?: number; requestSentMs?: number; firstByteMs?: number; requestBytes?: number; responseBytes?: number; connectionReused?: boolean };
+  /** 多客户端链路各段分别测得的指标，按请求经过顺序展示。 */
+  clientTimings?: Array<{ clientId: string; hop: number; totalMs: number; dnsMs?: number; connectMs?: number; tlsMs?: number; requestSentMs?: number; firstByteMs?: number; requestBytes?: number; responseBytes?: number; connectionReused?: boolean }>;
   /** 网络层累计字节（线上原始字节，压缩体按实际传输计）：请求方向 / 响应方向 */
   requestBytes?: number;
   responseBytes?: number;
@@ -225,6 +229,7 @@ export interface RecordedRequest {
 export interface RecordSummary {
   id: string;
   credentialHash?: string;
+  credentialHint?: string;
   timestamp: string;
   method: string;
   model: string;

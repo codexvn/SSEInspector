@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { DataSource } from 'typeorm';
+import { redactCredentialHeaders } from '../credential-redact';
 import { decompressBuffer } from '../body-decode';
 import { ENDPOINT_DEFINITIONS } from '../endpoints';
 import { serializeApiUsage } from '../api-usage';
@@ -127,6 +128,8 @@ async function buildRecord(db: DataSource, identity: Identity): Promise<{ record
       typeof initial.upstream !== 'string') throw new InvalidSyncEvent('同步请求信息无效');
   const requestHeaders = headers(initial.headers);
   const session = extractSessionId({ headers: requestHeaders });
+  // 凭据身份用上报的原始值计算，落库的请求头只保留开头和结尾。
+  const redacted = redactCredentialHeaders(requestHeaders);
   const path = initial.path.split('?', 1)[0];
   const definitions = ENDPOINT_DEFINITIONS.filter(definition => definition.routePattern.test(path));
   const endpoint = definitions.length === 1 ? definitions[0] : undefined;
@@ -174,7 +177,8 @@ async function buildRecord(db: DataSource, identity: Identity): Promise<{ record
   const record: RecordedRequest = {
     id: randomUUID(), timestamp: initial.timestamp, method: initial.method, path,
     upstreamUrl: initial.upstream, apiType: endpoint?.provider ?? ApiType.Passthrough, apiEndpoint,
-    requestHeaders, requestBody: request.parsed ?? null, responseHeaders, responseStatus: status,
+    requestHeaders: redacted.headers, credentialHash: redacted.identity?.hash, credentialHint: redacted.identity?.hint,
+    requestBody: request.parsed ?? null, responseHeaders, responseStatus: status,
     responseBody: responseText, responseContent: content, streaming, durationMs,
     state: error ? 'error' : 'done', finished: error ? 'error' : 'ok', error,
     requestBytes: requestBytes.length, responseBytes: responseBytes.length,
@@ -209,6 +213,28 @@ export async function materializeNextClientSyncRequest(db: DataSource): Promise<
     const summary: Event[] = await db.query(`SELECT sequence, kind, metadata FROM client_sync_events
       WHERE client_id = ? AND epoch = ? AND request_id = ? ORDER BY sequence`, keys);
     const initial = summary[0] && parseMetadata(summary[0].metadata);
+    if (initial?.mode === 'chain_metrics') {
+      // 连接中断恢复产生的 incomplete 事件保留状态，但没有完整耗时时不伪造指标。
+      const recovered = summary.length === 3 && summary[1].kind === 'capture.incomplete';
+      if (typeof initial.trace_id !== 'string' || !/^[a-f0-9]{32}(?::[1-9][0-9]*)?$/.test(initial.trace_id) ||
+          typeof initial.hop !== 'number' || !Number.isSafeInteger(initial.hop) || initial.hop < 0 ||
+          (summary.length !== 2 && !recovered) || summary[0].kind !== 'request.started' ||
+          summary.some((event, index) => event.sequence !== index) || summary.at(-1)?.kind !== 'metrics.completed') {
+        throw new InvalidSyncEvent('客户端链路指标事件无效');
+      }
+      const metrics = parseMetadata(summary.at(-1)!.metadata);
+      if (!recovered && milliseconds(metrics.total_ns) === undefined) throw new InvalidSyncEvent('客户端链路耗时无效');
+      await db.transaction(async manager => {
+        if (!recovered) await manager.query(`INSERT INTO client_sync_chain_metrics (trace_id, client_id, epoch, request_id, hop, metrics)
+          VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (client_id, epoch, request_id)
+          DO UPDATE SET trace_id = excluded.trace_id, hop = excluded.hop, metrics = excluded.metrics`,
+        [initial.trace_id, ...keys, initial.hop, JSON.stringify(metrics)]);
+        await manager.query(`INSERT INTO client_sync_materializations (client_id, epoch, request_id, state)
+          VALUES (?, ?, ?, 'completed') ON CONFLICT (client_id, epoch, request_id)
+          DO UPDATE SET state = excluded.state, error = NULL`, keys);
+      });
+      return true;
+    }
     if (initial?.mode === 'through_sseinspector') {
       const recovered = summary.length === 3 && summary[1].kind === 'capture.incomplete';
       // HTTP 使用单个请求标识；WebSocket 以连接标识和该连接内的轮次关联。
@@ -229,11 +255,20 @@ export async function materializeNextClientSyncRequest(db: DataSource): Promise<
       return true;
     }
     const { record, entries, updates } = await buildRecord(db, identity);
+    const traceId = initial?.trace_id;
+    if (traceId !== undefined && (typeof traceId !== 'string' || !/^[a-f0-9]{32}(?::[1-9][0-9]*)?$/.test(traceId))) {
+      throw new InvalidSyncEvent('客户端链路标识无效');
+    }
     await db.transaction(async manager => {
       await insertClientSyncRecord(manager, record, entries.map(entry => ({
         tool_call_id: entry.callId, tool_name: entry.name, arguments: entry.arguments,
       })), updates.map(update => ({ tool_call_id: update.callId, result: update.result })),
       { clientId: identity.client_id, epoch: identity.epoch });
+      if (typeof traceId === 'string') {
+        const existing: Array<{ record_id: string }> = await manager.query('SELECT record_id FROM client_sync_chain_records WHERE trace_id = ?', [traceId]);
+        if (existing.length && existing[0].record_id !== record.id) throw new InvalidSyncEvent('客户端链路标识已关联其他记录');
+        await manager.query('INSERT INTO client_sync_chain_records (trace_id, record_id) VALUES (?, ?)', [traceId, record.id]);
+      }
       await manager.query(`INSERT INTO client_sync_materializations (client_id, epoch, request_id, record_id, state)
         VALUES (?, ?, ?, ?, 'completed') ON CONFLICT (client_id, epoch, request_id)
         DO UPDATE SET record_id = excluded.record_id, state = excluded.state, error = NULL`, [...keys, record.id]);
@@ -242,9 +277,12 @@ export async function materializeNextClientSyncRequest(db: DataSource): Promise<
   } catch (error) {
     if (!(error instanceof InvalidSyncEvent) && !(error instanceof ClientSyncIntegrityError)) throw error;
     logger.error({ clientId: identity.client_id, err: serializeError(error) }, 'client sync materialization failed');
-    await db.query(`INSERT INTO client_sync_materializations (client_id, epoch, request_id, state, error)
-      VALUES (?, ?, ?, 'failed', '同步记录处理失败') ON CONFLICT (client_id, epoch, request_id)
-      DO UPDATE SET record_id = NULL, state = excluded.state, error = excluded.error`, keys);
+    // 只保存代码内定义的原因文本；正文解析异常的消息可能包含片段，不写入状态列。
+    const reason = error instanceof InvalidSyncEvent || error instanceof ClientSyncIntegrityError ? error.message : '同步记录处理失败';
+    await db.query(`INSERT INTO client_sync_materializations (client_id, epoch, request_id, state, error, failed_at)
+      VALUES (?, ?, ?, 'failed', ?, ?) ON CONFLICT (client_id, epoch, request_id)
+      DO UPDATE SET record_id = NULL, state = excluded.state, error = excluded.error, failed_at = excluded.failed_at`,
+    [...keys, reason, Date.now()]);
   }
   return true;
 }

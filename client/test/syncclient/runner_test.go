@@ -12,6 +12,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -21,6 +23,222 @@ import (
 	"sseinspector/client/src/transport"
 	"sseinspector/client/src/vault"
 )
+
+// 空闲时按间隔发送心跳；心跳遇到临时故障时退避重试，且不阻塞随后到达的事件上报。
+func TestRunnerHeartbeat(t *testing.T) {
+	key, err := vault.GenerateMaster()
+	if err != nil {
+		t.Fatal(err)
+	}
+	q, err := queue.Open(context.Background(), filepath.Join(t.TempDir(), "queue.db"), key, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer q.Close()
+	var heartbeats, uploads atomic.Int32
+	uploadsAllowed := make(chan struct{})
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/client-sync/v1/heartbeat"):
+			// 服务端在返回前读完正文，避免连接复用时把未读字节留给下一个请求。
+			_, _ = io.Copy(io.Discard, r.Body)
+			// 前两次心跳模拟服务端不可用，用于验证退避后仍能恢复。
+			if heartbeats.Add(1) <= 2 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
+		case strings.HasSuffix(r.URL.Path, "/client-sync/v1/events:batch"):
+			// 心跳处于退避期间到达的事件必须立即上报，不能等待退避结束。
+			select {
+			case <-uploadsAllowed:
+			default:
+				t.Error("事件上报早于测试预期")
+			}
+			uploads.Add(1)
+			decoded, err := transport.NewDecoder(r.Body, transport.Zstd)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer decoded.Close()
+			r.Body = decoded
+			parts, err := r.MultipartReader()
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			part, err := parts.NextPart()
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			var manifest struct {
+				Epoch     string `json:"epoch"`
+				RequestID string `json:"request_id"`
+				Sequence  int64  `json:"sequence"`
+			}
+			if err = json.NewDecoder(part).Decode(&manifest); err != nil {
+				t.Error(err)
+				return
+			}
+			_, _ = fmt.Fprintf(w, `{"receipts":[{"epoch":%q,"request_id":%q,"committed_through":%d}]}`, manifest.Epoch, manifest.RequestID, manifest.Sequence)
+		default:
+			t.Errorf("意外的请求路径: %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	notify := make(chan struct{}, 1)
+	var reported atomic.Int32
+	done := make(chan error, 1)
+	go func() {
+		done <- (syncclient.Runner{
+			Queue: q, Sender: syncclient.Sender{Client: server.Client(), BaseURL: server.URL, Token: "test-token"},
+			Notify: notify, RetryBase: time.Millisecond, RetryMax: 20 * time.Millisecond, Heartbeat: 5 * time.Millisecond,
+			OnError: func(error) { reported.Add(1) },
+		}).Run(ctx)
+	}()
+	// 等待心跳经历两次失败并成功恢复。
+	deadline := time.After(5 * time.Second)
+	for heartbeats.Load() < 3 {
+		select {
+		case <-deadline:
+			t.Fatalf("心跳未按预期恢复，当前次数 %d", heartbeats.Load())
+		case <-time.After(time.Millisecond):
+		}
+	}
+	if reported.Load() < 2 {
+		t.Fatalf("心跳故障未通过 OnError 报告，当前 %d", reported.Load())
+	}
+	// 在心跳下一次到期前投递事件，事件应先于心跳被处理。
+	close(uploadsAllowed)
+	if _, err = q.Append(ctx, "late-request", "request.started", "{}", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err = q.Finish(ctx, "late-request"); err != nil {
+		t.Fatal(err)
+	}
+	notify <- struct{}{}
+	for uploads.Load() == 0 {
+		select {
+		case <-deadline:
+			t.Fatal("事件未在心跳退避期间上报")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	cancel()
+	if err = <-done; err != nil && !errors.Is(err, context.Canceled) {
+		t.Fatalf("同步循环异常退出: %v", err)
+	}
+}
+
+// 心跳持续失败期间到达的事件必须先于心跳被上报，不能等心跳恢复后才处理。
+func TestRunnerHeartbeatFailureDoesNotDelayEvents(t *testing.T) {
+	key, err := vault.GenerateMaster()
+	if err != nil {
+		t.Fatal(err)
+	}
+	q, err := queue.Open(context.Background(), filepath.Join(t.TempDir(), "queue.db"), key, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer q.Close()
+	var order []string
+	var orderMu sync.Mutex
+	record := func(step string) {
+		orderMu.Lock()
+		defer orderMu.Unlock()
+		order = append(order, step)
+	}
+	snapshot := func() []string {
+		orderMu.Lock()
+		defer orderMu.Unlock()
+		return append([]string(nil), order...)
+	}
+	uploadSeen := make(chan struct{})
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/client-sync/v1/heartbeat"):
+			// 服务端在测试期间始终拒绝心跳，模拟接入端不可用但事件接口正常的分区故障。
+			// 拒绝前仍读完正文，避免连接复用时把未读字节留给下一个请求。
+			_, _ = io.Copy(io.Discard, r.Body)
+			record("heartbeat")
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case strings.HasSuffix(r.URL.Path, "/client-sync/v1/events:batch"):
+			record("upload")
+			decoded, err := transport.NewDecoder(r.Body, transport.Zstd)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer decoded.Close()
+			r.Body = decoded
+			parts, err := r.MultipartReader()
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			part, err := parts.NextPart()
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			var manifest struct {
+				Epoch     string `json:"epoch"`
+				RequestID string `json:"request_id"`
+				Sequence  int64  `json:"sequence"`
+			}
+			if err = json.NewDecoder(part).Decode(&manifest); err != nil {
+				t.Error(err)
+				return
+			}
+			_, _ = fmt.Fprintf(w, `{"receipts":[{"epoch":%q,"request_id":%q,"committed_through":%d}]}`, manifest.Epoch, manifest.RequestID, manifest.Sequence)
+			close(uploadSeen)
+		default:
+			t.Errorf("意外的请求路径: %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	notify := make(chan struct{}, 1)
+	done := make(chan error, 1)
+	go func() {
+		done <- (syncclient.Runner{
+			Queue: q, Sender: syncclient.Sender{Client: server.Client(), BaseURL: server.URL, Token: "test-token"},
+			Notify: notify, RetryBase: time.Millisecond, RetryMax: time.Hour, Heartbeat: time.Millisecond,
+		}).Run(ctx)
+	}()
+	// 等待心跳进入长时间退避，此时事件到达只能靠 notify 唤醒。
+	deadline := time.After(5 * time.Second)
+	for len(snapshot()) == 0 {
+		select {
+		case <-deadline:
+			t.Fatal("心跳未发送")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	if _, err = q.Append(ctx, "urgent", "request.started", "{}", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err = q.Finish(ctx, "urgent"); err != nil {
+		t.Fatal(err)
+	}
+	notify <- struct{}{}
+	select {
+	case <-uploadSeen:
+	case <-deadline:
+		t.Fatalf("事件未在心跳故障期间上报，调用顺序: %v", snapshot())
+	}
+	cancel()
+	if err = <-done; err != nil && !errors.Is(err, context.Canceled) {
+		t.Fatalf("同步循环异常退出: %v", err)
+	}
+}
 
 // 临时故障恢复后确认事件；冲突只阻塞对应请求并保留其事件。
 func TestRunnerRetryAndConflict(t *testing.T) {

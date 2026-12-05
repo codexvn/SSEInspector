@@ -61,7 +61,8 @@ func TestServiceDrainsCaptureBeforeReturning(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		done <- (service.Service{Listener: listener, Default: serverUpstream(target), Queue: q,
+		// 本用例验证停止时的排空顺序，与中转压缩无关，因此使用直连规则让上游读到原始正文。
+		done <- (service.Service{Listener: listener, Rules: rootRules(target), Queue: q,
 			Sender:  syncclient.Sender{Client: &http.Client{}, BaseURL: "https://127.0.0.1:1", Token: "test"},
 			OnError: func(error) {}}).Run(ctx)
 	}()

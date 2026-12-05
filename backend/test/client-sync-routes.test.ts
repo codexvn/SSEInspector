@@ -10,7 +10,7 @@ import { DataSource } from 'typeorm';
 import { ClientSyncRegistry } from '../src/client-sync-auth';
 import { installClientSyncRoutes } from '../src/client-sync-routes';
 import { ClientSyncIngress } from '../src/recorder/client-sync-ingress';
-import { initializeClientSyncJournal } from '../src/recorder/client-sync-journal';
+import { clientSyncStatus, initializeClientSyncJournal, touchClientSyncPresence } from '../src/recorder/client-sync-journal';
 
 /** 在临时服务和数据库上验证认证、接收及幂等确认。 */
 async function run(): Promise<void> {
@@ -31,6 +31,7 @@ async function run(): Promise<void> {
         case 'client-sync.append': return ingress.append(args[0] as string, args[1] as Uint8Array);
         case 'client-sync.finish': return ingress.finish(args[0] as string);
         case 'client-sync.abort': return ingress.abort(args[0] as string);
+        case 'client-sync.heartbeat': return touchClientSyncPresence(db, args[0] as string, Date.now());
         default: throw new Error('测试 RPC 不支持');
       }
     }) as Parameters<typeof installClientSyncRoutes>[3];
@@ -83,6 +84,19 @@ async function run(): Promise<void> {
     assert.equal((await db.query('SELECT COUNT(*) AS n FROM client_sync_stage.client_sync_upload_parts'))[0].n, 0);
     assert.equal((await fetch(endpoint)).status, 405);
     assert.equal((await fetch(endpoint.replace(':batch', 'something'))).status, 404);
+
+    // 心跳接口：未认证返回 401，认证后写入最近联系时间且不进入事件日志。
+    const heartbeatEndpoint = endpoint.replace('events:batch', 'heartbeat');
+    const clientId = registry.list()[0].id;
+    assert.equal((await fetch(heartbeatEndpoint, { method: 'POST' })).status, 401, '心跳必须使用客户端令牌');
+    assert.equal((await fetch(heartbeatEndpoint, { method: 'GET', headers: { authorization: `Bearer ${token}` } })).status, 405);
+    const beat = await fetch(heartbeatEndpoint, { method: 'POST', headers: { authorization: `Bearer ${token}` } });
+    assert.equal(beat.status, 204);
+    assert.equal(beat.headers.get('cache-control'), 'no-store');
+    const presence = await clientSyncStatus(db);
+    const seen = presence.find(item => item.clientId === clientId)?.lastSeenAt;
+    assert.ok(Number.isSafeInteger(seen) && Math.abs(Date.now() - (seen as number)) < 5_000, '心跳应写入最近联系时间');
+    assert.equal((await db.query('SELECT COUNT(*) AS n FROM client_sync_requests'))[0].n, 1, '心跳不得进入事件日志');
   } finally {
     if (server) await new Promise<void>((resolve, reject) => server!.close(error => error ? reject(error) : resolve()));
     if (db.isInitialized) await db.destroy();

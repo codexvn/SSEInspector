@@ -7,13 +7,14 @@ import (
 	"testing"
 
 	"sseinspector/client/src/config"
+	"sseinspector/client/src/routing"
 	"sseinspector/client/src/vault"
 )
 
 func valid(t *testing.T) config.Config {
 	dir := t.TempDir()
-	return config.Config{Version: 2, Listen: "127.0.0.1:1234", SyncURL: "https://localhost:8443",
-		Upstreams: []config.Upstream{{ID: "sseinspector", Name: "SSEInspector", URL: "http://localhost:8080", Kind: config.SSEInspectorKind, RequestCompression: "zstd"}},
+	return config.Config{Version: 3, Listen: "127.0.0.1:1234", SyncURL: "https://localhost:8443",
+		Upstreams: []config.Upstream{{ID: "sseinspector", Name: "SSEInspector", URL: "http://localhost:8080", RequestCompression: "zstd"}},
 		GPGPath:   "gpg", GPGHome: dir, Fingerprint: "0123456789abcdef0123456789abcdef01234567", MasterFile: filepath.Join(dir, "master.gpg"),
 		QueueFile: filepath.Join(dir, "queue.db"), Generation: "one", SyncToken: vault.Secret{Version: 1, ID: "sync-token", Generation: "one", Nonce: make([]byte, 12), Ciphertext: make([]byte, 16)}}
 }
@@ -30,8 +31,11 @@ func TestValidate(t *testing.T) {
 		func(c *config.Config) { c.SyncURL = "ftp://localhost:8443" },
 		func(c *config.Config) { c.Upstreams[0].RequestCompression = "snappy" },
 		func(c *config.Config) { c.Upstreams[0].URL = "http://user:password@localhost" },
-		func(c *config.Config) { c.Upstreams = nil },
-		func(c *config.Config) { c.Upstreams[0].Kind = "" },
+		func(c *config.Config) {
+			c.Rules = []routing.Rule{{Enabled: true, ModelPattern: "m", UpstreamID: "missing"}}
+		},
+		func(c *config.Config) { c.Upstreams[0].ID = "" },
+		func(c *config.Config) { c.Upstreams[0].Name = "" },
 		func(c *config.Config) { c.SyncToken.Generation = "other" },
 		func(c *config.Config) { c.SyncToken.Ciphertext = nil },
 	} {
@@ -92,7 +96,7 @@ func TestTemplateCannotContainCredentials(t *testing.T) {
 	defaults, err := config.LoadTemplate(path)
 	if err != nil || filepath.Base(defaults.GPGHome) != "gnupg" || filepath.Base(filepath.Dir(defaults.GPGHome)) != ".sseinspector-client" ||
 		filepath.Base(defaults.MasterFile) != "master.gpg" || defaults.Listen != "127.0.0.1:28474" ||
-		defaults.SSEInspector().RequestCompression != "zstd" {
+		defaults.Upstreams[0].RequestCompression != "zstd" {
 		t.Fatalf("默认配置目录或监听地址无效: %v", err)
 	}
 	c.SyncToken = vault.Secret{Version: 1}
@@ -123,8 +127,8 @@ func TestTemplateVersionDefault(t *testing.T) {
 		t.Fatal(err)
 	}
 	loaded, err := config.LoadTemplate(path)
-	if err != nil || loaded.Version != 2 {
-		t.Fatalf("模板缺少 version 时应补为当前版本 2: %d %v", loaded.Version, err)
+	if err != nil || loaded.Version != 3 {
+		t.Fatalf("模板缺少 version 时应补为当前版本 3: %d %v", loaded.Version, err)
 	}
 	c.Version = 7
 	if data, err = json.Marshal(c); err != nil {

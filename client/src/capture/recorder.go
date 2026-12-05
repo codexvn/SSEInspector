@@ -19,6 +19,10 @@ type item struct {
 	metadata  string
 	payload   []byte
 	finish    bool
+	hold      bool
+	release   bool
+	metrics   string
+	compact   bool
 }
 
 // Recorder 的内存缓冲只表示等待写入，不代表已经持久化。
@@ -33,6 +37,7 @@ type Recorder struct {
 	items    []item
 	head     int
 	requests map[string]bool
+	held     map[string]bool
 	closing  bool
 	running  bool
 	wake     chan struct{}
@@ -40,11 +45,20 @@ type Recorder struct {
 
 // New 创建一个录制器；数据库的关闭由调用方在 Run 返回后负责。
 func New(q *queue.Queue) *Recorder {
-	return &Recorder{Queue: q, requests: make(map[string]bool), wake: make(chan struct{}, 1)}
+	return &Recorder{Queue: q, requests: make(map[string]bool), held: make(map[string]bool), wake: make(chan struct{}, 1)}
 }
 
 // Record 异步接收一个事件，并取得载荷副本以避免调用方复用缓冲区。
 func (r *Recorder) Record(requestID, kind, metadata string, payload []byte) error {
+	return r.record(requestID, kind, metadata, payload, false)
+}
+
+// RecordHeld 原子暂缓首个事件的上报，直到下游处理方式确定。
+func (r *Recorder) RecordHeld(requestID, kind, metadata string, payload []byte) error {
+	return r.record(requestID, kind, metadata, payload, true)
+}
+
+func (r *Recorder) record(requestID, kind, metadata string, payload []byte, hold bool) error {
 	if requestID == "" || kind == "" || !json.Valid([]byte(metadata)) || !strings.HasPrefix(strings.TrimSpace(metadata), "{") {
 		return errors.New("录制事件格式无效")
 	}
@@ -53,8 +67,46 @@ func (r *Recorder) Record(requestID, kind, metadata string, payload []byte) erro
 	if r.closing || r.requests[requestID] {
 		return errors.New("录制器已关闭或请求已结束")
 	}
+	if _, exists := r.requests[requestID]; hold && exists {
+		return errors.New("只能暂缓尚未开始的录制请求")
+	}
 	r.requests[requestID] = false
-	r.items = append(r.items, item{requestID: requestID, kind: kind, metadata: metadata, payload: append([]byte(nil), payload...)})
+	if hold {
+		r.held[requestID] = true
+	}
+	r.items = append(r.items, item{requestID: requestID, kind: kind, metadata: metadata, payload: append([]byte(nil), payload...), hold: hold})
+	r.signal()
+	return nil
+}
+
+// ReleaseHeld 按录制顺序恢复上报，确保请求正文不会早于暂缓状态被同步。
+func (r *Recorder) ReleaseHeld(requestID string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closing || !r.held[requestID] {
+		return errors.New("录制请求没有处于暂缓状态")
+	}
+	delete(r.held, requestID)
+	r.items = append(r.items, item{requestID: requestID, release: true})
+	r.signal()
+	return nil
+}
+
+// CompleteHeldMetrics 按事件顺序结束暂缓请求，并将完整事件转换为指标事件。
+func (r *Recorder) CompleteHeldMetrics(requestID, startMetadata, metricsMetadata string) error {
+	for _, metadata := range []string{startMetadata, metricsMetadata} {
+		if !json.Valid([]byte(metadata)) || !strings.HasPrefix(strings.TrimSpace(metadata), "{") {
+			return errors.New("链路指标元数据无效")
+		}
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closing || !r.held[requestID] || r.requests[requestID] {
+		return errors.New("录制请求没有处于可转换的暂缓状态")
+	}
+	delete(r.held, requestID)
+	r.requests[requestID] = true
+	r.items = append(r.items, item{requestID: requestID, metadata: startMetadata, metrics: metricsMetadata, compact: true})
 	r.signal()
 	return nil
 }
@@ -128,8 +180,14 @@ func (r *Recorder) Run(ctx context.Context) error {
 		current := r.items[r.head]
 		r.mu.Unlock()
 		var err error
-		if current.finish {
+		if current.compact {
+			err = r.Queue.CompleteHeldMetrics(ctx, current.requestID, current.metadata, current.metrics)
+		} else if current.release {
+			err = r.Queue.ReleaseHeld(ctx, current.requestID)
+		} else if current.finish {
 			err = r.Queue.Finish(ctx, current.requestID)
+		} else if current.hold {
+			_, err = r.Queue.AppendHeld(ctx, current.requestID, current.kind, current.metadata, current.payload)
 		} else {
 			_, err = r.Queue.Append(ctx, current.requestID, current.kind, current.metadata, current.payload)
 		}

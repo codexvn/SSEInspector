@@ -6,13 +6,19 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 
-	"sseinspector/client/src/config"
+	"sseinspector/client/src/capture"
 	"sseinspector/client/src/proxy"
-	"sseinspector/client/src/routing"
 )
+
+func testRequestCounter() func() (string, error) {
+	var count atomic.Int64
+	return func() (string, error) { return strconv.FormatInt(count.Add(1), 10), nil }
+}
 
 // 上游协商和客户端响应编码分别处理；没有 Accept-Encoding 与空头有不同语义。
 func TestResponseEncodingNegotiation(t *testing.T) {
@@ -41,10 +47,10 @@ func TestResponseEncodingNegotiation(t *testing.T) {
 			transport := http.DefaultTransport.(*http.Transport).Clone()
 			transport.DisableCompression = true
 			defer transport.CloseIdleConnections()
-			def := serverUpstream(target)
-			def.ResponseCompression, def.ReturnCompressed = []string{"gzip", "br"}, tc.passthrough
-			handler := proxy.Through{Target: target, Transport: transport, ClientToken: "token", Default: def, OnError: func(err error) { t.Error(err) },
-				Rules: []routing.Rule{{Enabled: true, ModelPattern: "test", UpstreamKind: config.SSEInspectorKind}}}
+			rules := rootRules(target)
+			rules[0].ModelPattern = "test"
+			rules[0].ResponseCompression, rules[0].ReturnCompressed = []string{"gzip", "br"}, tc.passthrough
+			handler := proxy.Through{Direct: &proxy.Direct{Transport: transport, Recorder: capture.New(nil), NewID: testRequestCounter(), OnError: func(err error) { t.Error(err) }, Rules: rules}}
 			server := httptest.NewServer(handler)
 			defer server.Close()
 			request, _ := http.NewRequest(http.MethodPost, server.URL+"/v1/responses", strings.NewReader(`{"model":"test"}`))

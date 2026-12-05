@@ -66,7 +66,7 @@ function toSummary(r: RecordedRequest): RecordSummary {
     responseDecodedBytes: r.responseDecodedBytes,
     sessionId: r.sessionId,
     sessionIdKey: r.sessionIdKey,
-    credentialHash: credentialIdentity(r.requestHeaders)?.hash,
+    credentialHash: r.credentialHash,
   };
 }
 
@@ -162,6 +162,7 @@ function entityToRecord(row: RequestEntity): RecordedRequest {
     sessionIdKey: row.session_id_key ?? undefined,
     credentialHash: row.credential_hash || undefined,
     streamId: row.stream_id ?? undefined,
+    credentialHint: row.credential_hint || undefined,
   };
 }
 
@@ -197,6 +198,7 @@ function entityToSummary(row: RequestEntity): RecordSummary {
     sessionId: row.session_id ?? undefined,
     sessionIdKey: row.session_id_key ?? undefined,
     credentialHash: row.credential_hash || undefined,
+    credentialHint: row.credential_hint || undefined,
   };
 }
 
@@ -303,7 +305,8 @@ function recordRow(r: RecordedRequest, summary: RecordSummary) {
     finished: r.finished ?? (r.state === 'done' || r.state === 'error' ? 'ok' : 'pending'),
     error: r.error ?? undefined, duration_ms: r.durationMs, preview: summary.preview || null,
     request_headers: r.requestHeaders ? JSON.stringify(r.requestHeaders) : undefined,
-    credential_hash: credentialIdentity(r.requestHeaders)?.hash ?? '',
+    credential_hash: r.credentialHash ?? credentialIdentity(r.requestHeaders)?.hash ?? '',
+    credential_hint: r.credentialHint ?? credentialIdentity(r.requestHeaders)?.hint ?? '',
     upstream_request_encoding: r.upstreamRequestEncoding ?? null,
     client_response_encoding: r.clientResponseEncoding ?? null,
     request_body: r.requestBody == null ? undefined : JSON.stringify(r.requestBody),
@@ -424,17 +427,15 @@ export async function getAll(page?: number, pageSize?: number, filter: RequestLi
 
 /** 聚合已有凭据与别名，只向管理页面返回哈希和经过截断的密钥。 */
 export async function listCredentials(): Promise<Array<{ hash: string; hint: string; alias: string }>> {
-  const rows: Array<{ hash: string; headers: string }> = await AppDataSource.query(
-    "SELECT credential_hash AS hash, MIN(CASE WHEN json_valid(request_headers) THEN request_headers ELSE '{}' END) AS headers FROM requests WHERE credential_hash IS NOT NULL AND credential_hash <> '' GROUP BY credential_hash",
+  // 优先使用脱敏前保存的简写；旧记录的简写由启动时的回填写入。
+  const rows: Array<{ hash: string; hint: string | null }> = await AppDataSource.query(
+    "SELECT credential_hash AS hash, MIN(NULLIF(credential_hint, '')) AS hint FROM requests WHERE credential_hash IS NOT NULL AND credential_hash <> '' GROUP BY credential_hash",
   );
   const aliases = await AppDataSource.getRepository(CredentialAlias).find();
   const items = new Map(aliases.map(({ hash, alias }) => [hash, { hash, hint: '', alias }]));
   for (const row of rows) {
-    const headers: unknown = JSON.parse(row.headers);
-    const identity = headers && typeof headers === 'object' && !Array.isArray(headers)
-      ? credentialIdentity(headers as Record<string, string>) : undefined;
     const existing = items.get(row.hash);
-    items.set(row.hash, { hash: row.hash, hint: identity?.hash === row.hash ? identity.hint : '', alias: existing?.alias ?? '' });
+    items.set(row.hash, { hash: row.hash, hint: row.hint ?? '', alias: existing?.alias ?? '' });
   }
   return [...items.values()].sort((a, b) => (a.alias || a.hash).localeCompare(b.alias || b.hash));
 }
@@ -465,6 +466,26 @@ export async function getById(id: string): Promise<RecordedRequest | undefined> 
         connectionReused: typeof data.connection_reused === 'boolean' ? data.connection_reused : undefined,
       };
     }
+  }
+  // 以记录关联的链路标识查询各客户端独立上报的结果，不依赖事件到达顺序。
+  // 同步日志按需初始化，新数据库可能尚未建立链路表。
+  const chainTable: Array<{ name: string }> = await AppDataSource.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'client_sync_chain_records'");
+  const chain: Array<{ client_id: string; hop: number; metrics: string }> = chainTable.length ? await AppDataSource.query(`
+    SELECT m.client_id, m.hop, m.metrics FROM client_sync_chain_records c
+    JOIN client_sync_chain_metrics m ON m.trace_id = c.trace_id
+    WHERE c.record_id = ? ORDER BY m.hop, m.client_id`, [id]) : [];
+  if (chain.length) {
+    const ms = (value: unknown): number | undefined => typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value / 1_000_000 : undefined;
+    record.clientTimings = chain.flatMap(({ client_id, hop, metrics }) => {
+      const data = JSON.parse(metrics) as Record<string, unknown>;
+      const totalMs = ms(data.total_ns);
+      if (totalMs === undefined) return [];
+      return [{ clientId: client_id, hop, totalMs, dnsMs: ms(data.dns_ns), connectMs: ms(data.connect_ns), tlsMs: ms(data.tls_ns),
+        requestSentMs: ms(data.request_sent_ns), firstByteMs: ms(data.first_byte_ns),
+        requestBytes: typeof data.request_bytes === 'number' ? data.request_bytes : undefined,
+        responseBytes: typeof data.response_bytes === 'number' ? data.response_bytes : undefined,
+        connectionReused: typeof data.connection_reused === 'boolean' ? data.connection_reused : undefined }];
+    });
   }
   return record;
 }

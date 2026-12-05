@@ -96,7 +96,7 @@ SELECT records.* FROM records JOIN session_requests ON records.request_id = sess
 
 ## Go 客户端
 
-`client/` 是独立的 Go 本机客户端。配置中的 `upstreams` 是全部转发目标：其中固定一项 `kind` 为 `sseinspector`，指向 SSEInspector 的代理地址，承接未命中规则的请求；其余上游由客户端直连并上报记录。模型规则通过 `upstream_id` 选择目标，并可改写模型名和设置请求头；请求头值可以用主密钥加密后保存在配置文件中，并在转发时解密。待同步记录保存在本地 SQLCipher 队列，连接恢复后继续同步。
+`client/` 是独立的 Go 本机客户端。配置中的 `upstreams` 是全部转发目标，各项平级且不配置类型：客户端通过请求中的链路标识与响应中的节点声明识别相邻节点，相邻为 SSEInspector 或另一个客户端时只上报本段指标，否则上报完整记录。转发规则按顺序匹配，模型名称与路径前缀至少填一项，两者都填时须同时满足；命中前缀后从转发路径中剥离，未命中任何规则的请求返回 404。规则可以改写模型名并在响应中回填；原先使用通配符的规则需要改成具体模型名。调用工具可以使用客户端生成的加密凭据，客户端在转发前自动解密带标识的请求头值。待同步记录保存在本地 SQLCipher 队列，连接恢复后继续同步。
 
 ### 准备
 
@@ -128,7 +128,7 @@ curl -X POST http://127.0.0.1:3001/api/client-sync/clients \
   "listen": "127.0.0.1:28474",
   "sync_url": "https://ssei.example.invalid",
   "upstreams": [
-    {"id": "sseinspector", "name": "SSEInspector", "url": "http://127.0.0.1:3000", "kind": "sseinspector", "request_compression": "zstd"},
+    {"id": "sseinspector", "name": "SSEInspector", "url": "http://127.0.0.1:3000", "request_compression": "zstd"},
     {"id": "internal", "name": "内网模型", "url": "http://127.0.0.1:8000"}
   ],
   "gpg_path": "gpg",
@@ -144,7 +144,9 @@ printf '%s' '<令牌>' | ./ssei-client init template.json ~/.sseinspector-client
 ./ssei-client ~/.sseinspector-client/config.json
 ```
 
-管理页面位于 `http://127.0.0.1:28474/__ssei/`，可查看队列状态、编辑连接与路由配置、重试发送记录。加密请求头时，选择路由规则和请求头，输入值后生成的密文会写回路由配置并复制到剪贴板；保存配置后重启客户端生效。
+管理页面位于 `http://127.0.0.1:28474/__ssei/`，可查看队列状态、编辑连接与路由配置、重试发送记录。在「加密凭据」中输入 API Key 原文，复制生成的 `ssei_enc_v1.` 密文到调用工具的凭据配置；客户端自动识别请求头中的密文，无须配置请求头名称。调用工具自动添加 `Bearer` 时，只需加密 API Key 本身。
+
+客户端解密请求头中带标识的值，其他值原样转发；损坏或无法用当前密钥解开的密文会被拒绝。客户端直连上游时，录制保留调用方发送的原始请求头；经 SSEInspector 转发时，SSEInspector 按原有录制逻辑保存收到的请求头，其中可能包含解密后的凭据。请保护服务端数据及管理页面的访问权限。旧版模型规则中非空的 `headers` 覆盖不再生效，启动前需要移除并改为在调用工具中配置凭据；旧版空 `headers` 可继续读取。
 
 ### 构建发布包
 

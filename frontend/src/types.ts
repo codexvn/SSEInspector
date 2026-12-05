@@ -82,12 +82,21 @@ export interface ClientSyncIdentity {
   createdAt: string
 }
 
-/** 服务端已接收请求的处理数量；不包含客户端本地待发送队列。 */
+/** 单条处理失败记录的原因；原因文本由服务端生成，不含正文或凭据。 */
+export interface ClientSyncFailure {
+  requestId: string
+  error: string
+  failedAt: number | null
+}
+
+/** 服务端已接收请求的处理数量与最近联系时间；不包含客户端本地待发送队列。 */
 export interface ClientSyncStatus {
   clientId: string
   pending: number
   completed: number
   failed: number
+  /** 服务端最近一次收到该客户端心跳或上报的毫秒时间戳；从未联系时为 null。 */
+  lastSeenAt: number | null
 }
 
 export interface RecordedRequest {
@@ -126,6 +135,7 @@ export interface RecordedRequest {
   connectionReused?: boolean
   /** 客户端至 SSEInspector 这一段的单调时钟指标。 */
   clientTiming?: { totalMs: number; dnsMs?: number; connectMs?: number; tlsMs?: number; requestSentMs?: number; firstByteMs?: number; requestBytes?: number; responseBytes?: number; connectionReused?: boolean }
+  clientTimings?: Array<{ clientId: string; hop: number; totalMs: number; dnsMs?: number; connectMs?: number; tlsMs?: number; requestSentMs?: number; firstByteMs?: number; requestBytes?: number; responseBytes?: number; connectionReused?: boolean }>
   /** 网络层累计字节（线上原始字节，压缩体按实际传输计） */
   requestBytes?: number
   responseBytes?: number

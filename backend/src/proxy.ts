@@ -16,9 +16,12 @@ import {
   completeCapture,
   endCaptureRequest,
   failCapture,
+  recorderAvailable,
 } from './recorder/client';
+import { CHAIN_NODE_HEADER, CHAIN_VERSION, CHAIN_VERSION_HEADER, parseChainRequest, removeChainHeaders } from './chain-protocol';
 import { ApiEndpoint, ApiType } from './types';
 import { removeWebSessionCookie } from './web-auth-cookie';
+import { redactCredentialHeaders } from './credential-redact';
 import { extractSessionId, filterHeaders, flattenHeaders } from './proxy-headers';
 import { createContentDecoder, createEncoder, planResponseEncoding } from './proxy-compression';
 import type { ResponseEncodingPlan } from './proxy-compression';
@@ -63,6 +66,9 @@ export async function initializeProxy(): Promise<void> {
 
 async function forward(req: Request, res: Response, endpointDefinition?: EndpointDefinition): Promise<void> {
   removeWebSessionCookie(req);
+  const chainRequest = parseChainRequest(req.rawHeaders);
+  // 内部链路信息只用于本服务关联，不交给模型服务或保存为业务请求头。
+  removeChainHeaders(req.headers);
   const label = endpointDefinition ? 'proxy' : 'passthrough';
   const clientRequestId = firstHeader(req.headers['x-ssei-client-request-id']);
   delete req.headers['x-ssei-client-request-id'];
@@ -144,6 +150,7 @@ async function forward(req: Request, res: Response, endpointDefinition?: Endpoin
   }, 'proxy request started');
   const session = extractSessionId(req);
   const contentEncoding = firstHeader(req.headers['content-encoding']);
+  const redacted = redactCredentialHeaders(flattenHeaders(filterHeaders(req.headers)));
   beginCapture({
     id,
     startedAt,
@@ -151,7 +158,9 @@ async function forward(req: Request, res: Response, endpointDefinition?: Endpoin
     method: req.method,
     path: req.path,
     upstreamUrl: targetUrl,
-    requestHeaders: flattenHeaders(filterHeaders(req.headers)),
+    requestHeaders: redacted.headers,
+    credential: redacted.identity,
+    chainTraceId: chainRequest?.traceId,
     contentEncoding,
     upstreamRequestEncoding: compressRequest ? requestAlgorithm! : (requestEncoding || 'identity'),
     apiType: endpointDefinition?.provider ?? ApiType.Passthrough,
@@ -159,6 +168,11 @@ async function forward(req: Request, res: Response, endpointDefinition?: Endpoin
     sessionId: session?.value,
     sessionIdKey: session?.key,
   });
+  // 只有录制器可用时才声明服务端能记录，避免让客户端误以为该请求已被采集。
+  if (chainRequest && recorderAvailable()) {
+    res.setHeader(CHAIN_VERSION_HEADER, CHAIN_VERSION);
+    res.setHeader(CHAIN_NODE_HEADER, 'server');
+  }
 
   const context: ProxyContext = {
     id,
@@ -304,6 +318,8 @@ function registerProxyEvents(proxy: ProxyServer): void {
     if (!context || context.finalized) return;
     context.responseStarted = true;
     context.responseStatus = proxyRes.statusCode ?? 502;
+    // 上游不能伪造本服务的链路响应头；版本标识由本服务自行生成。
+    removeChainHeaders(proxyRes.headers);
     const responseHeaders = filterHeaders(proxyRes.headers as IncomingHttpHeaders);
     const contentType = firstHeader(proxyRes.headers['content-type']) ?? '';
     const streaming = contentType.toLowerCase().includes('text/event-stream');
@@ -417,6 +433,10 @@ function forwardResponse(
     return;
   }
   const headers = filterHeaders(proxyRes.headers as IncomingHttpHeaders);
+  const chainVersion = res.getHeader(CHAIN_VERSION_HEADER);
+  const chainNode = res.getHeader(CHAIN_NODE_HEADER);
+  if (typeof chainVersion === 'string') headers[CHAIN_VERSION_HEADER] = chainVersion;
+  if (typeof chainNode === 'string') headers[CHAIN_NODE_HEADER] = chainNode;
   if (plan.kind === 'transform') {
     // 原始表示的长度和校验值不再适用于转换后的字节。
     for (const name of ['content-encoding', 'content-length', 'content-md5', 'digest', 'content-digest', 'repr-digest', 'etag', 'accept-ranges']) delete headers[name];

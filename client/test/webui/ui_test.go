@@ -56,17 +56,17 @@ func headerConfig(t *testing.T, contents string) string {
 
 // 加密接口把明文交给注入的密封函数并返回密文；未配置时拒绝服务，响应不回显明文。
 func TestHandlerSealsHeader(t *testing.T) {
-	handler := newHandler(t, headerConfig(t, `{"version":2,"rules":[{}, {"headers":[{}, {}, {"name":"Authorization"}]}]}`))
-	handler.SealHeader = func(_ context.Context, index, position int, name string, plaintext []byte) (string, error) {
-		if index != 1 || position != 2 || name != "Authorization" || string(plaintext) != "secret-value" {
-			t.Errorf("密封函数收到错误参数: %d %d %s %q", index, position, name, plaintext)
+	handler := newHandler(t, headerConfig(t, `{"version":3,"rules":[{}, {"headers":[{}, {}, {"name":"Authorization"}]}]}`))
+	handler.SealHeaderValue = func(_ context.Context, plaintext []byte) (string, error) {
+		if string(plaintext) != "secret-value" {
+			t.Errorf("密封函数收到错误参数: %q", plaintext)
 		}
 		return `{"version":1}`, nil
 	}
 	server := httptest.NewServer(handler)
 	defer server.Close()
 	request, _ := http.NewRequest(http.MethodPost, server.URL+"/api/seal",
-		strings.NewReader(`{"rule_index":1,"header_index":2,"name":"Authorization","value":"secret-value"}`))
+		strings.NewReader(`{"value":"secret-value"}`))
 	response, err := http.DefaultClient.Do(request)
 	if err != nil {
 		t.Fatal(err)
@@ -81,7 +81,7 @@ func TestHandlerSealsHeader(t *testing.T) {
 	missing := newHandler(t, "")
 	missingServer := httptest.NewServer(missing)
 	defer missingServer.Close()
-	request, _ = http.NewRequest(http.MethodPost, missingServer.URL+"/api/seal", strings.NewReader(`{"rule_index":0,"header_index":0,"name":"X","value":"v"}`))
+	request, _ = http.NewRequest(http.MethodPost, missingServer.URL+"/api/seal", strings.NewReader(`{"value":"v"}`))
 	response, err = http.DefaultClient.Do(request)
 	if err != nil {
 		t.Fatal(err)
@@ -96,14 +96,14 @@ func TestHandlerSealsHeader(t *testing.T) {
 func TestHandlerSealRejectsTrailingJSON(t *testing.T) {
 	called := false
 	handler := newHandler(t, "")
-	handler.SealHeader = func(context.Context, int, int, string, []byte) (string, error) {
+	handler.SealHeaderValue = func(context.Context, []byte) (string, error) {
 		called = true
 		return "secret", nil
 	}
 	server := httptest.NewServer(handler)
 	defer server.Close()
 	request, _ := http.NewRequest(http.MethodPost, server.URL+"/api/seal",
-		strings.NewReader(`{"rule_index":0,"header_index":0,"name":"X-Test","value":"value"} {}`))
+		strings.NewReader(`{"value":"value"} {}`))
 	response, err := http.DefaultClient.Do(request)
 	if err != nil {
 		t.Fatal(err)
@@ -117,15 +117,15 @@ func TestHandlerSealRejectsTrailingJSON(t *testing.T) {
 // 密文生成失败会留下不含明文或底层错误信息的诊断记录。
 func TestHandlerSealFailureReportsSafeError(t *testing.T) {
 	var logged string
-	handler := newHandler(t, headerConfig(t, `{"version":2,"rules":[{"headers":[{"name":"Authorization"}]}]}`))
-	handler.SealHeader = func(context.Context, int, int, string, []byte) (string, error) {
+	handler := newHandler(t, headerConfig(t, `{"version":3,"rules":[{"headers":[{"name":"Authorization"}]}]}`))
+	handler.SealHeaderValue = func(context.Context, []byte) (string, error) {
 		return "", errors.New("sensitive-value")
 	}
 	handler.OnError = func(err error) { logged = err.Error() }
 	server := httptest.NewServer(handler)
 	defer server.Close()
 	request, _ := http.NewRequest(http.MethodPost, server.URL+"/api/seal",
-		strings.NewReader(`{"rule_index":0,"header_index":0,"name":"Authorization","value":"sensitive-value"}`))
+		strings.NewReader(`{"value":"sensitive-value"}`))
 	response, err := http.DefaultClient.Do(request)
 	if err != nil {
 		t.Fatal(err)
@@ -141,7 +141,7 @@ func TestHandlerConfigReadFailureReturnsInternalError(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "missing", "config.json")
 	server := httptest.NewServer(newHandler(t, path))
 	defer server.Close()
-	request, _ := http.NewRequest(http.MethodPut, server.URL+"/api/config", strings.NewReader(`{"version":2}`))
+	request, _ := http.NewRequest(http.MethodPut, server.URL+"/api/config", strings.NewReader(`{"version":3}`))
 	request.Header.Set("Content-Type", "application/json")
 	response, err := http.DefaultClient.Do(request)
 	if err != nil {
@@ -164,7 +164,7 @@ func TestHandlerServesStatusAndRetry(t *testing.T) {
 	body, err := io.ReadAll(page.Body)
 	page.Body.Close()
 	if err != nil || !strings.Contains(string(body), "SSEInspector 客户端") ||
-		!strings.Contains(string(body), "上游服务") || !strings.Contains(string(body), "模型路由") ||
+		!strings.Contains(string(body), "上游服务") || !strings.Contains(string(body), "转发规则") ||
 		strings.Contains(string(body), "内网直连上报") || strings.Contains(string(body), "经 SSEInspector 中转") || strings.Contains(string(body), "token") {
 		t.Fatal("管理页面内容无效")
 	}
@@ -192,11 +192,11 @@ func TestHandlerServesStatusAndRetry(t *testing.T) {
 func TestHandlerUpdatesEditableConfigOnly(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.json")
-	original := `{"version":2,"listen":"127.0.0.1:1234","sync_url":"https://localhost:8443","gpg_path":"gpg","gpg_home":"` + filepath.ToSlash(dir) + `",
+	original := `{"version":3,"listen":"127.0.0.1:1234","sync_url":"https://localhost:8443","gpg_path":"gpg","gpg_home":"` + filepath.ToSlash(dir) + `",
 "fingerprint":"0123456789abcdef0123456789abcdef01234567","master_file":"` + filepath.ToSlash(dir) + `/master.gpg",
 "queue_file":"` + filepath.ToSlash(dir) + `/queue.db","generation":"keep-generation",
 "sync_token":{"version":1,"generation":"keep-generation","id":"sync-token","nonce":"AAECAwQFBgcICQoL","ciphertext":"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="},
-"upstreams":[{"id":"sseinspector","name":"SSEInspector","url":"http://localhost:8080","kind":"sseinspector","request_compression":"zstd"}],
+"upstreams":[{"id":"sseinspector","name":"SSEInspector","url":"http://localhost:8080","request_compression":"zstd"}],
 "rules":[]}`
 	if err := os.WriteFile(path, []byte(original), 0600); err != nil {
 		t.Fatal(err)

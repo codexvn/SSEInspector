@@ -52,6 +52,8 @@ interface CaptureState {
   responseDecompressor?: ResponseDecoder;
   responseDecodeError?: string;
   responseFinished?: boolean;
+  /** 链路映射在记录首次持久化后写入，避免引用尚不存在的请求。 */
+  chainLinked?: boolean;
 }
 
 /** chunk 时间线记录上限：超出后统计照常，仅不再逐 chunk 记录（防御异常超大流） */
@@ -313,8 +315,7 @@ async function handleMessage(message: MainToRecorderMessage): Promise<void> {
       // 结束就回包（早响应场景），此时响应阶段已接管落库，跳过避免状态回退
       if (!state.streaming && state.responseStatus === undefined) {
         state.record = buildRecord(state, 'pending');
-        const { upsertRecord } = require('../store') as typeof import('../store');
-        await upsertRecord(state.record);
+        await upsertCapturedRecord(state, state.record);
       }
       return;
     }
@@ -427,6 +428,29 @@ async function finishRequestCapture(state: CaptureState): Promise<void> {
   }
 }
 
+/** 在 Recorder Worker 中关联链路，确保代理主线程不直接访问 SQLite。 */
+async function upsertCapturedRecord(state: CaptureState, record: RecordedRequest): Promise<void> {
+  const { upsertRecord } = require('../store') as typeof import('../store');
+  await upsertRecord(record);
+  const traceId = state.metadata.chainTraceId;
+  if (!traceId || state.chainLinked) return;
+  const { AppDataSource } = require('../db') as typeof import('../db');
+  const journal = require('./client-sync-journal') as typeof import('./client-sync-journal');
+  if (!clientSyncJournalReady) {
+    await AppDataSource.query('PRAGMA synchronous = FULL');
+    await journal.initializeClientSyncJournal(AppDataSource);
+    clientSyncJournalReady = true;
+  }
+  // 不允许后到的请求覆盖已有链路归属，异常情况下保留两条原始记录。
+  await AppDataSource.query('INSERT OR IGNORE INTO client_sync_chain_records (trace_id, record_id) VALUES (?, ?)', [traceId, record.id]);
+  const rows: Array<{ record_id: string }> = await AppDataSource.query('SELECT record_id FROM client_sync_chain_records WHERE trace_id = ?', [traceId]);
+  if (rows[0]?.record_id !== record.id) {
+    logger.warn({ requestId: record.id }, 'client chain trace already belongs to another record');
+    return;
+  }
+  state.chainLinked = true;
+}
+
 async function startResponseCapture(
   state: CaptureState,
   status: number,
@@ -452,8 +476,7 @@ async function startResponseCapture(
     }
   }
   state.record = buildRecord(state, 'streaming');
-  const { upsertRecord } = require('../store') as typeof import('../store');
-  await upsertRecord(state.record);
+  await upsertCapturedRecord(state, state.record);
 }
 
 async function publishLiveSnapshot(state: CaptureState): Promise<void> {
@@ -551,17 +574,16 @@ async function persistCompletedCapture(state: CaptureState, finished: 'ok' | 'cl
 
   if (isPassthroughEndpoint(state.metadata.apiEndpoint)) {
     state.record.apiUsage = undefined;
-    const { upsertRecord } = require('../store') as typeof import('../store');
-    await upsertRecord(state.record);
+    await upsertCapturedRecord(state, state.record);
     return;
   }
 
   const { serializeApiUsage } = require('../api-usage') as typeof import('../api-usage');
   state.record.apiUsage = serializeApiUsage(responseContent);
 
-  const { upsertRecord, writeToolCalls } = require('../store') as typeof import('../store');
+  const { writeToolCalls } = require('../store') as typeof import('../store');
   await writeToolCalls(state.metadata.id, await extractToolCallEntries(responseContent, state.metadata.apiEndpoint));
-  await upsertRecord(state.record);
+  await upsertCapturedRecord(state, state.record);
 }
 
 async function persistPartialCapture(state: CaptureState, status: number, error: string, endedAt: number): Promise<void> {
@@ -589,15 +611,14 @@ async function persistPartialCapture(state: CaptureState, status: number, error:
   delete record.streamText;
   if (isPassthroughEndpoint(state.metadata.apiEndpoint)) {
     record.apiUsage = undefined;
-    const { upsertRecord } = require('../store') as typeof import('../store');
-    await upsertRecord(record);
+    await upsertCapturedRecord(state, record);
     return;
   }
   const { serializeApiUsage } = require('../api-usage') as typeof import('../api-usage');
   record.apiUsage = serializeApiUsage(responseContent);
-  const { upsertRecord, writeToolCalls } = require('../store') as typeof import('../store');
+  const { writeToolCalls } = require('../store') as typeof import('../store');
   await writeToolCalls(state.metadata.id, await extractToolCallEntries(responseContent, state.metadata.apiEndpoint));
-  await upsertRecord(record);
+  await upsertCapturedRecord(state, record);
 }
 
 async function persistAbortedCapture(state: CaptureState, status: number, endedAt: number): Promise<void> {
@@ -613,8 +634,7 @@ async function persistAbortedCapture(state: CaptureState, status: number, endedA
   record.finished = 'client_close';
   record.error = '客户端在请求上传完成前断开';
   delete record.streamText;
-  const { upsertRecord } = require('../store') as typeof import('../store');
-  await upsertRecord(record);
+  await upsertCapturedRecord(state, record);
 }
 
 async function failCapture(state: CaptureState, status: number, error: string, endedAt: number): Promise<void> {
@@ -630,8 +650,7 @@ async function failCapture(state: CaptureState, status: number, error: string, e
   record.finished = 'error';
   record.error = error;
   delete record.streamText;
-  const { upsertRecord } = require('../store') as typeof import('../store');
-  await upsertRecord(record);
+  await upsertCapturedRecord(state, record);
 }
 
 async function finishResponseText(state: CaptureState): Promise<void> {
@@ -674,6 +693,8 @@ function buildRecord(state: CaptureState, stateName: 'pending' | 'streaming' | '
     path: metadata.path,
     upstreamUrl: metadata.upstreamUrl,
     requestHeaders: metadata.requestHeaders,
+    credentialHash: metadata.credential?.hash,
+    credentialHint: metadata.credential?.hint,
     upstreamRequestEncoding: metadata.upstreamRequestEncoding,
     clientResponseEncoding: state.clientResponseEncoding,
     requestBody: state.requestBody ?? null,
@@ -769,6 +790,27 @@ async function handleRpc(correlationId: number, method: RecorderRpcMethod, args:
         const { AppDataSource } = require('../db') as typeof import('../db');
         const { clientSyncStatus } = require('./client-sync-journal') as typeof import('./client-sync-journal');
         value = await clientSyncStatus(AppDataSource);
+        break;
+      }
+      case 'client-sync.heartbeat': {
+        const { AppDataSource } = require('../db') as typeof import('../db');
+        const journal = require('./client-sync-journal') as typeof import('./client-sync-journal');
+        if (!clientSyncJournalReady) {
+          await AppDataSource.query('PRAGMA synchronous = FULL');
+          await journal.initializeClientSyncJournal(AppDataSource);
+          clientSyncJournalReady = true;
+        }
+        await journal.touchClientSyncPresence(AppDataSource, String(args[0]), Date.now());
+        break;
+      }
+      case 'client-sync.failures': {
+        if (!clientSyncJournalReady) {
+          value = [];
+          break;
+        }
+        const { AppDataSource } = require('../db') as typeof import('../db');
+        const { clientSyncFailures } = require('./client-sync-journal') as typeof import('./client-sync-journal');
+        value = await clientSyncFailures(AppDataSource, String(args[0]));
         break;
       }
       case 'client-sync.begin': {

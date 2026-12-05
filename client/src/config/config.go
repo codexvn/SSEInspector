@@ -28,15 +28,12 @@ func DefaultDirectory() (string, error) {
 	return filepath.Join(home, ".sseinspector-client"), nil
 }
 
-// currentVersion 是当前配置版本。版本 1 的运行模式与顶层目标地址已并入上游列表，不做迁移：
-// 版本 1 的配置文件会被拒绝，需要按当前版本重新初始化。
-const currentVersion = 2
+// currentVersion 是当前配置版本。版本 1 与版本 2 的运行模式不做迁移：
+// 旧版本的配置文件会被拒绝，需要按当前版本重新初始化。
+const currentVersion = 3
 
-// SSEInspectorKind 标记把请求送往 SSEInspector 的上游；其余上游由客户端直连并上报记录。
-const SSEInspectorKind = "sseinspector"
-
-// Config 描述本机代理的启动参数，不包含明文凭据。转发目标只来自 Upstreams：
-// 命中规则时使用规则引用的上游，未命中时使用 SSEInspector 上游。
+// Config 描述本机代理的启动参数，不包含明文凭据。
+// 转发目标只来自规则：命中规则时使用规则引用的上游，未命中时返回 404。
 type Config struct {
 	Version     int            `json:"version"`
 	Listen      string         `json:"listen"`
@@ -54,25 +51,13 @@ type Config struct {
 
 // Upstream 是可由多条模型规则共同引用的目标服务。
 type Upstream struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
-	URL  string `json:"url"`
-	// Kind 为 SSEInspectorKind 时请求经 SSEInspector 转发并由它录制，为空时客户端直连并上报。
-	Kind                 string   `json:"kind,omitempty"`
+	ID                   string   `json:"id"`
+	Name                 string   `json:"name"`
+	URL                  string   `json:"url"`
 	RequestCompression   string   `json:"request_compression,omitempty"`
 	ResponseCompression  []string `json:"response_compression,omitempty"`
 	ReturnCompressed     bool     `json:"return_compressed,omitempty"`
 	WebSocketCompression bool     `json:"websocket_compression,omitempty"`
-}
-
-// SSEInspector 返回承接未命中规则请求的上游。
-func (c Config) SSEInspector() Upstream {
-	for _, upstream := range c.Upstreams {
-		if upstream.Kind == SSEInspectorKind {
-			return upstream
-		}
-	}
-	return Upstream{}
 }
 
 // Validate 在启动网络服务前拒绝开放监听、无效目标和未绑定的凭据。
@@ -89,16 +74,9 @@ func (c Config) Validate() error {
 		return errors.New("同步服务地址无效")
 	}
 	upstreams := make(map[string]Upstream, len(c.Upstreams))
-	servers := 0
 	for _, upstream := range c.Upstreams {
 		if upstream.ID == "" || upstream.Name == "" || upstreams[upstream.ID].ID != "" {
 			return errors.New("上游标识或名称无效")
-		}
-		if upstream.Kind != "" && upstream.Kind != SSEInspectorKind {
-			return errors.New("上游类型无效")
-		}
-		if upstream.Kind == SSEInspectorKind {
-			servers++
 		}
 		u, err := url.Parse(upstream.URL)
 		if err != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Scheme != "http" && u.Scheme != "https") {
@@ -114,10 +92,7 @@ func (c Config) Validate() error {
 		}
 		upstreams[upstream.ID] = upstream
 	}
-	if servers != 1 {
-		return errors.New("配置必须且只能包含一个 SSEInspector 上游")
-	}
-	for ruleIndex, rule := range c.Rules {
+	for _, rule := range c.Rules {
 		if err := rule.Validate(); err != nil {
 			return err
 		}
@@ -130,26 +105,6 @@ func (c Config) Validate() error {
 			if err != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" ||
 				u.Scheme != "http" && u.Scheme != "https" {
 				return errors.New("规则目标地址无效")
-			}
-		}
-		if !rule.Enabled {
-			// 停用规则允许保留未完成的密文草稿，重新启用时再按当前密钥代校验。
-			continue
-		}
-		for headerIndex, header := range rule.Headers {
-			if header.Secret != "" {
-				var secret vault.Secret
-				if json.Unmarshal([]byte(header.Secret), &secret) != nil || secret.Version != 1 ||
-					secret.Generation != c.Generation || secret.ID == "" || len(secret.Nonce) != 12 || len(secret.Ciphertext) < 16 {
-					return errors.New("请求头密文与当前密钥代不匹配")
-				}
-				secretID := SecretID(ruleIndex, headerIndex, header.Name)
-				if rule.ID != "" && header.ID != "" {
-					secretID = routing.SecretIDFor(rule.ID, header.ID, header.Name)
-				}
-				if secret.ID != secretID {
-					return errors.New("请求头密文绑定的位置或名称已变化，请重新加密")
-				}
 			}
 		}
 	}
@@ -198,6 +153,9 @@ func readWithVersion(path string, allowMissingVersion bool) (Config, error) {
 	decoder.DisallowUnknownFields()
 	var c Config
 	if err := decoder.Decode(&c); err != nil {
+		if errors.Is(err, routing.ErrLegacyHeaderOverrides) {
+			return Config{}, err
+		}
 		return Config{}, errors.New("客户端配置格式无效")
 	}
 	return c, nil
@@ -250,23 +208,14 @@ func LoadTemplate(path string) (Config, error) {
 	if c.Listen == "" {
 		c.Listen = "127.0.0.1:28474"
 	}
-	// 模板中未标类型的第一项视为 SSEInspector 上游，补齐标识、名称与请求压缩的默认值。
+	// 模板里的上游按声明原样保留：未标类型的就是直连上游，不再把第一项默认为 SSEInspector。
 	for index := range c.Upstreams {
 		upstream := &c.Upstreams[index]
-		if upstream.Kind == "" && index > 0 {
-			continue
-		}
-		if upstream.Kind == "" || upstream.Kind == SSEInspectorKind {
-			upstream.Kind = SSEInspectorKind
-		}
 		if upstream.ID == "" {
-			upstream.ID = "sseinspector"
+			upstream.ID = "upstream-" + strconv.Itoa(index+1)
 		}
 		if upstream.Name == "" {
-			upstream.Name = "SSEInspector"
-		}
-		if upstream.RequestCompression == "" {
-			upstream.RequestCompression = "zstd"
+			upstream.Name = upstream.ID
 		}
 	}
 	return c, nil

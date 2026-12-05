@@ -8,7 +8,9 @@ export interface CaptureMetadata {
   method: string;
   path: string;
   upstreamUrl: string;
+  /** 已脱敏的请求头；凭据身份由代理在脱敏前计算并单独传入。 */
   requestHeaders: Record<string, string>;
+  credential?: { hash: string; hint: string };
   contentEncoding?: string;
   /** 代理向上游实际发送的请求编码；未记录表示未知。 */
   upstreamRequestEncoding?: string;
@@ -16,6 +18,8 @@ export interface CaptureMetadata {
   apiEndpoint: ApiEndpoint;
   sessionId?: string;
   sessionIdKey?: string;
+  /** 客户端链路的非敏感关联标识；不能用作客户端身份认证。 */
+  chainTraceId?: string;
   /** WebSocket 记录专属：Responses WS 模式下该 turn 的 stream_id（隐式默认 lane 省略时为空） */
   streamId?: string;
   /** 客户端允许协商压缩；实际压缩消息由帧中的 RSV1 标记识别。 */
@@ -29,6 +33,8 @@ export type RecorderRpcMethod =
   | 'client-sync.abort'
   | 'client-sync.commit'
   | 'client-sync.status'
+  | 'client-sync.heartbeat'
+  | 'client-sync.failures'
   | 'client-sync.retry-failed'
   | 'requests.list'
   | 'credentials.list'
@@ -58,6 +64,8 @@ export interface RecorderRpcArgs {
   'client-sync.abort': [string];
   'client-sync.commit': [string, ClientSyncEvent[]];
   'client-sync.status': [];
+  'client-sync.heartbeat': [string];
+  'client-sync.failures': [string];
   'client-sync.retry-failed': [string];
   'requests.list': [number | undefined, number | undefined, RequestListFilter, string | undefined, string | undefined];
   'credentials.list': [];

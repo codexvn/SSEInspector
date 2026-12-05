@@ -45,7 +45,7 @@
     "test:ui-buffer": "tsx backend/test/ui-event-buffer.test.ts",
     "test:shutdown": "tsx backend/test/recorder-client-shutdown.test.ts",
     "test:capture-queue": "tsx backend/test/recorder-capture-queue.test.ts",
-    "test:client-sync": "tsx backend/test/client-sync-journal.test.ts && tsx backend/test/client-sync-materializer.test.ts && tsx backend/test/client-sync-auth.test.ts && tsx backend/test/client-sync-routes.test.ts",
+    "test:client-sync": "tsx backend/test/chain-protocol.test.ts && tsx backend/test/credential-redact.test.ts && tsx backend/test/credential-storage.test.ts && tsx backend/test/client-sync-journal.test.ts && tsx backend/test/client-sync-materializer.test.ts && tsx backend/test/client-sync-auth.test.ts && tsx backend/test/client-sync-routes.test.ts",
     "test:client-sync-integration": "tsx backend/test/client-sync-integration.test.ts",
     "test:client-chain": "tsx backend/test/client-chain-integration.test.ts",
     "test:token-speed": "tsx frontend/test/token-speed.test.ts",

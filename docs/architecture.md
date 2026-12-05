@@ -1,6 +1,6 @@
 # SSEInspector 项目架构
 
-SSEInspector 是 OpenAI / Anthropic API 的透明代理检查器：客户端把上游地址指向本代理，默认原样转发请求与响应，可选的上游压缩功能会在需要时解压响应；录制、合并与展示在旁路完成。SSEInspector 服务由三部分构成——主进程代理数据面（31 个 TypeScript 文件、约 4,980 行）、Recorder Worker 观察面（独立 worker_threads，持有数据库与全部解析逻辑）、Vue 3 前端（40 个文件、约 6,050 行），仓库另含独立 Go 客户端模块。当前注册 3 个 AI endpoint（`openai-chat`、`openai-responses`、`anthropic-messages`），其余 HTTP 路径一律透传录制，`/v1/responses` 的 WebSocket 升级走独立桥接（见「典型场景」）；上游目标由 `routing.ts` 按分流规则在多个上游中选定，规则与默认上游可在设置页动态配置（见「多上游分流」）；代理与观察面之间以保序延迟队列衔接，每轮投递量以 1 MiB 为软上限，主线程零解析、零数据库访问。
+SSEInspector 是 OpenAI / Anthropic API 的透明代理检查器：客户端把上游地址指向本代理，默认原样转发请求与响应，可选的上游压缩功能会在需要时解压响应；录制、合并与展示在旁路完成。SSEInspector 服务由三部分构成——主进程代理数据面（31 个 TypeScript 文件、约 4,980 行）、Recorder Worker 观察面（独立 worker_threads，持有数据库与全部解析逻辑）、Vue 3 前端（40 个文件、约 6,050 行），仓库另含独立 Go 客户端模块。当前注册 3 个 AI endpoint（`openai-chat`、`openai-responses`、`anthropic-messages`），其余 HTTP 路径一律透传录制，`/v1/responses` 的 WebSocket 升级走独立桥接（见「典型场景」）；上游目标由 `routing.ts` 按分流规则在多个上游中选定，服务端的规则与默认上游可在设置页动态配置（见「多上游分流」）；代理与观察面之间以保序延迟队列衔接，每轮投递量以 1 MiB 为软上限，主线程零解析、零数据库访问。
 
 对 AI 编码代理的行为约束见仓库根目录 `AGENTS.md`；本文描述架构事实与维护规则。
 
@@ -8,40 +8,40 @@ SSEInspector 是 OpenAI / Anthropic API 的透明代理检查器：客户端把�
 
 `client/` 是独立的 Go 模块，源码放在 `client/src/`，黑盒测试放在 `client/test/`。`client/src/main.go` 加密配置并启动本机代理、后台同步与管理页面；`init` 命令使用已有 GPG 密钥创建配置、主密钥文件和队列，从标准输入读取同步令牌。队列以 `libsqlite3` 构建标签链接 SQLCipher，打开队列前验证加密能力，拒绝以普通 SQLite 创建明文队列。
 
-转发目标是上游级别的配置。`upstreams` 数组是全部目标的唯一来源，其中必须且只能有一项 `kind` 为 `sseinspector`，它的 `url` 指向 SSEInspector 的代理地址并承接未命中规则的请求；其余上游由客户端直连，并在旁路录制请求、响应与指标后通过后台任务同步记录。经 SSEInspector 转发的请求由服务端录制，客户端只上报链路指标并附带 `X-SSEI-Client-Token`。配置版本为 2，版本 1 把运行模式与目标地址放在顶层，读取时直接拒绝并要求重新初始化，不做迁移。
+转发目标只来自规则，客户端可以脱离 SSEInspector 独立完成分流与模型映射。`upstreams` 数组中的目标全部平级，不再配置上游类型；客户端所在节点是否处于链路，由下游响应中的 `X-Ssei-Node` 声明决定。未命中任何规则的请求返回 404，客户端不发出上游请求，也不产生上报事件。直连上游由客户端在旁路录制请求、响应与指标后通过后台任务同步记录；经 SSEInspector 转发的请求由服务端录制，客户端只上报链路指标。同步请求凭 `X-SSEI-Client-Token` 完成认证。配置版本为 3，版本 1 与版本 2 的配置读取时直接拒绝并要求重新初始化，不做迁移。设计依据与方案对比见 `客户端独立分流与可选中继方案.md`。
 
 ### 模型规则与凭据
 
-配置的 `rules` 数组按顺序匹配请求正文中的顶层 `model` 字段，第一条启用且匹配的规则生效，未命中时沿用 SSEInspector 上游、原始模型名和原始请求头。每条规则必填 `enabled` 与 `model_pattern`（`*` 匹配包括斜线在内的任意字符），其余字段可选：`upstream_id` 引用 `upstreams` 中的目标，为空时沿用 SSEInspector 上游；`target` 是规则专属的直连地址，与 `upstream_id` 互斥使用；`model_rewrite` 是上游模型名，`rewrite_model` 控制是否把别名写入请求正文，`headers` 存放请求头规则。上游的压缩设置随目标一起生效：`request_compression` 取 `zstd`、`gzip`、`deflate`、`br` 或 `identity`，只压缩未压缩的 HTTP 请求正文，已压缩的请求保持原样；`response_compression` 与 `return_compressed` 的语义与服务端的上游压缩设置一致。HTTP 请求在转发前读取正文中的模型名；Responses WebSocket 连接按每一轮 `response.create` 消息中的模型名选路，同一连接上不同模型的轮次分别发往各自上游，响应中的模型名按同一规则回填。
+配置的 `rules` 数组按顺序取第一条启用且匹配的规则。匹配条件有两个：`model_pattern` 精确匹配请求正文中的顶层 `model` 字段，`prefix` 匹配请求路径前缀；两者至少填一项，都填时须同时满足。前缀须以单个 `/` 开头、不以 `/` 结尾且不含查询串，匹配要求结束在路径分段边界上（`/v1` 命中 `/v1/messages`，不命中 `/v10/messages`）。命中前缀后客户端从转发路径中剥离该前缀，查询串保持不变；服务端规则看到的是剥离后的路径，因此两侧的前缀规则可以叠加而互不干扰。其余字段可选：`upstream_id` 引用 `upstreams` 中的目标，`target` 是规则专属的直连地址，两者都填时以 `upstream_id` 为准；`model_rewrite` 是上游模型名，`rewrite_model` 控制是否把别名写入请求正文。上游的压缩设置随目标一起生效：`request_compression` 取 `zstd`、`gzip`、`deflate`、`br` 或 `identity`，只压缩未压缩的 HTTP 请求正文，已压缩的请求保持原样；`response_compression` 与 `return_compressed` 的语义与服务端的上游压缩设置一致。HTTP 请求在转发前读取正文中的模型名；Responses WebSocket 连接按每一轮 `response.create` 消息中的模型名选路，同一连接上不同模型的轮次分别发往各自上游，响应中的模型名按同一规则回填。
 
-`headers` 中的每项包含 `name`、`mode` 和加密后的 `secret`。`mode` 取 `set`、`set_if_missing` 或 `remove`；`Connection`、`Content-Length`、`Host`、`Transfer-Encoding` 等由协议层管理的请求头不能写入规则。客户端在规则命中并准备转发时才解密 `secret`，不会在启动时预先解密所有请求头。新建规则和请求头使用稳定 ID 绑定密文身份，规则排序或增删不会改变已有密文归属；未设置 ID 的配置仍按规则与请求头位置绑定。
+管理页面使用主密钥加密用户输入的凭据，返回以 `ssei_enc_v1.` 开头的密文，由用户写入调用工具的配置。客户端自动检查请求头并解密带标识的值，无须配置请求头名称；`Bearer` 等认证方案前缀保持原样，无标识的值透传，密文无效时拒绝请求。HTTP 和 WebSocket 均在读取模型或升级连接前解密请求副本，客户端直连上报保留调用方原始请求头。旧版模型规则中的空 `headers` 可继续读取；非空覆盖不能静默丢弃，读取时会提示用户移除并在调用工具中配置凭据。
 
-请求头规则只在配置文件中编辑，密文存放在 `secret` 字段。页面不读取或写入请求头覆盖与认证值。稳定 ID 密文不受规则排序变化影响；未设置 ID 的密文仍绑定规则与请求头位置。加密前随机数先持久化到队列的 `credential_nonces` 表，该表记录不能随事件确认删除；旧队列缺少此表时加密失败，不会自动创建空的随机数记录。此机制只对连续使用的同一数据库生效，不能单凭本地状态检测整套备份回滚或多个副本并行使用同一主密钥；备份恢复和密钥换代尚未实现。
+加密前随机数先持久化到队列的 `credential_nonces` 表，该表记录不能随事件确认删除；旧队列缺少此表时加密失败，不会自动创建空的随机数记录。此机制只对连续使用的同一数据库生效，不能单凭本地状态检测整套备份回滚或多个副本并行使用同一主密钥；备份恢复和密钥换代尚未实现。经 SSEInspector 转发时，服务端接收的是解密后的请求头，并按服务端原有规则录制。
 
-正文带 `Content-MD5`、`Digest`、`Signature` 等校验头、SigV4 签名或 `Cache-Control: no-transform` 时，客户端跳过模型改写和压缩，正文原样传输。正文不是合法 JSON 对象、无法识别 `model` 字段或请求本身没有正文时，客户端按未命中规则处理并继续转发，不会因此拒绝请求。直连模式下模型名被改写后，观测数据录制的是调用方发出的原始正文，与记录的原始请求头保持同一视图。
+正文带 `Content-MD5`、`Digest`、`Signature` 等校验头、SigV4 签名或 `Cache-Control: no-transform` 时，客户端跳过模型改写和压缩，正文原样传输。正文不是合法 JSON 对象、无法识别 `model` 字段或请求本身没有正文时，模型名视为空字符串参与匹配：只填写 `prefix` 的规则仍可命中，填写了 `model_pattern` 的规则不会命中；没有规则命中时返回 404。直连模式下模型名被改写后，观测数据录制的是调用方发出的原始正文，与记录的原始请求头保持同一视图。
 
 ### 中转压缩
 
-中转 HTTP 请求的压缩由两个请求头协商。`X-SSEI-Client-Token` 使用管理页面签发的客户端令牌认证本机客户端；`X-SSEI-Transport-Encoding: zstd` 声明外层传输编码，服务端校验它与 `Content-Encoding` 一致后在代理入口流式解压。两个请求头在进入录制和上游前被移除，模型凭据与 `Accept-Encoding` 不受影响。WebSocket 没有可按 HTTP 正文压缩的内容，因此不携带这两个请求头。服务端按现有压缩规则决定是否向上游再次压缩，录制保留调用方原始字节。
+中转 HTTP 请求的压缩由两个请求头协商。`X-SSEI-Client-Token` 使用管理页面签发的客户端令牌认证本机客户端；`X-SSEI-Transport-Encoding` 声明外层传输编码（如 `zstd`），服务端校验它与 `Content-Encoding` 一致后在代理入口流式解压。两个请求头在进入录制和上游前被移除，模型凭据与 `Accept-Encoding` 不受影响。客户端链路协议使用 `X-Ssei-Protocol`、`X-Ssei-Trace` 与 `X-Ssei-Hop` 请求头；服务端识别后在响应或 WebSocket 升级响应中返回 `X-Ssei-Node`，Recorder Worker 按链路标识列 `trace_id` 关联客户端上报的指标。普通上游的 WebSocket 轮次链路标识带 `:轮次号` 后缀。WebSocket 没有可按 HTTP 正文压缩的内容，因此不携带中继传输编码请求头。服务端按现有压缩规则决定是否向上游再次压缩，录制保留调用方原始字节。
 
 ### 同步与管理页面
 
 同步失败采用退避重试，默认单次间隔不超过 30 秒，不限制重试次数和总持续时间。服务端返回 400、409、422 或报告序号缺口时只阻塞对应请求并保留其事件；返回其他 4xx 时同步停止并在日志中报告，这类错误通常是令牌无效或同步地址路径配置错误，需要修正配置后重启。
 
-本机管理页面位于 `/__ssei/`，提供上游列表、模型规则、待同步队列数量和重试发送。页面可编辑 `listen`、`upstreams` 和模型规则；SSEInspector 上游在列表中固定为第一项，名称只读且不能删除。同步服务地址、凭据、请求头覆盖及主密钥只从配置文件读取，不通过页面修改。规则页面支持模型匹配、目标选择、模型别名及是否写回请求；每个上游的压缩设置沿用 SSEInspector 前端的压缩组件，WebSocket 不使用 HTTP 正文压缩。路径路由校验把 `/client-sync` 及其子路径和大小写变体保留给客户端同步接口，禁止将其配置为普通上游前缀。配置保存后重启客户端生效；页面与接口只返回非敏感字段，访问受回环地址与来源校验限制。客户端启动时先为上次异常退出遗留的未完成请求补写终态：已有完整响应的请求只补写指标，其余请求标记为采集不完整。
+本机管理页面位于 `/__ssei/`，提供上游列表、规则、凭据加密、待同步队列数量和重试发送。页面可编辑 `listen`、`upstreams` 和规则；上游列表中的每一项都可以增删改，不配置上游类型；规则未命中时返回 404。同步服务地址和主密钥由配置文件管理。规则页面支持路径前缀、模型匹配、目标选择、模型别名及是否写回请求；每个上游的压缩设置沿用 SSEInspector 前端的压缩组件，WebSocket 不使用 HTTP 正文压缩。路径路由校验把 `/client-sync` 及其子路径和大小写变体保留给客户端同步接口，禁止将其配置为普通上游前缀。配置保存后重启客户端生效；页面与接口不返回已保存的凭据，访问受回环地址与来源校验限制。客户端启动时先为上次异常退出遗留的未完成请求补写终态：已有完整响应的请求只补写指标，其余请求标记为采集不完整。
 
 `client/src/capture/` 提供事件的异步写入器：调用方将事件交给内存缓冲后即可继续处理流量，写入器按顺序提交 SQLCipher 队列，并在失败时报告和重试。内存缓冲中的事件尚未持久化，进程异常可能丢失；调用方关闭输入后须等待写入器排空，再关闭数据库。`client/src/service/` 协调代理、录制与同步的退出顺序。Responses WebSocket 连接由消息级代理处理：每一轮 `response.create` 单独选路、改写模型名并记录一轮的耗时与字节数；其他路径的 WebSocket 连接由反向代理透明转发并采集双向原始帧字节。WebSocket 不走 HTTP 正文压缩；开启压缩时，客户端到代理、代理到上游两段分别协商 permessage-deflate。
 
 ### 初始化模板
 
-初始化模板使用以下字段，GPG 目录、主密钥文件和队列文件必须是绝对路径，指纹是完整的 GPG 主密钥指纹。路径可以省略，默认使用用户目录下 `.sseinspector-client` 中的 `gnupg`、`master.gpg` 和 `queue.db`；`version` 可以省略，初始化产出的配置固定为版本 2。`upstreams` 中未标类型的 `kind` 或标为 `sseinspector` 的第一项会被视为 SSEInspector 上游，并补齐标识、名称与请求压缩默认值 `zstd`。模板不保存令牌或密钥代；`ssei-client init <模板路径> [配置路径]` 从管道读取 SSEInspector 签发的同步令牌，并创建加密配置。默认启动配置位置为 `.sseinspector-client/config.json`。
+初始化模板使用以下字段，GPG 目录、主密钥文件和队列文件必须是绝对路径，指纹是完整的 GPG 主密钥指纹。路径可以省略，默认使用用户目录下 `.sseinspector-client` 中的 `gnupg`、`master.gpg` 和 `queue.db`；`version` 可以省略，初始化产出的配置固定为版本 3。`upstreams` 中未填写的标识按声明顺序补为 `upstream-<序号>`，名称缺省时与标识相同；上游不携带类型字段，链路归属由响应中的节点声明决定。模板不保存令牌或密钥代；`ssei-client init <模板路径> [配置路径]` 从管道读取 SSEInspector 签发的同步令牌，并创建加密配置。默认启动配置位置为 `.sseinspector-client/config.json`。
 
 ```json
 {
   "listen": "127.0.0.1:28474",
   "sync_url": "https://ssei.example.invalid",
   "upstreams": [
-    {"id": "sseinspector", "name": "SSEInspector", "url": "http://127.0.0.1:3000", "kind": "sseinspector", "request_compression": "zstd"},
+    {"id": "relay", "name": "中继", "url": "http://127.0.0.1:3000", "request_compression": "zstd"},
     {"id": "internal", "name": "内网模型", "url": "http://127.0.0.1:8000"}
   ],
   "gpg_path": "gpg",
@@ -64,13 +64,25 @@ SSEInspector 是 OpenAI / Anthropic API 的透明代理检查器：客户端把�
 
 代理端提供 `POST /client-sync/v1/events:batch` 接收接口，使用管理页面签发的独立客户端令牌认证，令牌摘要保存在数据库旁的 `client-sync.json`。接口支持 zstd 压缩的 multipart 事件，并按块交给 Recorder Worker；Worker 将事件清单解析到内存，正文分块暂存于连接专属的 SQLite 临时数据库。临时数据库随连接关闭而清理，位于服务端的临时数据与服务端数据库一样不由客户端密钥加密；接入端不会修改连接的 `temp_store` 设置。
 
-Recorder Worker 按需创建 `client_sync_requests`、`client_sync_events`、`client_sync_event_payload_parts` 与 `client_sync_materializations` 表，并设置 SQLite 连接的 `synchronous=FULL`。事件的客户端身份来自认证结果，Worker 增量计算载荷摘要；通过校验后，事件与正文分块在同一事务中发布。同一客户端、队列世代、请求和序号重复到达时，内容一致视为重传，内容冲突则回滚整个事务。事务提交后返回最高连续序号及已观察到的缺口。
+Recorder Worker 按需创建 `client_sync_requests`、`client_sync_events`、`client_sync_event_payload_parts`、`client_sync_materializations` 与 `client_sync_presence` 表，并设置 SQLite 连接的 `synchronous=FULL`。初始化会为旧版本建立的库补齐 `client_sync_materializations.failed_at` 列和 `client_sync_presence` 表，已有数据保持不变。事件的客户端身份来自认证结果，Worker 增量计算载荷摘要；通过校验后，事件与正文分块在同一事务中发布。同一客户端、队列世代、请求和序号重复到达时，内容一致视为重传，内容冲突则回滚整个事务。事务提交后返回最高连续序号及已观察到的缺口。
 
 当直连请求的结束指标和此前事件均已连续提交时，Recorder Worker 将事件恢复为请求记录，并在同一事务中写入原始响应、工具调用和恢复标记。恢复标记阻止重复创建记录，并阻止请求结束后追加事件；不同客户端或队列世代的工具结果互不回填。未完成的请求保留在接收日志中，不显示为已完成记录。恢复目前会在 Recorder Worker 中汇集完整正文并解析，大正文可能增加内存占用和阻塞时间，需要进一步优化。
 
 客户端采集的记录额外保存本机测得的连接阶段指标：`dns_ms`、`connect_ms`、`tls_ms` 与 `connection_reused`。这些值只在客户端采集的记录中存在，HTTP 代理记录为 null；连接复用时三段耗时为 null。详情页的耗时分解在「发送请求」段之前插入 DNS、建立连接、TLS 握手三段，「发送请求」只显示扣除连接阶段后的上传时间；连接阶段全部缺失时保持原有四段形态。
 
-管理接口 `GET /api/client-sync/status` 汇总各客户端已接收请求的待处理、已处理和处理失败数量。该统计不包括客户端本地尚未发送的队列，也不表示已处理的请求仍保存在请求表中。管理页面可以重新处理失败的记录；重试只改变处理状态，不删除或改写原始事件。
+管理接口 `GET /api/client-sync/status` 汇总各客户端已接收请求的待处理、已处理、处理失败数量和最近联系时间 `lastSeenAt`。该统计不包括客户端本地尚未发送的队列，也不表示已处理的请求仍保存在请求表中。客户端清单取「已接收过请求」与「有心跳记录」两者的并集，因此只发过心跳、尚未上报请求的客户端也会返回，三个计数为零。管理页面可以重新处理失败的记录；重试只改变处理状态，不删除或改写原始事件。
+
+## 客户端在线状态
+
+客户端在同步队列空闲时每 30 秒调用一次 `POST /client-sync/v1/heartbeat`，接口使用与事件上报相同的客户端令牌认证，不读取正文、不进入事件日志，成功返回 `204`。Recorder Worker 把服务端当前时间写入 `client_sync_presence.last_seen_at`。心跳与事件上报共用故障退避：服务端不可达时按指数退避重试且不限制次数。同步循环每轮先上报队列中的事件，队列为空时才发送心跳；心跳处于退避期间时，新事件会唤醒循环并立即上报，不需要等待心跳恢复。
+
+「在线」表示客户端进程正在运行且能连上服务端，判定规则是最近联系时间在 90 秒以内。该状态不表示客户端有流量，也不反映其本地待发送队列。管理页面在前台每 15 秒刷新一次状态，在线时显示绿点和「在线」，超过判定窗口后显示「离线」及最近联系时刻；从未联系过的客户端显示「未联系」。
+
+## 处理失败的原因
+
+事件接收成功后，将其恢复为请求记录的处理过程可能失败，例如事件生命周期不完整、事件序号不连续或正文完整性校验失败。此类失败写入 `client_sync_materializations.error` 与 `failed_at`，其中 `error` 只保存代码内定义的原因文本，不包含请求正文片段或凭据。
+
+管理接口 `GET /api/client-sync/clients/:id/failures` 按客户端返回当前失败的请求标识、原因和失败时间，客户端不存在时返回 `404`。页面上「处理失败」一列显示数量，点击可展开每条记录的原因。原因可用于判断重试是否有意义：数据本身损坏时重试会再次失败，需要修正客户端或等待客户端补齐事件后再重试。
 
 ## 总体架构图
 
@@ -221,7 +233,7 @@ WebSocket 升级请求（`GET /v1/responses` 携带 `Upgrade: websocket` 头）�
 
 ### 多上游分流
 
-上游目标不是全局单值，而是由 `routing.ts` 在每次转发前按同一张规则表解析，HTTP 代理路由、catch-all 透传与 WebSocket 升级三处消费点行为一致。规则表为有序数组：自上而下取第一条启用且前缀命中的规则；前缀按路径段边界匹配（`/v1` 命中 `/v1` 与 `/v1/...`，不命中 `/v1foo`）；命中规则的请求按挂载点语义剥离前缀后转发（`/easytier/v1/models` 上游收到 `/v1/models`，路径恰为前缀时剥离为 `/`，query 串原样保留；需要在上游保留前缀时，把前缀写进规则上游地址的路径即可组合还原），根前缀 `/` 无可剥离；未命中则回落默认上游，默认上游不剥离、转发完整请求路径；两者皆无时 HTTP 请求返回 503 状态码与中文错误信息，WebSocket 升级回写 503 后关闭连接，被拒绝的请求不产生录制记录。
+服务端的代理目标不是全局单值，而是由 `routing.ts` 在每次转发前按同一张规则表解析，HTTP 代理路由、catch-all 透传与 WebSocket 升级三处消费点行为一致。本节描述的是 SSEInspector 服务端的分流；Go 客户端的未命中行为是返回 404，见 `客户端独立分流与可选中继方案.md`。规则表为有序数组：自上而下取第一条启用且前缀命中的规则；前缀按路径段边界匹配（`/v1` 命中 `/v1` 与 `/v1/...`，不命中 `/v1foo`）；命中规则的请求按挂载点语义剥离前缀后转发（`/easytier/v1/models` 上游收到 `/v1/models`，路径恰为前缀时剥离为 `/`，query 串原样保留；需要在上游保留前缀时，把前缀写进规则上游地址的路径即可组合还原），根前缀 `/` 无可剥离；未命中则回落默认上游，默认上游不剥离、转发完整请求路径；两者皆无时 HTTP 请求返回 503 状态码与中文错误信息，WebSocket 升级回写 503 后关闭连接，被拒绝的请求不产生录制记录。
 
 配置持久化在与 SQLite 同目录的 `routing.json`（数据卷内，随库备份），保存走整文档替换：校验通过后先写入临时文件并原子替换目标文件，再整体替换内存快照，因此保存即时生效、无需重启，在途请求继续读旧快照。默认上游有两个来源：CLI `--upstream`（可选参数）与设置页保存值；显式传入时以 CLI 传入值为准（仅本次运行生效，不回写文件），设置页会显示覆盖提示。
 
@@ -269,7 +281,9 @@ DuckDB 使用系统临时目录中的磁盘数据库暂存，内存上限按主�
 
 ### 存储：不做迁移的检查记录库
 
-TypeORM 以 `synchronize: true` 同步 schema，不维护 migration；实体不兼容变更时删除旧 DB 重建。`requests` 表含必填 `api_type` 与 `api_endpoint` 列，读路径以这两列为准，path 只用于展示与搜索；记录身份经 `resolveRecordIdentity` 单一入口校验（透传要求两列同时为 `passthrough`，AI 校验 path 与 endpoint 一致）。请求凭据的 SHA-256 写入 `credential_hash`，已有记录在 Worker 初始化时分批补齐；`credential_aliases` 表保存哈希与别名，密钥简写由已有请求头生成。SQLite 更新大正文所在行会产生大量磁盘写入，因此大数据库首次启动可能需要较长时间。列表经 Worker 按完整哈希筛选，筛选项支持按密钥简写、哈希和别名查找。慢 SQL（超过 200ms）只输出耗时与 SQL 文本，不输出参数与结果。
+TypeORM 以 `synchronize: true` 同步 schema，不维护 migration；实体不兼容变更时删除旧 DB 重建。`requests` 表含必填 `api_type` 与 `api_endpoint` 列，读路径以这两列为准，path 只用于展示与搜索；记录身份经 `resolveRecordIdentity` 单一入口校验（透传要求两列同时为 `passthrough`，AI 校验 path 与 endpoint 一致）。请求凭据在落库前脱敏，`credential_hash` 保存脱敏前计算的 SHA-256，`credential_hint` 保存脱敏前计算的开头和结尾各 4 个字符。`credential_aliases` 表保存哈希与别名。启动时分批补齐旧记录缺失的 `credential_hash` 与 `credential_hint`，补齐过程只读取旧记录的原始请求头，不修改请求头本身，因此脱敏功能上线前写入的记录保持原样。SQLite 更新大正文所在行会产生大量磁盘写入，因此大数据库首次启动可能需要较长时间。列表经 Worker 按完整哈希筛选，筛选项支持按密钥简写、哈希和别名查找。慢 SQL（超过 200ms）只输出耗时与 SQL 文本，不输出参数与结果。
+
+请求头脱敏由 `credential-redact.ts` 的 `redactCredentialHeaders` 统一实现，HTTP 代理、WebSocket 代理和客户端上报物化三条写入路径都在构造记录时调用。脱敏只处理 `authorization`（仅 Bearer 方案）、`x-api-key`、`x-goog-api-key` 与 `api-key` 四类凭据头：凭据长度不小于 12 时保留开头和结尾各 4 个字符，中间替换为省略号；更短的凭据整体替换为省略号。凭据哈希与简写必须在替换之前用完整值计算，替换后的值无法还原，也不能再用于计算哈希。请求正文、工具调用参数和响应内容不属于脱敏范围，代理按原样保存。
 
 ### 前端：展示面
 ### 字体与排版
@@ -295,7 +309,7 @@ TypeORM 以 `synchronize: true` 同步 schema，不维护 migration；实体不�
 | `backend/src/proxy.ts` | 数据面转发与字节 tee，`forward()` 唯一转发入口 |
 | `backend/src/proxy-headers.ts` | HTTP 与 WebSocket 代理共用的请求头过滤和会话标识提取 |
 | `backend/src/proxy-compression.ts` | 请求和响应的流式编码、解码与客户端编码选择 |
-| `backend/src/credential-hash.ts` + `entity/CredentialAlias.ts` | 凭据哈希与简写的计算，以及哈希与别名的持久化模型 |
+| `backend/src/credential-hash.ts` + `credential-redact.ts` + `entity/CredentialAlias.ts` | 凭据哈希与简写的计算、请求头脱敏，以及哈希与别名的持久化模型 |
 | `backend/src/routing.ts` | 多上游分流：前缀规则与默认上游解析、校验、routing.json 持久化 |
 | `backend/src/retention.ts` | 数据轮转：retention.json 配置读写与校验、轮转判定纯函数 |
 | `backend/src/ws-proxy.ts` | WebSocket 升级接管：按压缩设置选择 httpxy 透传桥或压缩桥，双向字节 tee |

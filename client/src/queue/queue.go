@@ -131,6 +131,13 @@ func (q *Queue) initialize(ctx context.Context, create bool) error {
 		if version != 1 || q.epoch == "" {
 			return errors.New("队列身份或版本无效")
 		}
+		// 运行中请求可以先持久化、后决定上报方式；老队列中原有事件保持可发送。
+		_, err := q.db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS queue_upload_holds (
+			request_id TEXT PRIMARY KEY REFERENCES queue_requests(request_id) ON DELETE CASCADE
+		)`)
+		if err != nil {
+			return err
+		}
 		return nil
 	}
 	var epoch [16]byte
@@ -157,6 +164,9 @@ func (q *Queue) initialize(ctx context.Context, create bool) error {
 			FOREIGN KEY (request_id) REFERENCES queue_requests(request_id) ON DELETE CASCADE
 		)`,
 		`CREATE TABLE queue_retired (request_id TEXT PRIMARY KEY)`,
+		`CREATE TABLE queue_upload_holds (
+			request_id TEXT PRIMARY KEY REFERENCES queue_requests(request_id) ON DELETE CASCADE
+		)`,
 		`CREATE TABLE credential_nonces (nonce BLOB PRIMARY KEY NOT NULL)`,
 	} {
 		if _, err := tx.ExecContext(ctx, statement); err != nil {
@@ -227,6 +237,15 @@ func (q *Queue) ReserveCredentialNonce(ctx context.Context, key []byte) ([]byte,
 
 // Append 在同一个事务中分配序号并保存载荷；成功后事件已经持久化。
 func (q *Queue) Append(ctx context.Context, requestID, kind, metadata string, payload []byte) (Event, error) {
+	return q.append(ctx, requestID, kind, metadata, payload, false)
+}
+
+// AppendHeld 将首个事件和上报暂缓状态写入同一事务，避免同步任务抢先发送。
+func (q *Queue) AppendHeld(ctx context.Context, requestID, kind, metadata string, payload []byte) (Event, error) {
+	return q.append(ctx, requestID, kind, metadata, payload, true)
+}
+
+func (q *Queue) append(ctx context.Context, requestID, kind, metadata string, payload []byte, hold bool) (Event, error) {
 	if requestID == "" || kind == "" || !json.Valid([]byte(metadata)) || !strings.HasPrefix(strings.TrimSpace(metadata), "{") {
 		return Event{}, errors.New("待同步事件格式无效")
 	}
@@ -265,6 +284,14 @@ func (q *Queue) Append(ctx context.Context, requestID, kind, metadata string, pa
 	if finished {
 		return Event{}, errors.New("已完成的队列请求不能追加事件")
 	}
+	if hold {
+		if event.Sequence != 0 {
+			return Event{}, errors.New("只能暂缓尚未开始的请求")
+		}
+		if _, err = tx.ExecContext(ctx, "INSERT INTO queue_upload_holds (request_id) VALUES (?)", requestID); err != nil {
+			return Event{}, fmt.Errorf("暂缓队列请求失败: %w", err)
+		}
+	}
 	if _, err = tx.ExecContext(ctx, `INSERT INTO queue_events
 		(request_id, sequence, event_id, kind, metadata, payload, payload_sha256) VALUES (?, ?, ?, ?, ?, ?, ?)`,
 		event.RequestID, event.Sequence, event.EventID, event.Kind, event.Metadata, event.Payload, event.SHA256); err != nil {
@@ -283,8 +310,8 @@ func (q *Queue) Append(ctx context.Context, requestID, kind, metadata string, pa
 // 读取完成后立即释放连接，不在发送期间持有数据库锁。
 func (q *Queue) Next(ctx context.Context) (Event, error) {
 	var event Event
-	err := q.db.QueryRowContext(ctx, `SELECT request_id, sequence, event_id, kind, metadata, payload, payload_sha256
-		FROM queue_events ORDER BY rowid LIMIT 1`).
+	err := q.db.QueryRowContext(ctx, `SELECT e.request_id, e.sequence, e.event_id, e.kind, e.metadata, e.payload, e.payload_sha256
+		FROM queue_events e WHERE NOT EXISTS (SELECT 1 FROM queue_upload_holds h WHERE h.request_id = e.request_id) ORDER BY e.rowid LIMIT 1`).
 		Scan(&event.RequestID, &event.Sequence, &event.EventID, &event.Kind, &event.Metadata, &event.Payload, &event.SHA256)
 	return event, err
 }
@@ -294,7 +321,8 @@ func (q *Queue) NextExcluding(ctx context.Context, excluded map[string]struct{})
 	if len(excluded) == 0 {
 		return q.Next(ctx)
 	}
-	rows, err := q.db.QueryContext(ctx, `SELECT request_id, sequence FROM queue_events ORDER BY rowid`)
+	rows, err := q.db.QueryContext(ctx, `SELECT e.request_id, e.sequence FROM queue_events e
+		WHERE NOT EXISTS (SELECT 1 FROM queue_upload_holds h WHERE h.request_id = e.request_id) ORDER BY e.rowid`)
 	if err != nil {
 		return Event{}, err
 	}
@@ -329,6 +357,72 @@ func (q *Queue) NextExcluding(ctx context.Context, excluded map[string]struct{})
 	return event, err
 }
 
+// ReleaseHeld 允许已确认需要完整上报的请求参与同步；事件内容和顺序保持不变。
+func (q *Queue) ReleaseHeld(ctx context.Context, requestID string) error {
+	result, err := q.db.ExecContext(ctx, "DELETE FROM queue_upload_holds WHERE request_id = ?", requestID)
+	if err != nil {
+		return fmt.Errorf("恢复队列请求上报失败: %w", err)
+	}
+	count, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("读取队列暂缓状态失败: %w", err)
+	}
+	if count != 1 {
+		return errors.New("队列请求没有处于暂缓状态")
+	}
+	return nil
+}
+
+// CompleteHeldMetrics 将尚未发送的完整暂存记录原子替换为链路指标，并同时结束请求。
+// 调用方只能在确认下游已经负责完整记录后使用；失败时事务回滚并保留原始事件。
+func (q *Queue) CompleteHeldMetrics(ctx context.Context, requestID, startMetadata, metricsMetadata string) error {
+	for _, metadata := range []string{startMetadata, metricsMetadata} {
+		if !json.Valid([]byte(metadata)) || !strings.HasPrefix(strings.TrimSpace(metadata), "{") {
+			return errors.New("链路指标元数据无效")
+		}
+	}
+	tx, err := q.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("开始队列指标转换事务失败: %w", err)
+	}
+	defer tx.Rollback()
+	var nextSequence, acknowledged int64
+	var finished bool
+	err = tx.QueryRowContext(ctx, `SELECT r.next_sequence, r.acked_through, r.finished
+		FROM queue_requests r JOIN queue_upload_holds h ON h.request_id = r.request_id WHERE r.request_id = ?`, requestID).
+		Scan(&nextSequence, &acknowledged, &finished)
+	if err != nil {
+		return fmt.Errorf("读取暂缓请求失败: %w", err)
+	}
+	if finished || nextSequence == 0 || acknowledged != -1 {
+		return errors.New("暂缓请求不能转换为链路指标")
+	}
+	var firstKind string
+	if err = tx.QueryRowContext(ctx, "SELECT kind FROM queue_events WHERE request_id = ? AND sequence = 0", requestID).Scan(&firstKind); err != nil || firstKind != "request.started" {
+		return errors.New("暂缓请求缺少开始事件")
+	}
+	if _, err = tx.ExecContext(ctx, "DELETE FROM queue_events WHERE request_id = ?", requestID); err != nil {
+		return fmt.Errorf("替换暂缓请求失败: %w", err)
+	}
+	if _, err = tx.ExecContext(ctx, "UPDATE queue_requests SET next_sequence = 0 WHERE request_id = ?", requestID); err != nil {
+		return fmt.Errorf("重置暂缓请求序号失败: %w", err)
+	}
+	sequence := int64(0)
+	if err = appendRecoveryEvent(ctx, tx, requestID, &sequence, "request.started", startMetadata); err != nil {
+		return err
+	}
+	if err = appendRecoveryEvent(ctx, tx, requestID, &sequence, "metrics.completed", metricsMetadata); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, "UPDATE queue_requests SET finished = 1 WHERE request_id = ?", requestID); err != nil {
+		return fmt.Errorf("结束链路指标请求失败: %w", err)
+	}
+	if _, err = tx.ExecContext(ctx, "DELETE FROM queue_upload_holds WHERE request_id = ?", requestID); err != nil {
+		return fmt.Errorf("恢复链路指标上报失败: %w", err)
+	}
+	return tx.Commit()
+}
+
 // RecoverUnfinished 为进程异常退出时仍标记未完成的请求补写终态。
 // 已完成响应只需补写缺失指标；其余请求明确标记采集不完整，不能伪装成完整记录。
 func (q *Queue) RecoverUnfinished(ctx context.Context) (int, error) {
@@ -357,6 +451,10 @@ func (q *Queue) RecoverUnfinished(ctx context.Context) (int, error) {
 		if err := q.recoverUnfinishedRequest(ctx, requestID); err != nil {
 			return 0, err
 		}
+	}
+	// 异常退出时无法确认下游的处理结果：恢复完整记录，宁可重复也不丢数据。
+	if _, err := q.db.ExecContext(ctx, "DELETE FROM queue_upload_holds"); err != nil {
+		return 0, fmt.Errorf("恢复暂缓上报的请求失败: %w", err)
 	}
 	return len(requestIDs), nil
 }

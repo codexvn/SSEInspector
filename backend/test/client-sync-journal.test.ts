@@ -10,6 +10,7 @@ import {
   clientSyncStatus,
   initializeClientSyncJournal,
   readClientSyncPayload,
+  touchClientSyncPresence,
   type ClientSyncEvent,
 } from '../src/recorder/client-sync-journal';
 import { ClientSyncStream } from '../src/recorder/client-sync-stream';
@@ -189,8 +190,21 @@ async function run(): Promise<void> {
     await assert.rejects(commitClientSyncEvents(db, 'client-a', [event(4, 'late')]), /序号冲突/);
     await assert.rejects(commitClientSyncEvents(db, 'client-a', [event(3, 'changed')]), /序号冲突/);
     const status = await clientSyncStatus(db);
-    assert.deepEqual(status.find(item => item.clientId === 'client-a'), { clientId: 'client-a', pending: 1, completed: 1, failed: 0 });
-    assert.deepEqual(status.find(item => item.clientId === 'client-b'), { clientId: 'client-b', pending: 1, completed: 0, failed: 0 });
+    assert.deepEqual(status.find(item => item.clientId === 'client-a'), { clientId: 'client-a', pending: 1, completed: 1, failed: 0, lastSeenAt: null });
+    assert.deepEqual(status.find(item => item.clientId === 'client-b'), { clientId: 'client-b', pending: 1, completed: 0, failed: 0, lastSeenAt: null });
+    // 旧版本建立的库没有 failed_at 列和 presence 表；重新初始化必须就地补齐且保留已有数据。
+    await db.query('ALTER TABLE client_sync_materializations DROP COLUMN failed_at');
+    await db.query('DROP TABLE client_sync_presence');
+    await initializeClientSyncJournal(db);
+    const upgradedColumns = (await db.query('PRAGMA table_info(client_sync_materializations)')).map((column: { name: string }) => column.name);
+    assert.ok(upgradedColumns.includes('failed_at'), '重新初始化应补齐 failed_at 列');
+    await touchClientSyncPresence(db, 'client-a', 1_700_000_000_000);
+    assert.equal((await clientSyncStatus(db)).find(item => item.clientId === 'client-a').lastSeenAt, 1_700_000_000_000);
+    assert.equal((await clientSyncStatus(db)).find(item => item.clientId === 'client-a').completed, 1, '升级不得丢失已有处理状态');
+    // 只有心跳、没有任何请求记录的客户端也必须出现在状态里，且计数为零。
+    await touchClientSyncPresence(db, 'heartbeat-only', 1_700_000_002_000);
+    const heartbeatOnly = (await clientSyncStatus(db)).find(item => item.clientId === 'heartbeat-only');
+    assert.deepEqual(heartbeatOnly, { clientId: 'heartbeat-only', pending: 0, completed: 0, failed: 0, lastSeenAt: 1_700_000_002_000 });
   } finally {
     if (db.isInitialized) await db.destroy();
     await fs.rm(dir, { recursive: true, force: true });

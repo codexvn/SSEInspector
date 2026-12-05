@@ -27,9 +27,11 @@ import type { Socket } from 'node:net';
 import type { Duplex } from 'node:stream';
 import { findWsEndpointDefinition, type EndpointDefinition } from './endpoints';
 import { resolveUpstream } from './routing';
-import { beginWsCapture, endWsCapture, wsCaptureChunk } from './recorder/client';
+import { beginWsCapture, endWsCapture, recorderAvailable, wsCaptureChunk } from './recorder/client';
 import type { WsCaptureCloseReason } from './recorder/protocol';
 import { extractSessionId, filterHeaders, flattenHeaders } from './proxy-headers';
+import { redactCredentialHeaders } from './credential-redact';
+import { CHAIN_NODE_HEADER, parseChainRequest, removeChainHeaders } from './chain-protocol';
 import { getLogger, serializeError } from './logger';
 
 import { removeWebSessionCookie } from './web-auth-cookie';
@@ -161,7 +163,10 @@ export function createUpgradeHandler(options: UpgradeHandlerOptions) {
       }
       captureId = `client:${clientId}:${connectionId}`;
     }
-    bridge(definition, req, socket, head, pathname, effectivePathname, resolved, captureId).catch(error => {
+    // 链路标识与客户端身份不同：它只负责记录归属，不能替代令牌认证。
+    const chainRequest = parseChainRequest(req.rawHeaders);
+    removeChainHeaders(req.headers);
+    bridge(definition, req, socket, head, pathname, effectivePathname, resolved, captureId, chainRequest?.traceId).catch(error => {
       logger.error({ path: pathname, err: serializeError(error) }, 'ws bridge failed');
       // 拨号失败时 httpxy 可能已回写错误响应；兜底销毁避免悬挂半开连接
       socket.destroy();
@@ -179,6 +184,7 @@ async function bridge(
   effectivePathname: string,
   resolved: ReturnType<typeof resolveUpstream>,
   captureId?: string,
+  chainTraceId?: string,
 ): Promise<void> {
   // 无上游可用时以 503 明确拒绝握手，让 WS 客户端拿到状态码而非裸重置。
   // 出网路径已由调用方按分流规则改写进 req.url；此处 origin 建连、req.url 带出
@@ -199,6 +205,7 @@ async function bridge(
     .test(req.headers['sec-websocket-extensions'] ?? '');
 
   logger.info({ requestId: id, method: 'WS', path: clientPathname, target }, 'ws connection started');
+  const redacted = redactCredentialHeaders(flattenHeaders(filterHeaders(req.headers)));
   beginWsCapture({
     id,
     startedAt,
@@ -206,11 +213,13 @@ async function bridge(
     method: 'WS',
     path: clientPathname,
     upstreamUrl: target,
-    requestHeaders: flattenHeaders(filterHeaders(req.headers)),
+    requestHeaders: redacted.headers,
+    credential: redacted.identity,
     apiType: definition.provider,
     apiEndpoint: definition.endpoint,
     sessionId: session?.value,
     sessionIdKey: session?.key,
+    chainTraceId,
     wsCompressionOffered: wsCompressionOffered || resolved.compression?.websocket === true,
   });
 
@@ -237,13 +246,40 @@ async function bridge(
   if (resolved.compression?.websocket) {
     bridgeCompressedWebSocket({ req, socket, head, target: `${target}${new URL(req.url ?? '/', 'http://localhost').search}`,
       onRequestChunk: chunk => wsCaptureChunk(id, 'request', chunk),
-      onResponseChunk: chunk => wsCaptureChunk(id, 'response', chunk), finish });
+      onResponseChunk: chunk => wsCaptureChunk(id, 'response', chunk), finish, chainResponse: chainTraceId !== undefined && recorderAvailable() });
     return;
   }
 
   // httpxy 只接收 origin；目标地址自带的路径需显式拼到请求路径之前。
   req.url = targetPath + new URL(req.url ?? '/', 'http://localhost').search;
+  // 链路响应头不属于业务协议；上游返回后立即移除，成功握手时替换为本节点声明。
+  delete req.headers[CHAIN_NODE_HEADER];
   const { proxyUpgrade } = await import('httpxy');
+  const originalWrite = socket.write.bind(socket);
+  const announceChain = chainTraceId !== undefined && recorderAvailable();
+  // httpxy 把上游 101 头原样写给客户端；链路私有头必须在写入前移除并替换为本节点声明。
+  socket.write = function patchedWrite(this: Socket, chunk: unknown, encoding?: unknown, callback?: unknown) {
+    if (typeof chunk !== 'string' && !Buffer.isBuffer(chunk) && !(chunk instanceof Uint8Array)) {
+      return originalWrite(chunk as never, encoding as never, callback as never);
+    }
+    const header = typeof chunk === 'string' ? Buffer.from(chunk) : Buffer.from(chunk as Uint8Array);
+    const end = header.indexOf('\r\n\r\n');
+    if (end >= 0) {
+      const lines = header.subarray(0, end).toString('utf8').split('\r\n');
+      const status = lines[0] ?? '';
+      const kept = lines.slice(1).filter(line => {
+        const name = line.slice(0, line.indexOf(':')).trim().toLowerCase();
+        return name !== 'x-ssei-protocol' && name !== 'x-ssei-trace' && name !== 'x-ssei-hop' && name !== 'x-ssei-node';
+      });
+      if (announceChain) kept.push('X-Ssei-Protocol: 1', 'X-Ssei-Node: server');
+      const rebuilt = Buffer.from(`${[status, ...kept].join('\r\n')}\r\n\r\n`);
+      const rest = header.subarray(end + 4);
+      const replacement = Buffer.concat([rebuilt, rest]);
+      if (typeof encoding === 'function') return originalWrite(replacement, encoding as (error?: Error | null) => void);
+      return originalWrite(replacement, encoding as never, callback as never);
+    }
+    return originalWrite(chunk as never, encoding as never, callback as never);
+  } as never;
   const proxySocket = await proxyUpgrade(origin, req, socket, head, { changeOrigin: true, xfwd: false });
   socket.on('data', chunk => wsCaptureChunk(id, 'request', chunk));
   proxySocket.on('data', chunk => wsCaptureChunk(id, 'response', chunk));

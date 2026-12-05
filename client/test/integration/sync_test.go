@@ -133,7 +133,7 @@ func TestNodeDirectReceiver(t *testing.T) {
 	defer transport.CloseIdleConnections()
 	var failures atomic.Int32
 	served := make(chan struct{})
-	handler := proxy.Direct{Default: directUpstream(target), Transport: transport, Recorder: recorder,
+	handler := proxy.Direct{Rules: rootRules(target), Transport: transport, Recorder: recorder,
 		NewID: func() (string, error) { return "integration-direct", nil }, OnError: func(error) { failures.Add(1) }}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer close(served)
@@ -173,7 +173,6 @@ func TestNodeDirectReceiver(t *testing.T) {
 // 中转模式使用外层 zstd 压缩请求，真实 SSEInspector 代理入口必须还原调用方原始字节。
 func TestNodeThroughReceiver(t *testing.T) {
 	proxyEndpoint := os.Getenv("SSEI_TEST_PROXY")
-	token := os.Getenv("SSEI_TEST_TOKEN")
 	if proxyEndpoint == "" {
 		t.Skip("由服务端集成测试启动")
 	}
@@ -194,8 +193,8 @@ func TestNodeThroughReceiver(t *testing.T) {
 		t.Fatal(err)
 	}
 	var failures atomic.Int32
-	server := httptest.NewServer(proxy.Through{Target: target, Transport: transport, ClientToken: token, Default: serverUpstream(target),
-		OnError: func(error) { failures.Add(1) }})
+	server := httptest.NewServer(proxy.Through{Direct: &proxy.Direct{Transport: transport, Recorder: capture.New(nil), Rules: rootRules(target),
+		OnError: func(error) { failures.Add(1) }}})
 	defer server.Close()
 	payload := strings.Repeat(`{"model":"echo-test"}`, 1000)
 	request, err := http.NewRequest(http.MethodPost, server.URL+"/client-through-echo", strings.NewReader(payload))

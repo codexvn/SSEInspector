@@ -15,20 +15,6 @@ type ValidationError struct{ Message string }
 
 func (e *ValidationError) Error() string { return e.Message }
 
-// HeaderName 返回配置文件中指定请求头的名称，不暴露其值。
-func HeaderBinding(path string, ruleIndex, headerIndex int) (string, string, string, error) {
-	c, err := read(path)
-	if err != nil {
-		return "", "", "", err
-	}
-	if ruleIndex < 0 || ruleIndex >= len(c.Rules) || headerIndex < 0 || headerIndex >= len(c.Rules[ruleIndex].Headers) {
-		return "", "", "", &ValidationError{"请求头规则已变化，请刷新后重试"}
-	}
-	rule := c.Rules[ruleIndex]
-	header := rule.Headers[headerIndex]
-	return header.Name, rule.ID, header.ID, nil
-}
-
 // Editable 是管理页面允许修改的字段；密钥、队列路径、凭据和 GPG 设置不在此列，
 // 它们只能在初始化时写入或由运维直接编辑配置文件。
 type Editable struct {
@@ -38,7 +24,7 @@ type Editable struct {
 	Rules     []routing.Rule `json:"rules"`
 }
 
-// ReadEditable 返回可编辑配置，隐藏仅能通过配置文件管理的请求头。
+// ReadEditable 返回管理页面可编辑的配置字段。
 func ReadEditable(path string) (Editable, error) {
 	c, err := read(path)
 	if err != nil {
@@ -48,7 +34,6 @@ func ReadEditable(path string) (Editable, error) {
 	for i, rule := range c.Rules {
 		rules[i] = rule
 		rules[i].SourceIndex = i + 1
-		rules[i].Headers = nil
 	}
 	return Editable{
 		Version:   c.Version,
@@ -70,37 +55,20 @@ func Update(path string, edit Editable) error {
 	}
 	current.Listen = edit.Listen
 	current.Upstreams = edit.Upstreams
-	currentByID := make(map[string]routing.Rule, len(current.Rules))
-	for _, rule := range current.Rules {
-		if rule.ID != "" {
-			currentByID[rule.ID] = rule
-		}
-	}
 	usedSources := make(map[int]bool, len(edit.Rules))
 	for ruleIndex := range edit.Rules {
 		editRule := &edit.Rules[ruleIndex]
-		previous, exists := routing.Rule{}, false
 		if editRule.SourceIndex > 0 && editRule.SourceIndex <= len(current.Rules) {
 			if usedSources[editRule.SourceIndex] {
 				return &ValidationError{"模型规则来源重复，请刷新后重试"}
 			}
 			usedSources[editRule.SourceIndex] = true
-			previous, exists = current.Rules[editRule.SourceIndex-1], true
+			previous := current.Rules[editRule.SourceIndex-1]
 			if previous.ID != "" && previous.ID != editRule.ID {
 				return &ValidationError{"模型规则已变化，请刷新后重试"}
 			}
 		} else if editRule.SourceIndex != 0 {
 			return &ValidationError{"模型规则来源无效，请刷新后重试"}
-		} else {
-			previous, exists = currentByID[editRule.ID]
-		}
-		if !exists && editRule.ID == "" && ruleIndex < len(current.Rules) && current.Rules[ruleIndex].ID == "" {
-			previous, exists = current.Rules[ruleIndex], true
-		}
-		if exists {
-			editRule.Headers = append([]routing.HeaderRule(nil), previous.Headers...)
-		} else {
-			editRule.Headers = nil
 		}
 		editRule.SourceIndex = 0
 	}

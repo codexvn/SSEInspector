@@ -73,6 +73,10 @@ export class RequestEntity {
   @Column('text', { nullable: true })
   credential_hash?: string | null;
 
+  /** 脱敏前计算的凭据简写（开头和结尾各 4 字符）；旧记录为空时从请求头反算。 */
+  @Column('text', { nullable: true })
+  credential_hint?: string | null;
+
   /** 两段连接实际发送的正文编码；旧记录为空时表示未知。 */
   @Column('text', { nullable: true })
   upstream_request_encoding?: string | null;

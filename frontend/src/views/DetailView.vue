@@ -542,6 +542,19 @@ function createRequestAnalysisWorker(): Worker {
         <span v-if="record.clientTiming.responseBytes != null">响应 {{ formatBytes(record.clientTiming.responseBytes) }}</span>
       </div>
 
+      <div v-for="timing in record.clientTimings" :key="`${timing.clientId}:${timing.hop}`" class="client-timing">
+        <strong>客户端第 {{ timing.hop + 1 }} 段</strong>
+        <span>客户端 {{ timing.clientId }}</span>
+        <span>总耗时 {{ timing.totalMs.toFixed(1) }} ms</span>
+        <span v-if="timing.dnsMs != null">DNS {{ timing.dnsMs.toFixed(1) }} ms</span>
+        <span v-if="timing.connectMs != null">连接 {{ timing.connectMs.toFixed(1) }} ms</span>
+        <span v-if="timing.tlsMs != null">TLS {{ timing.tlsMs.toFixed(1) }} ms</span>
+        <span v-if="timing.requestSentMs != null">请求发送 {{ timing.requestSentMs.toFixed(1) }} ms</span>
+        <span v-if="timing.firstByteMs != null">响应首字节 {{ timing.firstByteMs.toFixed(1) }} ms</span>
+        <span v-if="timing.requestBytes != null">请求 {{ formatBytes(timing.requestBytes) }}</span>
+        <span v-if="timing.responseBytes != null">响应 {{ formatBytes(timing.responseBytes) }}</span>
+      </div>
+
       <!-- F12 Network 风格的耗时分解（发送/响应头/等待首字/内容下载 + 字节吞吐 + chunk 时间线） -->
       <TimingWaterfall
         :state="record.state"

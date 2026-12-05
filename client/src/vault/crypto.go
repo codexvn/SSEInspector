@@ -8,9 +8,11 @@ import (
 	"crypto/hkdf"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"strings"
 
 	"sseinspector/client/src/queue"
 )
@@ -138,4 +140,61 @@ func Open(master []byte, generation, id string, secret Secret) ([]byte, error) {
 		return nil, fmt.Errorf("凭据解密或完整性校验失败: %w", err)
 	}
 	return plaintext, nil
+}
+
+// headerValueID 是请求头密文的固定身份。密文不绑定具体请求头名称，
+// 同一份密文可以出现在任意请求头中，由客户端自动识别。
+const headerValueID = "header-value"
+
+// HeaderValuePrefix 标识一个请求头值是本客户端可以解密的密文；
+// 调用工具在配置里写入带此前缀的值，客户端只对带前缀的部分解密。
+const HeaderValuePrefix = "ssei_enc_v1."
+
+// headerValueMarker 也用于识别未来版本，避免将不支持的密文当成普通凭据转发。
+const headerValueMarker = "ssei_enc_"
+
+// SealHeaderValue 加密请求头明文，返回带标识的单行密文。
+// 该值由调用工具写入自己的配置，客户端转发前解密；generation 随密文携带，
+// 换代后的旧密文会被识别为不可解，而不是被当成普通明文透传。
+func SealHeaderValue(ctx context.Context, master []byte, generation string, plaintext []byte, allocator *queue.Queue) (string, error) {
+	secret, err := Seal(ctx, master, generation, headerValueID, plaintext, allocator)
+	if err != nil {
+		return "", err
+	}
+	encoded := base64.RawURLEncoding.EncodeToString
+	// 点号和 base64url 字符均可用于 Bearer 令牌，兼容自动添加认证方案的客户端。
+	return HeaderValuePrefix + encoded([]byte(secret.Generation)) + "." + encoded(secret.Nonce) + "." + encoded(secret.Ciphertext), nil
+}
+
+// OpenHeaderValue 解析带标识的请求头密文并返回明文。
+// 返回值 wrapped 报告该值是否带有本客户端的标识：不带标识的值由调用方原样透传；
+// 带标识但无法解析或解密时返回错误，由调用方拒绝请求，避免把密文当凭据发给上游。
+func OpenHeaderValue(master []byte, generation string, value string) (plaintext []byte, wrapped bool, err error) {
+	if !strings.HasPrefix(value, headerValueMarker) {
+		return nil, false, nil
+	}
+	if !strings.HasPrefix(value, HeaderValuePrefix) {
+		return nil, true, errors.New("请求头密文版本不受支持")
+	}
+	parts := strings.Split(strings.TrimPrefix(value, HeaderValuePrefix), ".")
+	if len(parts) != 3 {
+		return nil, true, errors.New("请求头密文格式无效")
+	}
+	decoded := make([][]byte, 3)
+	for index, part := range parts {
+		data, err := base64.RawURLEncoding.DecodeString(part)
+		if err != nil {
+			return nil, true, errors.New("请求头密文格式无效")
+		}
+		decoded[index] = data
+	}
+	secret := Secret{Version: 1, Generation: string(decoded[0]), ID: headerValueID, Nonce: decoded[1], Ciphertext: decoded[2]}
+	if secret.Generation != generation {
+		return nil, true, errors.New("请求头密文由其他密钥代加密")
+	}
+	plaintext, err = Open(master, generation, headerValueID, secret)
+	if err != nil {
+		return nil, true, err
+	}
+	return plaintext, true, nil
 }

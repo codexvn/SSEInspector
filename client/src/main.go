@@ -8,13 +8,13 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
 
 	"sseinspector/client/src/config"
 	"sseinspector/client/src/queue"
-	"sseinspector/client/src/routing"
 	"sseinspector/client/src/service"
 	"sseinspector/client/src/syncclient"
 	"sseinspector/client/src/vault"
@@ -51,20 +51,18 @@ func run(ctx context.Context, path string) (result error) {
 		return fmt.Errorf("本地代理监听失败: %w", err)
 	}
 	defer listener.Close()
-	rules, err := config.RuntimeRules(cfg, nil)
-	if err != nil {
-		return err
-	}
 	client := syncclient.NewHTTPClient()
-	headerSealer := config.NewHeaderSealer(cfg.Generation, master, q)
 	return (service.Service{Listener: listener, Queue: q,
 		Sender: syncclient.Sender{Client: client, BaseURL: cfg.SyncURL, Token: string(token)},
-		Rules:  rules, Default: config.DefaultUpstream(cfg),
-		ResolveHeaders: func(selection routing.Resolved) ([]routing.HeaderRule, error) {
-			return config.ResolveHeaders(cfg.Generation, master, selection.RuleIndex, selection.RuleID, selection.Headers)
+		Rules:  config.RuntimeRules(cfg),
+		DecryptHeaders: func(header http.Header) error {
+			return config.DecryptRequestHeaders(cfg, master, header)
 		},
-		ConfigPath: path, SealHeader: headerSealer.SealHeader, SealHeaderStable: headerSealer.SealHeaderFor,
-		OnError: func(err error) { fmt.Fprintln(os.Stderr, err) }}).Run(ctx)
+		SealHeaderValue: func(ctx context.Context, plaintext []byte) (string, error) {
+			return vault.SealHeaderValue(ctx, master, cfg.Generation, plaintext, q)
+		},
+		ConfigPath: path,
+		OnError:    func(err error) { fmt.Fprintln(os.Stderr, err) }}).Run(ctx)
 }
 
 func main() {

@@ -38,6 +38,13 @@ export function installClientSyncRoutes(
   app.get('/api/client-sync/status', (_req, res, next) => {
     void rpc('client-sync.status').then(status => res.json(status)).catch(next);
   });
+  app.get('/api/client-sync/clients/:id/failures', (req, res, next) => {
+    if (!registry.list().some(client => client.id === req.params.id)) {
+      res.status(404).json({ error: '客户端不存在' });
+      return;
+    }
+    void rpc('client-sync.failures', req.params.id).then(failures => res.json(failures)).catch(next);
+  });
   app.post('/api/client-sync/clients/:id/retry', (req, res, next) => {
     if (!registry.list().some(client => client.id === req.params.id)) {
       res.status(404).json({ error: '客户端不存在' });
@@ -97,6 +104,26 @@ export function installClientSyncRoutes(
 
   proxyApp.all(/^\/client-sync\/v1\/events:batch$/, (req, res) => {
     void receive(req, res, registry, rpc);
+  });
+
+  // 心跳只用于在线判定：不读取正文、不进入事件日志，响应体固定为空。
+  proxyApp.all(/^\/client-sync\/v1\/heartbeat$/, (req, res, next) => {
+    if (req.method !== 'POST') {
+      res.setHeader('Allow', 'POST');
+      res.status(405).end();
+      return;
+    }
+    const clientId = registry.authenticate(authHeader(req));
+    if (!clientId) {
+      res.setHeader('WWW-Authenticate', 'Bearer');
+      res.status(401).json({ error: '客户端认证失败' });
+      return;
+    }
+    req.resume();
+    void rpc('client-sync.heartbeat', clientId).then(() => {
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(204).end();
+    }).catch(next);
   });
 }
 

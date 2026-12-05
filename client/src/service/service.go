@@ -13,7 +13,6 @@ import (
 	"strings"
 
 	"sseinspector/client/src/capture"
-	"sseinspector/client/src/config"
 	"sseinspector/client/src/proxy"
 	"sseinspector/client/src/queue"
 	"sseinspector/client/src/routing"
@@ -26,18 +25,14 @@ type Service struct {
 	Listener net.Listener
 	Queue    *queue.Queue
 	Sender   syncclient.Sender
-	// Rules 保留配置中的密文；命中规则后才由 ResolveHeaders 在转发请求时解密。
-	Rules          []routing.Rule
-	ResolveHeaders func(selection routing.Resolved) ([]routing.HeaderRule, error)
-	// Default 是未命中规则时的上游解析结果，必须是 SSEInspector 上游。
-	Default routing.Resolved
+	Rules    []routing.Rule
+	// DecryptHeaders 在转发前就地解密带标识的请求头；为空时不解密。
+	DecryptHeaders func(header http.Header) error
 	// ConfigPath 供管理页面读写可编辑配置；为空时配置接口返回不可用。
 	ConfigPath string
-	// SealHeader 供管理页面加密请求头规则值；为空时加密接口返回不可用。
-	SealHeader func(ctx context.Context, index, position int, name string, plaintext []byte) (string, error)
-	// SealHeaderStable 为新规则使用稳定标识加密，避免规则重排使密文失效。
-	SealHeaderStable func(ctx context.Context, ruleID, headerID, name string, plaintext []byte) (string, error)
-	OnError          func(error)
+	// SealHeaderValue 供管理页面加密一个请求头值，供用户写入调用工具的配置；为空时加密接口返回不可用。
+	SealHeaderValue func(ctx context.Context, plaintext []byte) (string, error)
+	OnError         func(error)
 }
 
 func requestID() (string, error) {
@@ -139,8 +134,7 @@ func (s Service) Run(ctx context.Context) error {
 
 // validate 拒绝不完整的配置和非回环监听，避免代理成为对外开放的转发端。
 func (s Service) validate() error {
-	if s.Listener == nil || s.Queue == nil || s.OnError == nil || s.Default.Target == "" ||
-		s.Default.UpstreamKind != config.SSEInspectorKind ||
+	if s.Listener == nil || s.Queue == nil || s.OnError == nil ||
 		s.Sender.Client == nil || s.Sender.Token == "" || s.Sender.BaseURL == "" {
 		return errors.New("客户端服务配置不完整")
 	}
@@ -151,32 +145,21 @@ func (s Service) validate() error {
 	return nil
 }
 
-// buildServer 装配业务代理与本机管理页面；每个请求按命中的上游决定经 SSEInspector 转发还是直连。
+// buildServer 装配业务代理与本机管理页面；每个请求按命中的规则决定目标，未命中返回 404。
 // 返回的 Transport 由调用方负责关闭空闲连接。
 func (s Service) buildServer(recorder *capture.Recorder, retrySync chan struct{}) (*http.Server, *http.Transport) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.DisableCompression = true
-	serverURL, err := url.Parse(s.Default.Target)
-	if err != nil || serverURL.Host == "" {
-		return nil, nil
-	}
-	direct := &proxy.Direct{Transport: transport, Recorder: recorder, Rules: s.Rules, ResolveHeaders: s.ResolveHeaders,
-		Default: s.Default, SSEInspectorURL: serverURL, SSEInspectorToken: s.Sender.Token, NewID: requestID, OnError: s.OnError}
-	proxyHandler := proxy.Through{Target: serverURL, Transport: transport, Rules: s.Rules, ResolveHeaders: s.ResolveHeaders,
-		Direct: direct, Default: s.Default, ClientToken: s.Sender.Token, Recorder: recorder, NewID: requestID, OnError: s.OnError}
+	direct := &proxy.Direct{Transport: transport, Recorder: recorder, Rules: s.Rules, DecryptHeaders: s.DecryptHeaders,
+		NewID: requestID, OnError: s.OnError}
+	proxyHandler := proxy.Through{Transport: transport, Rules: s.Rules, Direct: direct}
 	management := webui.Handler{
 		Config: s.ConfigPath, OnError: s.OnError,
-		SealHeader: func(ctx context.Context, index, position int, name string, plaintext []byte) (string, error) {
-			if s.SealHeader == nil {
+		SealHeaderValue: func(ctx context.Context, plaintext []byte) (string, error) {
+			if s.SealHeaderValue == nil {
 				return "", errors.New("加密接口未配置")
 			}
-			return s.SealHeader(ctx, index, position, name, plaintext)
-		},
-		SealHeaderStable: func(ctx context.Context, ruleID, headerID, name string, plaintext []byte) (string, error) {
-			if s.SealHeaderStable == nil {
-				return "", errors.New("加密接口未配置")
-			}
-			return s.SealHeaderStable(ctx, ruleID, headerID, name, plaintext)
+			return s.SealHeaderValue(ctx, plaintext)
 		},
 		Load: func(ctx context.Context) (webui.Snapshot, error) {
 			stats, err := s.Queue.Stats(ctx)

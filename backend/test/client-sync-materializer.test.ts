@@ -9,7 +9,10 @@ import { setConfig } from '../src/config';
 import { RequestEntity } from '../src/entity/RequestEntity';
 import { RawResponse } from '../src/entity/RawResponse';
 import { ToolCall } from '../src/entity/ToolCall';
-import { commitClientSyncEvents, initializeClientSyncJournal, retryClientSyncFailures, type ClientSyncEvent } from '../src/recorder/client-sync-journal';
+import {
+  clientSyncFailures, clientSyncStatus, commitClientSyncEvents, initializeClientSyncJournal,
+  retryClientSyncFailures, touchClientSyncPresence, type ClientSyncEvent,
+} from '../src/recorder/client-sync-journal';
 
 function events(requestId: string, request: unknown, response: Buffer): ClientSyncEvent[] {
   const parts: Array<[string, object, Buffer]> = [
@@ -95,16 +98,58 @@ async function run(): Promise<void> {
     await materializeNextClientSyncRequest(db);
     const linkedWs = (await db.query('SELECT metrics FROM client_sync_linked_metrics WHERE record_id = ?', [`client:client-a:${wsCorrelationId}`]))[0];
     assert.equal(JSON.parse(linkedWs.metrics).total_ns, 2_000_000, 'WebSocket 每轮指标应关联服务端对应记录');
+    // 后段先上报也不能覆盖首段；各段保留独立的认证身份和本机耗时。
+    for (const [clientId, requestId, hop, total] of [
+      ['client-b', 'hop-b', 1, 3_000_000], ['client-a', 'hop-a', 0, 7_000_000],
+    ] as const) {
+      const chain = events(requestId, {}, Buffer.alloc(0));
+      chain[0].metadata = JSON.stringify({ mode: 'chain_metrics', trace_id: correlationId, hop });
+      chain[6].sequence = 1;
+      chain[6].metadata = JSON.stringify({ total_ns: total });
+      await commitClientSyncEvents(db, clientId, [chain[0], chain[6]]);
+      assert.equal(await materializeNextClientSyncRequest(db), true);
+    }
+    const chainRows = await db.query('SELECT client_id AS clientId, hop, metrics FROM client_sync_chain_metrics WHERE trace_id = ? ORDER BY hop', [correlationId]);
+    assert.deepEqual(chainRows.map((row: { clientId: string; hop: number; metrics: string }) =>
+      [row.clientId, row.hop, JSON.parse(row.metrics).total_ns]), [['client-a', 0, 7_000_000], ['client-b', 1, 3_000_000]]);
+    assert.equal((await db.query("SELECT COUNT(*) AS n FROM requests r JOIN client_sync_materializations m ON m.record_id = r.id WHERE m.request_id IN ('hop-a', 'hop-b')"))[0].n, 0,
+      '仅有指标的事件不能创建完整请求记录');
+    const owner = events('chain-owner', { messages: [] }, Buffer.from('{}'));
+    owner[0].metadata = JSON.stringify({ ...JSON.parse(owner[0].metadata), trace_id: correlationId });
+    await commitClientSyncEvents(db, 'client-a', owner);
+    await materializeNextClientSyncRequest(db);
+    const joined = await db.query(`SELECT m.hop, m.client_id AS clientId FROM client_sync_chain_records c
+      JOIN client_sync_chain_metrics m ON m.trace_id = c.trace_id
+      JOIN requests r ON r.id = c.record_id WHERE c.trace_id = ? ORDER BY m.hop`, [correlationId]);
+    assert.deepEqual(joined, [{ hop: 0, clientId: 'client-a' }, { hop: 1, clientId: 'client-b' }],
+      '完整记录晚于指标到达时仍能关联各段');
     const invalid = events('invalid', {}, Buffer.from('{}'));
     invalid[2].kind = 'request.started';
     await commitClientSyncEvents(db, 'client-a', invalid);
     await materializeNextClientSyncRequest(db);
     assert.equal((await db.query("SELECT state FROM client_sync_materializations WHERE request_id = 'invalid'"))[0].state, 'failed');
+    // 失败原因必须能区分“重试无用的数据问题”，不能只保留笼统文本。
+    const invalidRow = (await db.query("SELECT error, failed_at AS failedAt FROM client_sync_materializations WHERE request_id = 'invalid'"))[0];
+    assert.equal(invalidRow.error, '同步请求开始事件重复');
+    assert.ok(Number.isSafeInteger(invalidRow.failedAt) && invalidRow.failedAt > 0, '失败记录必须带时间戳');
+    const reported = await clientSyncFailures(db, 'client-a');
+    assert.equal(reported.length, 1);
+    assert.equal(reported[0].requestId, 'invalid');
+    assert.equal(reported[0].error, '同步请求开始事件重复');
+    assert.deepEqual(await clientSyncFailures(db, 'client-b'), [], '失败原因按客户端隔离');
     assert.equal((await db.query("SELECT COUNT(*) AS n FROM requests r JOIN client_sync_materializations m ON m.record_id = r.id WHERE m.request_id = 'invalid'"))[0].n, 0);
     assert.equal(await retryClientSyncFailures(db, 'client-b'), 0, '只能重试指定客户端的请求');
     assert.equal(await retryClientSyncFailures(db, 'client-a'), 1);
+    assert.equal((await db.query("SELECT failed_at AS failedAt FROM client_sync_materializations WHERE request_id = 'invalid'"))[0].failedAt, null, '重新处理后清除旧时间戳');
     assert.equal(await materializeNextClientSyncRequest(db), true);
     assert.equal((await db.query("SELECT state FROM client_sync_materializations WHERE request_id = 'invalid'"))[0].state, 'failed');
+    // 心跳与上报都会刷新最近联系时间；从未联系的客户端返回 null。
+    assert.equal((await clientSyncStatus(db)).find(item => item.clientId === 'client-a').lastSeenAt, null);
+    await touchClientSyncPresence(db, 'client-a', 1_700_000_000_000);
+    assert.equal((await clientSyncStatus(db)).find(item => item.clientId === 'client-a').lastSeenAt, 1_700_000_000_000);
+    await touchClientSyncPresence(db, 'client-a', 1_700_000_001_000);
+    assert.equal((await clientSyncStatus(db)).find(item => item.clientId === 'client-a').lastSeenAt, 1_700_000_001_000, '重复心跳覆盖旧时间');
+    assert.equal((await clientSyncStatus(db)).find(item => item.clientId === 'client-b').lastSeenAt, null, '心跳不影响其他客户端');
     await commitClientSyncEvents(db, 'client-a', events('damaged', {}, Buffer.from('{}')));
     await db.query("UPDATE client_sync_events SET payload = ? WHERE client_id = ? AND request_id = 'damaged' AND kind = 'response.body_chunk'", [Buffer.from('damaged'), 'client-a']);
     await commitClientSyncEvents(db, 'client-b', events('after-damaged', {}, Buffer.from('{}')));

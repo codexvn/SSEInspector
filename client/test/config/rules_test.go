@@ -3,7 +3,11 @@ package config_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"net/http"
+	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -13,8 +17,9 @@ import (
 	"sseinspector/client/src/vault"
 )
 
-// 密文只在命中规则转发时解密，不能挪到其他规则位置或头名称下使用。
-func TestSealHeaderAndRuntimeRulesRoundTrip(t *testing.T) {
+// 请求头值加密的完整往返：页面加密 → 调用工具把密文放进请求头 → 客户端按配置解密。
+// 密文带 ssei_enc_v1. 标识，不需要配置请求头名称。
+func TestSealHeaderValueAndDecryptRequestHeaders(t *testing.T) {
 	c := valid(t)
 	master, err := vault.GenerateMaster()
 	if err != nil {
@@ -32,78 +37,88 @@ func TestSealHeaderAndRuntimeRulesRoundTrip(t *testing.T) {
 	}
 	defer q.Close()
 
-	sealed, err := config.NewHeaderSealer(c.Generation, master, q).SealHeader(
-		context.Background(), 0, 0, "authorization", []byte("Bearer plaintext"))
+	sealed, err := vault.SealHeaderValue(context.Background(), master, c.Generation, []byte("Bearer plaintext"), q)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(sealed, "plaintext") {
-		t.Fatal("密文包含明文")
+	if !strings.HasPrefix(sealed, vault.HeaderValuePrefix) || strings.Contains(sealed, "plaintext") {
+		t.Fatalf("密文格式或内容不正确: %q", sealed)
 	}
-	c.Rules = []routing.Rule{{Enabled: true, ModelPattern: "*", Headers: []routing.HeaderRule{
-		{Name: "Authorization", Mode: "set", Secret: sealed},
-	}}}
-	if err := c.Validate(); err != nil {
-		t.Fatalf("含密文的配置应通过校验: %v", err)
+	if !regexp.MustCompile(`^[A-Za-z0-9._~-]+$`).MatchString(sealed) {
+		t.Fatal("密文应符合常见 Bearer 令牌的字符要求")
 	}
-	rules, err := config.RuntimeRules(c, master)
-	if err != nil || len(rules) != 1 || len(rules[0].Headers) != 1 ||
-		rules[0].Headers[0].Value != "" || rules[0].Headers[0].Secret != sealed {
-		t.Fatalf("运行时规则应保留密文: %+v %v", rules, err)
+	header := http.Header{
+		"Authorization": {sealed, "Bearer plain"},
+		"X-Api-Key":     {sealed},
+		"X-Other":       {sealed},
+		"X-Plain":       {"unmodified"},
 	}
-	headers, err := config.ResolveHeaders(c.Generation, master, 0, "", rules[0].Headers)
-	if err != nil || headers[0].Value != "Bearer plaintext" {
-		t.Fatalf("转发时解密请求头失败: %v", err)
+	if err := config.DecryptRequestHeaders(c, master, header); err != nil {
+		t.Fatalf("转发前解密失败: %v", err)
 	}
-
-	// 同一密文挪到其他头名称下时，配置形状仍然合法，但身份不匹配，解密必须失败。
-	moved := []routing.Rule{{Enabled: true, ModelPattern: "*", Headers: []routing.HeaderRule{
-		{Name: "X-Other", Mode: "set", Secret: sealed},
-	}}}
-	movedConfig := c
-	movedConfig.Rules = moved
-	if err := movedConfig.Validate(); err == nil {
-		t.Fatal("密文绑定位置变化后应在保存配置时被拒绝")
-	}
-	if _, err := config.ResolveHeaders(c.Generation, master, 0, "", moved[0].Headers); err == nil {
-		t.Fatal("挪用的密文不应被解密")
+	if header.Get("Authorization") != "Bearer plaintext" || header.Values("Authorization")[1] != "Bearer plain" ||
+		header.Get("X-Api-Key") != "Bearer plaintext" || header.Get("X-Other") != "Bearer plaintext" || header.Get("X-Plain") != "unmodified" {
+		t.Fatalf("解密结果不正确: %v", header)
 	}
 
-	// 密文所属的密钥代与配置不一致时，在配置校验阶段就被拒绝。
-	var foreign vault.Secret
-	if err := json.Unmarshal([]byte(sealed), &foreign); err != nil {
+	// 带标识但由其他密钥代加密的值必须报错，不能当明文透传。
+	other, err := vault.GenerateMaster()
+	if err != nil {
 		t.Fatal(err)
 	}
+	defer clear(other)
+	if _, _, err := vault.OpenHeaderValue(other, c.Generation, sealed); err == nil {
+		t.Fatal("其他主密钥加密的密文不应被解开")
+	}
+	foreign := c
 	foreign.Generation = "other-generation"
-	encoded, err := json.Marshal(foreign)
-	if err != nil {
-		t.Fatal(err)
+	if _, _, err := vault.OpenHeaderValue(master, foreign.Generation, sealed); err == nil {
+		t.Fatal("其他密钥代的密文不应被解开")
 	}
-	stale := c
-	stale.Rules = []routing.Rule{{Enabled: true, ModelPattern: "*", Headers: []routing.HeaderRule{
-		{Name: "Authorization", Mode: "set", Secret: string(encoded)},
-	}}}
-	if err := stale.Validate(); err == nil {
-		t.Fatal("密钥代不匹配的密文应在配置校验阶段被拒绝")
+	if _, wrapped, err := vault.OpenHeaderValue(master, c.Generation, "Bearer plain"); wrapped || err != nil {
+		t.Fatal("不带标识的值应原样透传")
+	}
+	if _, wrapped, err := vault.OpenHeaderValue(master, c.Generation, vault.HeaderValuePrefix+"not-base64!"); !wrapped || err == nil {
+		t.Fatal("带标识但格式损坏的值应报错")
 	}
 }
 
-// 停用规则可保留未完成的密文草稿，启动时不会尝试解密这些规则。
-func TestDisabledRuleDoesNotRequireDecryptableSecret(t *testing.T) {
+// 旧版自动写入空 headers 的规则仍可加载；非空覆盖不能被静默丢弃。
+func TestLoadLegacyHeaders(t *testing.T) {
 	c := valid(t)
-	c.Rules = []routing.Rule{{Enabled: false, ModelPattern: "", Headers: []routing.HeaderRule{{
-		Name: "Authorization", Mode: "set", Secret: "draft",
-	}}}}
-	if err := c.Validate(); err != nil {
-		t.Fatalf("停用规则不应阻止配置保存: %v", err)
-	}
-	master, err := vault.GenerateMaster()
+	data, err := json.Marshal(c)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer clear(master)
-	if _, err = config.RuntimeRules(c, master); err != nil {
-		t.Fatalf("停用规则不应在启动时解密: %v", err)
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal(data, &doc); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "config.json")
+	for _, value := range []struct {
+		rules   string
+		invalid bool
+	}{
+		{`[{"enabled":true,"model_pattern":"example","model_rewrite":"actual","headers":null}]`, false},
+		{`[{"enabled":true,"model_pattern":"example","model_rewrite":"actual","headers":[]}]`, false},
+		{`[{"enabled":true,"model_pattern":"example","model_rewrite":"actual","headers":[{"name":"Authorization","value":"old-secret"}]}]`, true},
+	} {
+		doc["rules"] = json.RawMessage(value.rules)
+		encoded, err := json.Marshal(doc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, encoded, 0600); err != nil {
+			t.Fatal(err)
+		}
+		loaded, err := config.Load(path)
+		if value.invalid {
+			if !errors.Is(err, routing.ErrLegacyHeaderOverrides) || strings.Contains(err.Error(), "old-secret") {
+				t.Fatalf("旧版覆盖应给出不含凭据的错误: %v", err)
+			}
+		} else if err != nil || len(loaded.Rules) != 1 || loaded.Rules[0].ModelRewrite != "actual" {
+			t.Fatalf("旧版空覆盖应能加载: %v", err)
+		}
 	}
 }
 
@@ -118,23 +133,5 @@ func TestDisabledRuleRejectsDanglingUpstreamAndTarget(t *testing.T) {
 		if err := c.Validate(); err == nil {
 			t.Fatalf("停用规则的无效引用未被拒绝: %+v", rule)
 		}
-	}
-}
-
-// 密文不是合法 JSON 时配置被拒绝；remove 不需要值。
-func TestValidateRejectsMalformedHeaderRules(t *testing.T) {
-	for _, rule := range []routing.Rule{
-		{Enabled: true, ModelPattern: "*", Headers: []routing.HeaderRule{{Name: "X-A", Mode: "set", Secret: "not-json"}}},
-	} {
-		c := valid(t)
-		c.Rules = []routing.Rule{rule}
-		if err := c.Validate(); err == nil {
-			t.Fatalf("无效规则未被拒绝: %+v", rule)
-		}
-	}
-	c := valid(t)
-	c.Rules = []routing.Rule{{Enabled: true, ModelPattern: "*", Headers: []routing.HeaderRule{{Name: "X-A", Mode: "remove"}}}}
-	if err := c.Validate(); err != nil {
-		t.Fatalf("remove 不需要值: %v", err)
 	}
 }

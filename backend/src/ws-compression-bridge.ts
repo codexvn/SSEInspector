@@ -13,11 +13,21 @@ interface BridgeOptions {
   onRequestChunk(chunk: Buffer): void;
   onResponseChunk(chunk: Buffer): void;
   finish(reason: WsCaptureCloseReason, error?: string): void;
+  /** 相邻客户端可通过链路头识别本节点；握手成功后写回节点声明。 */
+  chainResponse?: boolean;
+}
+
+const chainHeaderNames = new Set(['x-ssei-protocol', 'x-ssei-trace', 'x-ssei-hop', 'x-ssei-node']);
+
+function removeChainHeaderLines(headers: string[]): void {
+  for (let index = headers.length - 2; index >= 0; index -= 2) {
+    if (chainHeaderNames.has(headers[index].toLowerCase())) headers.splice(index, 2);
+  }
 }
 
 /** 先验证上游握手，再向客户端确认升级；两侧的压缩与子协议分别由 ws 管理。 */
 export function bridgeCompressedWebSocket(options: BridgeOptions): void {
-  const { req, socket, head, onRequestChunk, onResponseChunk, finish } = options;
+  const { req, socket, head, onRequestChunk, onResponseChunk, finish, chainResponse } = options;
   const upstreamHeaders = filterHeaders(req.headers);
   for (const value of String(req.headers.connection ?? '').split(',')) delete upstreamHeaders[value.trim().toLowerCase()];
   for (const name of ['host', 'sec-websocket-key', 'sec-websocket-version', 'sec-websocket-protocol', 'sec-websocket-extensions']) delete upstreamHeaders[name];
@@ -70,6 +80,11 @@ export function bridgeCompressedWebSocket(options: BridgeOptions): void {
         const value = raw[index + 1];
         if (!name || value === undefined || ['connection', 'upgrade', 'sec-websocket-accept', 'sec-websocket-protocol', 'sec-websocket-extensions'].includes(name.toLowerCase())) continue;
         headers.push(`${name}: ${value}`);
+      }
+      // 上游可能伪造链路私有头；节点声明只能由本进程写入。
+      removeChainHeaderLines(headers);
+      if (chainResponse) {
+        headers.push('X-Ssei-Protocol: 1', 'X-Ssei-Node: server');
       }
     });
     socket.pause();

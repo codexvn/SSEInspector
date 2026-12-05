@@ -24,6 +24,98 @@ func mustMaster(t *testing.T) []byte {
 	return master
 }
 
+// 未确认下游时先持久化但不能发送；确认失败或进程重启后保留完整记录。
+func TestHeldRequestsDoNotBlockOtherRequestsAndRecover(t *testing.T) {
+	ctx := context.Background()
+	key := mustMaster(t)
+	path := filepath.Join(t.TempDir(), "queue.db")
+	q, err := queue.Open(ctx, path, key, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if q != nil {
+			_ = q.Close()
+		}
+	}()
+	if _, err = q.AppendHeld(ctx, "held", "request.started", `{}`, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = q.Append(ctx, "held", "request.body_chunk", `{}`, []byte("body")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = q.Append(ctx, "other", "request.started", `{}`, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := q.Next(ctx); err != nil || got.RequestID != "other" {
+		t.Fatalf("暂缓请求不应阻塞其他请求: %+v %v", got, err)
+	}
+	if _, err = q.NextExcluding(ctx, map[string]struct{}{"other": {}}); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("暂缓事件不能提前发送: %v", err)
+	}
+	if err = q.ReleaseHeld(ctx, "held"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := q.Next(ctx); err != nil || got.RequestID != "held" || got.Sequence != 0 {
+		t.Fatalf("恢复后应从首个事件发送: %+v %v", got, err)
+	}
+	if _, err = q.AppendHeld(ctx, "restart", "request.started", `{}`, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err = q.Close(); err != nil {
+		t.Fatal(err)
+	}
+	q, err = queue.Open(ctx, path, key, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = q.RecoverUnfinished(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got, err := q.NextExcluding(ctx, map[string]struct{}{"held": {}, "other": {}})
+	if err != nil || got.RequestID != "restart" || got.Sequence != 0 {
+		t.Fatalf("重启后暂缓事件应恢复上报: %+v %v", got, err)
+	}
+}
+
+// 已确认由下游保存完整记录后，队列只发送链路指标；转换失败必须保留原始正文。
+func TestCompleteHeldMetricsIsAtomic(t *testing.T) {
+	ctx := context.Background()
+	q, err := queue.Open(ctx, filepath.Join(t.TempDir(), "queue.db"), mustMaster(t), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer q.Close()
+	if _, err = q.AppendHeld(ctx, "request", "request.started", `{}`, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = q.Append(ctx, "request", "request.body_chunk", `{}`, []byte("original")); err != nil {
+		t.Fatal(err)
+	}
+	if err = q.CompleteHeldMetrics(ctx, "request", `not-json`, `{}`); err == nil {
+		t.Fatal("无效元数据不能转换请求")
+	}
+	if _, err = q.Next(ctx); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatal("转换失败后暂缓状态必须保留")
+	}
+	start := `{"mode":"chain_metrics","trace_id":"0123456789abcdef0123456789abcdef","hop":0}`
+	if err = q.CompleteHeldMetrics(ctx, "request", start, `{"total_ns":123}`); err != nil {
+		t.Fatal(err)
+	}
+	for i, kind := range []string{"request.started", "metrics.completed"} {
+		event, nextErr := q.Next(ctx)
+		if nextErr != nil || event.Kind != kind || event.Sequence != int64(i) || len(event.Payload) != 0 {
+			t.Fatalf("转换后的指标事件不正确: %+v %v", event, nextErr)
+		}
+		if err = q.Acknowledge(ctx, "request", event.Sequence); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err = q.Next(ctx); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("原始正文不应发送: %v", err)
+	}
+}
+
 func TestEncryptedQueueRecoveryAndAcknowledgement(t *testing.T) {
 	ctx := context.Background()
 	master, err := vault.GenerateMaster()

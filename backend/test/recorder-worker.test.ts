@@ -123,7 +123,7 @@ async function runWorker(dev: boolean): Promise<void> {
   const syncStatus = await waitForMessage(worker, message => message.type === 'rpc.result' && message.correlationId === 1002)
   assert.equal(syncStatus.type, 'rpc.result')
   assert.equal(syncStatus.ok, true)
-  if (syncStatus.ok) assert.deepEqual(syncStatus.value, [{ clientId: 'authenticated-client', pending: 1, completed: 0, failed: 0 }])
+  if (syncStatus.ok) assert.deepEqual(syncStatus.value, [{ clientId: 'authenticated-client', pending: 1, completed: 0, failed: 0, lastSeenAt: null }])
 
   const captureId = `${mode}-capture`
   const requestBody = Buffer.from(JSON.stringify({ model: 'unknown', input: 'hello' }))

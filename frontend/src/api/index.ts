@@ -1,4 +1,4 @@
-import type { ApiEndpoint, ApiType, RecordSummary, RecordedRequest, ListResult, StatsResult, GlobalNeighbors, ToolCallEntry, SSEEvent, RequestListFilter, RoutingState, RoutingSavePayload, UpstreamRoute, RetentionConfig, RetentionStatus, RetentionRunResult, RetentionTaskStatus, CredentialOption, ClientSyncIdentity, ClientSyncStatus } from '../types'
+import type { ApiEndpoint, ApiType, RecordSummary, RecordedRequest, ListResult, StatsResult, GlobalNeighbors, ToolCallEntry, SSEEvent, RequestListFilter, RoutingState, RoutingSavePayload, UpstreamRoute, RetentionConfig, RetentionStatus, RetentionRunResult, RetentionTaskStatus, CredentialOption, ClientSyncIdentity, ClientSyncStatus, ClientSyncFailure } from '../types'
 import { formatErrorChain } from '../error'
 import { authFetch as fetch, authorizedUrl } from '../auth'
 
@@ -71,10 +71,23 @@ export async function fetchSyncStatus(): Promise<ClientSyncStatus[]> {
   if (!res.ok) throw new Error(`HTTP ${res.status}`)
   const data: unknown = await res.json()
   if (!Array.isArray(data) || !data.every(item => item && typeof item.clientId === 'string' &&
-    ['pending', 'completed', 'failed'].every(key => Number.isSafeInteger(item[key]) && item[key] >= 0))) {
+    ['pending', 'completed', 'failed'].every(key => Number.isSafeInteger(item[key]) && item[key] >= 0) &&
+    (item.lastSeenAt === null || (Number.isSafeInteger(item.lastSeenAt) && item.lastSeenAt >= 0)))) {
     throw new Error('同步状态响应结构非法')
   }
   return data as ClientSyncStatus[]
+}
+
+/** 失败原因按客户端查询；只返回服务端记录的原因文本，不含请求正文。 */
+export async function fetchSyncFailures(clientId: string): Promise<ClientSyncFailure[]> {
+  const res = await fetch(`${BASE}/client-sync/clients/${encodeURIComponent(clientId)}/failures`)
+  if (!res.ok) throw new Error(`HTTP ${res.status}`)
+  const data: unknown = await res.json()
+  if (!Array.isArray(data) || !data.every(item => item && typeof item.requestId === 'string' &&
+    typeof item.error === 'string' && (item.failedAt === null || (Number.isSafeInteger(item.failedAt) && item.failedAt >= 0)))) {
+    throw new Error('同步失败原因响应结构非法')
+  }
+  return data as ClientSyncFailure[]
 }
 
 export async function createSyncClient(name: string): Promise<{ client: ClientSyncIdentity; token: string }> {
@@ -99,9 +112,13 @@ export async function revokeSyncClient(id: string): Promise<void> {
 }
 
 /** 重新处理已接收但恢复失败的记录，不改变原始事件。 */
-export async function retrySyncClient(id: string): Promise<void> {
+/** 返回被重新提交处理的记录数量；为 0 表示没有失败记录。 */
+export async function retrySyncClient(id: string): Promise<number> {
   const res = await fetch(`${BASE}/client-sync/clients/${encodeURIComponent(id)}/retry`, { method: 'POST' })
   if (!res.ok) throw new Error(`HTTP ${res.status}`)
+  const data = await res.json() as { count?: unknown }
+  if (!Number.isSafeInteger(data.count) || (data.count as number) < 0) throw new Error('重试处理响应结构非法')
+  return data.count as number
 }
 
 export async function fetchDetail(id: string): Promise<RecordedRequest> {

@@ -3,6 +3,9 @@ package proxy
 
 import (
 	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,30 +14,27 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"sseinspector/client/src/capture"
-	"sseinspector/client/src/config"
+	"sseinspector/client/src/chain"
 	"sseinspector/client/src/metrics"
 	"sseinspector/client/src/routing"
 )
 
 // Direct 把请求直接发往所选上游，并在旁路录制请求、响应与指标供后台上报。
 type Direct struct {
-	Transport      *http.Transport
-	Recorder       *capture.Recorder
-	Rules          []routing.Rule
-	ResolveHeaders func(selection routing.Resolved) ([]routing.HeaderRule, error)
-	// Default 是未命中规则时的上游解析结果，供 WebSocket 消息级选路使用。
-	Default         routing.Resolved
-	SSEInspectorURL *url.URL
-	// SSEInspectorToken 非空时，目标为 SSEInspector 的 WebSocket 轮次附带客户端身份以关联指标。
-	SSEInspectorToken string
-	NewID             func() (string, error)
-	OnError           func(error)
+	Transport *http.Transport
+	Recorder  *capture.Recorder
+	Rules     []routing.Rule
+	// DecryptHeaders 在转发前就地解密带标识的请求头；为空时不解密。
+	DecryptHeaders func(header http.Header) error
+	NewID          func() (string, error)
+	OnError        func(error)
 }
 
 type observedBody struct {
@@ -54,11 +54,29 @@ func (b observedBody) Read(p []byte) (int, error) {
 	return n, err
 }
 
-type roundTripFunc func(*http.Request) (*http.Response, error)
-
-func (f roundTripFunc) RoundTrip(request *http.Request) (*http.Response, error) { return f(request) }
-
 type proxyErrorLog struct{ report func(error) }
+
+type originalHeadersKey struct{}
+
+// 解密请求副本，供签名判断、选路和转发使用；采集仍读取调用方发送的原始头。
+func decryptRequestHeaders(req *http.Request, decrypt func(http.Header) error) (*http.Request, error) {
+	if decrypt == nil {
+		return req, nil
+	}
+	original := req.Header.Clone()
+	copy := req.Clone(context.WithValue(req.Context(), originalHeadersKey{}, original))
+	if err := decrypt(copy.Header); err != nil {
+		return nil, err
+	}
+	return copy, nil
+}
+
+func recordedRequestHeaders(req *http.Request) http.Header {
+	if original, ok := req.Context().Value(originalHeadersKey{}).(http.Header); ok {
+		return original
+	}
+	return req.Header.Clone()
+}
 
 func (l proxyErrorLog) Write(message []byte) (int, error) {
 	// 传输错误可能包含目标地址或请求内容，诊断接口只接收固定消息。
@@ -68,7 +86,18 @@ func (l proxyErrorLog) Write(message []byte) (int, error) {
 
 // ServeHTTP 解析请求命中的上游并直连转发。Responses WebSocket 按每轮消息选路，因此交给消息级代理。
 func (d Direct) ServeHTTP(w http.ResponseWriter, req *http.Request) {
+	var err error
+	req, err = decryptRequestHeaders(req, d.DecryptHeaders)
+	if err != nil {
+		if d.OnError != nil {
+			d.OnError(errors.New("请求头解密失败"))
+		}
+		http.Error(w, "请求头解密失败", http.StatusBadRequest)
+		return
+	}
 	model := ""
+	// requestBody 保存入口读出的原始正文；规则未要求读取时保持 nil。
+	var requestBody []byte
 	websocketUpgrade := strings.EqualFold(strings.TrimSpace(req.Header.Get("Upgrade")), "websocket")
 	if websocketUpgrade {
 		if strings.HasSuffix(strings.TrimRight(req.URL.Path, "/"), "/responses") {
@@ -77,55 +106,84 @@ func (d Direct) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		}
 		model = req.URL.Query().Get("model")
 	} else {
-		_, body, err := readModel(req, d.Rules)
+		var body []byte
+		model, body, err = readModel(req, d.Rules)
 		if err != nil {
 			http.Error(w, "请求正文读取失败", http.StatusBadRequest)
 			return
 		}
-		model, _, _ = routing.RewriteModel(body, "")
+		// 规则未要求读取正文时 body 为 nil，此时只按路径前缀选路。
+		requestBody = body
 	}
-	selection := routing.Resolve(model, d.Rules)
-	if selection.RuleIndex < 0 {
-		selection = d.Default
-	} else if selection.Target == "" {
-		// 规则只提供模型改写与请求头，地址与压缩沿用默认上游。
-		selection.Target, selection.UpstreamKind = d.Default.Target, d.Default.UpstreamKind
-		selection.RequestCompression, selection.ResponseCompression = d.Default.RequestCompression, d.Default.ResponseCompression
-		selection.ReturnCompressed, selection.WebSocketCompression = d.Default.ReturnCompressed, d.Default.WebSocketCompression
+	selection, _, ok := selectTarget(w, req, model, d.Rules)
+	if !ok {
+		return
 	}
 	if websocketUpgrade {
 		d.serveWebSocket(w, req, selection)
 		return
 	}
-	if selection.UpstreamKind == config.SSEInspectorKind {
-		// 经 SSEInspector 的转发需要附带客户端身份并上报链路指标，由 Through 入口负责。
-		http.Error(w, "该上游需要经 SSEInspector 转发", http.StatusServiceUnavailable)
-		return
-	}
-	d.serveHTTP(w, req, selection)
+	d.serveHTTP(w, req, selection, requestBody)
 }
 
-// serveHTTP 把请求发往 selection 指定的上游；正文经规则改写后转发，原始字节进入录制。
-func (d Direct) serveHTTP(w http.ResponseWriter, req *http.Request, selection routing.Resolved) {
+// incomingChain 返回上游客户端发来的链路身份；链路头在选路前保存，转发时替换为本段的新值。
+func incomingChain(req *http.Request) (chain.Request, bool) {
+	incoming, ok := chain.ParseRequest(req.Header)
+	if ok {
+		chain.ClearHeaders(req.Header)
+	}
+	return incoming, ok
+}
+
+// outgoingChain 生成或延续链路身份；本段编号为相邻上游客户端编号加一。
+func outgoingChain(incoming chain.Request, hasIncoming bool) (chain.Request, error) {
+	id := [16]byte{}
+	if _, err := rand.Read(id[:]); err != nil {
+		return chain.Request{}, err
+	}
+	hop := 0
+	if hasIncoming {
+		hop = incoming.Hop + 1
+	}
+	return chain.Request{Trace: hex.EncodeToString(id[:]), Hop: hop}, nil
+}
+
+func setOutgoingChain(header http.Header, outgoing chain.Request) {
+	header.Set(chain.VersionHeader, chain.Version)
+	header.Set(chain.TraceHeader, outgoing.Trace)
+	header.Set(chain.HopHeader, strconv.Itoa(outgoing.Hop))
+}
+
+// linkedResponse 判断相邻节点是否声明自己已负责完整记录。
+func linkedResponse(header http.Header) bool {
+	versions := header.Values(chain.VersionHeader)
+	nodes := header.Values(chain.NodeHeader)
+	return len(versions) == 1 && versions[0] == chain.Version && len(nodes) == 1 &&
+		(nodes[0] == chain.ServerNode || nodes[0] == chain.ClientNode)
+}
+
+// chainMetricsMetadata 生成链路指标模式的首个事件；归属确认后队列用它替换完整采集事件。
+func chainMetricsMetadata(outgoing chain.Request) string {
+	return `{"mode":"chain_metrics","trace_id":"` + outgoing.Trace + `","hop":` + strconv.Itoa(outgoing.Hop) + `}`
+}
+
+func marshalMetadata(metadata any) (string, bool) {
+	encoded, err := json.Marshal(metadata)
+	if err != nil {
+		return "", false
+	}
+	return string(encoded), true
+}
+
+// serveHTTP 把请求发往 selection 指定的上游；body 是入口已经读出的原始正文，未读取时为 nil。
+// 正文经规则改写后转发，原始字节进入录制。
+func (d Direct) serveHTTP(w http.ResponseWriter, req *http.Request, selection routing.Resolved, body []byte) {
 	if d.Transport == nil || !d.Transport.DisableCompression || d.Recorder == nil || d.NewID == nil || d.OnError == nil {
 		http.Error(w, "代理配置无效", http.StatusServiceUnavailable)
 		return
 	}
-	originalHeaders := req.Header.Clone()
-	model, body, err := readModel(req, d.Rules)
-	if err != nil {
-		d.OnError(errors.New("读取请求正文失败"))
-		http.Error(w, "请求正文读取失败", http.StatusBadRequest)
-		return
-	}
-	if d.ResolveHeaders != nil {
-		selection.Headers, err = d.ResolveHeaders(selection)
-		if err != nil {
-			d.OnError(errors.New("请求头配置解密失败"))
-			http.Error(w, "请求头配置无法用于转发", http.StatusBadGateway)
-			return
-		}
-	}
+	originalHeaders := recordedRequestHeaders(req)
+	model, _, _ := routing.RewriteModel(body, "")
 	target, err := url.Parse(selection.Target)
 	if err != nil || target.Host == "" || target.User != nil || target.RawQuery != "" || target.Fragment != "" ||
 		(target.Scheme != "http" && target.Scheme != "https") {
@@ -144,23 +202,41 @@ func (d Direct) serveHTTP(w http.ResponseWriter, req *http.Request, selection ro
 		http.Error(w, "代理无法创建请求", http.StatusServiceUnavailable)
 		return
 	}
+	incoming, hasIncoming := incomingChain(req)
+	outgoing, err := outgoingChain(incoming, hasIncoming)
+	if err != nil {
+		d.OnError(errors.New("生成链路标识失败"))
+		http.Error(w, "代理无法创建请求", http.StatusServiceUnavailable)
+		return
+	}
+	setOutgoingChain(req.Header, outgoing)
 	recorder := metrics.New()
 	var reported sync.Once
 	var requestEnded, responseEnded atomic.Bool
+	startMetadata := map[string]any{
+		"method": req.Method, "path": req.URL.RequestURI(), "timestamp": time.Now().UTC().Format(time.RFC3339Nano),
+		"upstream": target.String(), "headers": originalHeaders, "mode": "direct_report", "trace_id": outgoing.Trace,
+	}
+	start, ok := marshalMetadata(startMetadata)
+	if !ok {
+		d.OnError(errors.New("请求录制元数据编码失败"))
+		http.Error(w, "代理无法创建请求", http.StatusServiceUnavailable)
+		return
+	}
+	// 完整采集先暂缓上报；下游返回节点标识后转换为指标，未识别时释放为完整记录。
+	if err := d.Recorder.RecordHeld(id, "request.started", start, nil); err != nil {
+		reported.Do(func() { d.OnError(fmt.Errorf("请求录制不可用: %w", err)) })
+	}
 	record := func(kind string, metadata any, payload []byte) {
-		encoded, err := json.Marshal(metadata)
-		if err == nil {
-			err = d.Recorder.Record(id, kind, string(encoded), payload)
+		encoded, encodeErr := json.Marshal(metadata)
+		if encodeErr == nil {
+			encodeErr = d.Recorder.Record(id, kind, string(encoded), payload)
 		}
-		if err != nil {
+		if encodeErr != nil {
 			// Recorder 的错误文案是固定字符串，不含请求内容，可以原样上报。
-			reported.Do(func() { d.OnError(fmt.Errorf("请求录制不可用: %w", err)) })
+			reported.Do(func() { d.OnError(fmt.Errorf("请求录制不可用: %w", encodeErr)) })
 		}
 	}
-	record("request.started", map[string]any{
-		"method": req.Method, "path": req.URL.RequestURI(), "timestamp": time.Now().UTC().Format(time.RFC3339Nano),
-		"upstream": target.String(), "headers": originalHeaders, "mode": "direct_report",
-	}, nil)
 	// 模型改写后转发的是新正文；观测数据仍记录调用方发出的原始字节，与请求头保持同一视图。
 	if rewritten {
 		record("request.body_chunk", struct{}{}, body)
@@ -181,11 +257,14 @@ func (d Direct) serveHTTP(w http.ResponseWriter, req *http.Request, selection ro
 	if algorithm == "" && selection.ForceCompression {
 		algorithm = "zstd"
 	}
-	if err := prepareClientRequest(req, "", algorithm, false); err != nil {
+	if err := prepareClientRequest(req, algorithm); err != nil {
 		d.OnError(errors.New("请求压缩初始化失败"))
 		record("request.failed", map[string]any{"reason": "compression_error"}, nil)
 		recorder.Finish()
 		record("metrics.completed", recorder.Snapshot(), nil)
+		if releaseErr := d.Recorder.ReleaseHeld(id); releaseErr != nil {
+			reported.Do(func() { d.OnError(errors.New("完整记录恢复失败")) })
+		}
 		if finishErr := d.Recorder.Finish(id); finishErr != nil {
 			reported.Do(func() { d.OnError(errors.New("请求录制无法结束")) })
 		}
@@ -193,7 +272,7 @@ func (d Direct) serveHTTP(w http.ResponseWriter, req *http.Request, selection ro
 		return
 	}
 	var failed bool
-	var rewriteErr error
+	var linked bool
 	defer func() {
 		failure := recover()
 		if failure != nil || !requestEnded.Load() || (!failed && !responseEnded.Load()) {
@@ -203,26 +282,32 @@ func (d Direct) serveHTTP(w http.ResponseWriter, req *http.Request, selection ro
 		}
 		recorder.Finish()
 		record("metrics.completed", recorder.Snapshot(), nil)
-		if err := d.Recorder.Finish(id); err != nil {
-			reported.Do(func() { d.OnError(errors.New("请求录制无法结束")) })
+		// 队列只能转换尚未确认上报的暂缓事件，失败时保留完整记录避免数据丢失。
+		if linked {
+			metricsMetadata, ok := marshalMetadata(recorder.Snapshot())
+			if !ok {
+				d.OnError(errors.New("链路指标编码失败"))
+			} else if err := d.Recorder.CompleteHeldMetrics(id, chainMetricsMetadata(outgoing), metricsMetadata); err != nil {
+				reported.Do(func() { d.OnError(errors.New("链路指标转换失败")) })
+			}
+		} else {
+			if err := d.Recorder.ReleaseHeld(id); err != nil {
+				reported.Do(func() { d.OnError(errors.New("完整记录恢复失败")) })
+			}
+			if err := d.Recorder.Finish(id); err != nil {
+				reported.Do(func() { d.OnError(errors.New("请求录制无法结束")) })
+			}
 		}
 		if failure != nil {
 			panic(failure)
 		}
 	}()
 	proxy := httputil.ReverseProxy{
-		ErrorLog: log.New(proxyErrorLog{report: d.OnError}, "", 0),
-		Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
-			if rewriteErr != nil {
-				return nil, rewriteErr
-			}
-			return d.Transport.RoundTrip(request)
-		}),
+		ErrorLog:      log.New(proxyErrorLog{report: d.OnError}, "", 0),
+		Transport:     d.Transport,
 		FlushInterval: -1,
 		Rewrite: func(out *httputil.ProxyRequest) {
 			out.SetURL(target)
-			// ReverseProxy 已删除逐跳头，再应用规则，不能把原始逐跳头加回去。
-			out.Out.Header, rewriteErr = routing.ApplyHeaders(out.Out.Header, selection.Headers)
 			if responseTransformAllowed(req) && len(selection.ResponseCompression) > 0 {
 				out.Out.Header.Set("Accept-Encoding", strings.Join(selection.ResponseCompression, ", "))
 			}
@@ -240,6 +325,9 @@ func (d Direct) serveHTTP(w http.ResponseWriter, req *http.Request, selection ro
 			}
 		},
 		ModifyResponse: func(response *http.Response) error {
+			// 链路头要在清除之前读取，清除后无法再判断相邻节点是否已记录。
+			linked = linkedResponse(response.Header)
+			chain.ClearHeaders(response.Header)
 			record("response.started", map[string]any{"status": response.StatusCode, "headers": response.Header}, nil)
 			body := observedBody{ReadCloser: response.Body, onRead: func(bytes []byte) { record("response.body_chunk", struct{}{}, bytes) }, onEnd: func(err error) {
 				if errors.Is(err, io.EOF) {
@@ -268,15 +356,6 @@ func (d Direct) serveHTTP(w http.ResponseWriter, req *http.Request, selection ro
 
 // serveWebSocket 透明转发 WebSocket 握手和双向帧流，并把两个方向的原始帧写入本地队列。
 func (d Direct) serveWebSocket(w http.ResponseWriter, req *http.Request, selection routing.Resolved) {
-	if d.ResolveHeaders != nil {
-		var err error
-		selection.Headers, err = d.ResolveHeaders(selection)
-		if err != nil {
-			d.OnError(errors.New("请求头配置解密失败"))
-			http.Error(w, "请求头配置无法用于转发", http.StatusBadGateway)
-			return
-		}
-	}
 	target, err := url.Parse(selection.Target)
 	if err != nil || target.Host == "" || target.User != nil || target.RawQuery != "" || target.Fragment != "" ||
 		(target.Scheme != "http" && target.Scheme != "https") {
@@ -293,6 +372,15 @@ func (d Direct) serveWebSocket(w http.ResponseWriter, req *http.Request, selecti
 	var reported sync.Once
 	var requestEnded, responseEnded atomic.Bool
 	var failed atomic.Bool
+	incoming, hasIncoming := incomingChain(req)
+	outgoing, chainErr := outgoingChain(incoming, hasIncoming)
+	if chainErr != nil {
+		d.OnError(errors.New("生成链路标识失败"))
+		http.Error(w, "代理无法创建请求", http.StatusServiceUnavailable)
+		return
+	}
+	setOutgoingChain(req.Header, outgoing)
+	var linked bool
 	record := func(kind string, metadata any, payload []byte) {
 		encoded, encodeErr := json.Marshal(metadata)
 		if encodeErr == nil {
@@ -302,11 +390,22 @@ func (d Direct) serveWebSocket(w http.ResponseWriter, req *http.Request, selecti
 			reported.Do(func() { d.OnError(fmt.Errorf("请求录制不可用: %w", encodeErr)) })
 		}
 	}
-	originalHeaders := req.Header.Clone()
-	record("request.started", map[string]any{
+	originalHeaders := recordedRequestHeaders(req)
+	startMetadata := map[string]any{
 		"method": req.Method, "path": req.URL.RequestURI(), "timestamp": time.Now().UTC().Format(time.RFC3339Nano),
 		"upstream": target.String(), "headers": originalHeaders, "mode": "direct_report", "protocol": "websocket",
-	}, nil)
+		"trace_id": outgoing.Trace,
+	}
+	start, ok := marshalMetadata(startMetadata)
+	if !ok {
+		d.OnError(errors.New("请求录制元数据编码失败"))
+		http.Error(w, "代理无法创建请求", http.StatusServiceUnavailable)
+		return
+	}
+	// 与 HTTP 路径一致：完整采集先暂缓，上游声明负责记录时转换为链路指标。
+	if err := d.Recorder.RecordHeld(id, "request.started", start, nil); err != nil {
+		reported.Do(func() { d.OnError(fmt.Errorf("请求录制不可用: %w", err)) })
+	}
 	defer func() {
 		if !requestEnded.Load() || !responseEnded.Load() || failed.Load() {
 			record("capture.incomplete", map[string]any{"reason": "websocket_incomplete"}, nil)
@@ -317,24 +416,29 @@ func (d Direct) serveWebSocket(w http.ResponseWriter, req *http.Request, selecti
 		}
 		recorder.Finish()
 		record("metrics.completed", recorder.Snapshot(), nil)
-		if finishErr := d.Recorder.Finish(id); finishErr != nil {
-			reported.Do(func() { d.OnError(errors.New("请求录制无法结束")) })
+		if linked {
+			metricsMetadata, metricsOK := marshalMetadata(recorder.Snapshot())
+			if !metricsOK {
+				d.OnError(errors.New("链路指标编码失败"))
+			} else if heldErr := d.Recorder.CompleteHeldMetrics(id, chainMetricsMetadata(outgoing), metricsMetadata); heldErr != nil {
+				reported.Do(func() { d.OnError(errors.New("链路指标转换失败")) })
+			}
+		} else {
+			if releaseErr := d.Recorder.ReleaseHeld(id); releaseErr != nil {
+				reported.Do(func() { d.OnError(errors.New("完整记录恢复失败")) })
+			}
+			if finishErr := d.Recorder.Finish(id); finishErr != nil {
+				reported.Do(func() { d.OnError(errors.New("请求录制无法结束")) })
+			}
 		}
 	}()
-	var rewriteErr error
 	proxy := httputil.ReverseProxy{
-		ErrorLog: log.New(proxyErrorLog{report: d.OnError}, "", 0),
-		Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
-			if rewriteErr != nil {
-				return nil, rewriteErr
-			}
-			return d.Transport.RoundTrip(request)
-		}),
+		ErrorLog:      log.New(proxyErrorLog{report: d.OnError}, "", 0),
+		Transport:     d.Transport,
 		FlushInterval: -1,
 		Rewrite: func(out *httputil.ProxyRequest) {
 			out.SetURL(target)
 			// 非 Responses 连接不改写帧，让两端自行协商 WebSocket 扩展。
-			out.Out.Header, rewriteErr = routing.ApplyHeaders(out.Out.Header, selection.Headers)
 			for _, value := range out.In.Header.Values("Connection") {
 				for _, name := range strings.Split(value, ",") {
 					// ReverseProxy 为升级握手恢复的 Upgrade 头不能在此删除。
@@ -347,6 +451,9 @@ func (d Direct) serveWebSocket(w http.ResponseWriter, req *http.Request, selecti
 			out.Out = out.Out.WithContext(recorder.Context(out.Out.Context()))
 		},
 		ModifyResponse: func(response *http.Response) error {
+			// 链路头要在清除之前读取，清除后无法再判断相邻节点是否已记录。
+			linked = linkedResponse(response.Header)
+			chain.ClearHeaders(response.Header)
 			record("response.started", map[string]any{"status": response.StatusCode, "headers": response.Header, "protocol": "websocket"}, nil)
 			if response.StatusCode == http.StatusSwitchingProtocols {
 				connection, ok := response.Body.(io.ReadWriteCloser)
