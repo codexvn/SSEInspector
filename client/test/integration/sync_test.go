@@ -194,7 +194,7 @@ func TestNodeThroughReceiver(t *testing.T) {
 	}
 	var failures atomic.Int32
 	server := newServer(proxy.Through{Direct: &proxy.Direct{AuthKeys: []string{testAccessKey}, Transport: transport, Recorder: capture.New(nil), Rules: rootRules(target),
-		OnError: func(error) { failures.Add(1) }}})
+		NewID: func() (string, error) { return "integration-through", nil }, OnError: func(error) { failures.Add(1) }}})
 	defer server.Close()
 	payload := strings.Repeat(`{"model":"echo-test"}`, 1000)
 	request, err := http.NewRequest(http.MethodPost, server.URL+"/client-through-echo", strings.NewReader(payload))
@@ -209,7 +209,7 @@ func TestNodeThroughReceiver(t *testing.T) {
 	body, readErr := io.ReadAll(response.Body)
 	response.Body.Close()
 	if err != nil || readErr != nil || response.StatusCode != http.StatusOK || string(body) != payload {
-		t.Fatalf("中转正文不一致: status=%d, len=%d, err=%v", response.StatusCode, len(body), err)
+		t.Fatalf("中转正文不一致: status=%d, len=%d, err=%v, body=%q", response.StatusCode, len(body), err, string(body))
 	}
 	if failures.Load() != 0 {
 		t.Fatal("中转代理报告了失败")

@@ -354,6 +354,8 @@ func (d Direct) serveHTTP(w http.ResponseWriter, req *http.Request, selection ro
 	}
 	var failed bool
 	var linked bool
+	// 直连请求在确认上游不负责记录后立即恢复上报，使服务端能在响应结束前收到增量事件。
+	var released bool
 	defer func() {
 		failure := recover()
 		// 先关闭监听器并等待排空，再读取终止标记，避免遗漏最后一个网络块。
@@ -394,8 +396,10 @@ func (d Direct) serveHTTP(w http.ResponseWriter, req *http.Request, selection ro
 				reported.Do(func() { d.OnError(errors.New("链路指标转换失败")) })
 			}
 		} else {
-			if err := d.Recorder.ReleaseHeld(id); err != nil {
-				reported.Do(func() { d.OnError(errors.New("完整记录恢复失败")) })
+			if !released {
+				if err := d.Recorder.ReleaseHeld(id); err != nil {
+					reported.Do(func() { d.OnError(errors.New("完整记录恢复失败")) })
+				}
 			}
 			if err := d.Recorder.Finish(id); err != nil {
 				reported.Do(func() { d.OnError(errors.New("请求录制无法结束")) })
@@ -431,6 +435,13 @@ func (d Direct) serveHTTP(w http.ResponseWriter, req *http.Request, selection ro
 			// 链路头要在清除之前读取，清除后无法再判断相邻节点是否已记录。
 			linked = linkedResponse(response.Header)
 			chain.ClearHeaders(response.Header)
+			if !linked {
+				if err := d.Recorder.ReleaseHeld(id); err != nil {
+					reported.Do(func() { d.OnError(errors.New("完整记录恢复失败")) })
+				} else {
+					released = true
+				}
+			}
 			record("response.started", map[string]any{"status": response.StatusCode, "headers": response.Header}, nil)
 			upstreamResponse = response
 			terminal = newTerminalWatcher(response.Header.Get("Content-Type"), response.Header.Get("Content-Encoding"))
@@ -490,6 +501,7 @@ func (d Direct) serveWebSocket(w http.ResponseWriter, req *http.Request, selecti
 	}
 	writeChainHeaders(req.Header, outgoing, selection.HideChainHeaders)
 	var linked bool
+	var released bool
 	// 非 101 的握手响应仍按 HTTP 正文判定完整性，规则与普通请求一致。
 	var handshakeResponse *http.Response
 	var handshakeBytesRead atomic.Int64
@@ -541,8 +553,10 @@ func (d Direct) serveWebSocket(w http.ResponseWriter, req *http.Request, selecti
 				reported.Do(func() { d.OnError(errors.New("链路指标转换失败")) })
 			}
 		} else {
-			if releaseErr := d.Recorder.ReleaseHeld(id); releaseErr != nil {
-				reported.Do(func() { d.OnError(errors.New("完整记录恢复失败")) })
+			if !released {
+				if releaseErr := d.Recorder.ReleaseHeld(id); releaseErr != nil {
+					reported.Do(func() { d.OnError(errors.New("完整记录恢复失败")) })
+				}
 			}
 			if finishErr := d.Recorder.Finish(id); finishErr != nil {
 				reported.Do(func() { d.OnError(errors.New("请求录制无法结束")) })
@@ -575,6 +589,13 @@ func (d Direct) serveWebSocket(w http.ResponseWriter, req *http.Request, selecti
 			// 链路头要在清除之前读取，清除后无法再判断相邻节点是否已记录。
 			linked = linkedResponse(response.Header)
 			chain.ClearHeaders(response.Header)
+			if !linked {
+				if err := d.Recorder.ReleaseHeld(id); err != nil {
+					reported.Do(func() { d.OnError(errors.New("完整记录恢复失败")) })
+				} else {
+					released = true
+				}
+			}
 			record("response.started", map[string]any{"status": response.StatusCode, "headers": response.Header, "protocol": "websocket"}, nil)
 			if response.StatusCode == http.StatusSwitchingProtocols {
 				connection, ok := response.Body.(io.ReadWriteCloser)

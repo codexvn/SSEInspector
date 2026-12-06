@@ -45,7 +45,7 @@ export async function clientSyncStatus(db: DataSource): Promise<Array<{
     p.last_seen_at AS lastSeenAt
     FROM (SELECT client_id FROM client_sync_requests UNION SELECT client_id FROM client_sync_presence) c
     LEFT JOIN (SELECT r.client_id,
-    SUM(CASE WHEN m.state IS NULL OR m.state = 'retry' THEN 1 ELSE 0 END) AS pending,
+    SUM(CASE WHEN m.state IS NULL OR m.state IN ('retry', 'pending') THEN 1 ELSE 0 END) AS pending,
     SUM(CASE WHEN m.state = 'completed' THEN 1 ELSE 0 END) AS completed,
     SUM(CASE WHEN m.state = 'failed' THEN 1 ELSE 0 END) AS failed
     FROM client_sync_requests r LEFT JOIN client_sync_materializations m USING (client_id, epoch, request_id)
@@ -98,7 +98,7 @@ export async function initializeClientSyncJournal(db: DataSource): Promise<void>
     client_id TEXT NOT NULL, epoch TEXT NOT NULL, request_id TEXT NOT NULL,
     sequence INTEGER NOT NULL, event_id TEXT NOT NULL, kind TEXT NOT NULL,
     metadata TEXT NOT NULL, payload BLOB NOT NULL, payload_sha256 TEXT NOT NULL,
-    event_sha256 TEXT NOT NULL,
+    event_sha256 TEXT NOT NULL, received_at INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (client_id, epoch, request_id, sequence)
   )`);
   await db.query(`CREATE TABLE IF NOT EXISTS client_sync_event_payload_parts (
@@ -110,7 +110,7 @@ export async function initializeClientSyncJournal(db: DataSource): Promise<void>
   )`);
   await db.query(`CREATE TABLE IF NOT EXISTS client_sync_materializations (
     client_id TEXT NOT NULL, epoch TEXT NOT NULL, request_id TEXT NOT NULL,
-    record_id TEXT, state TEXT NOT NULL, error TEXT,
+    record_id TEXT, state TEXT NOT NULL, error TEXT, applied_through INTEGER NOT NULL DEFAULT -1,
     PRIMARY KEY (client_id, epoch, request_id)
   )`);
   await db.query(`CREATE TABLE IF NOT EXISTS client_sync_presence (
@@ -119,6 +119,15 @@ export async function initializeClientSyncJournal(db: DataSource): Promise<void>
   const materializationColumns: Array<{ name: string }> = await db.query("PRAGMA table_info(client_sync_materializations)");
   if (!materializationColumns.some(column => column.name === 'failed_at')) {
     await db.query('ALTER TABLE client_sync_materializations ADD COLUMN failed_at INTEGER');
+  }
+  if (!materializationColumns.some(column => column.name === 'applied_through')) {
+    await db.query('ALTER TABLE client_sync_materializations ADD COLUMN applied_through INTEGER NOT NULL DEFAULT -1');
+  }
+  // 在途请求按 committed_through 与 applied_through 的差值选取，索引避免全表扫描。
+  await db.query('CREATE INDEX IF NOT EXISTS idx_client_sync_materializations_state ON client_sync_materializations (state)');
+  const eventColumns: Array<{ name: string }> = await db.query("PRAGMA table_info(client_sync_events)");
+  if (!eventColumns.some(column => column.name === 'received_at')) {
+    await db.query('ALTER TABLE client_sync_events ADD COLUMN received_at INTEGER NOT NULL DEFAULT 0');
   }
   // 客户端与服务端各自使用单调时钟，指标按记录关联，不直接相减。
   await db.query(`CREATE TABLE IF NOT EXISTS client_sync_linked_metrics (
@@ -210,9 +219,9 @@ async function commitEvent(manager: EntityManager, clientId: string, event: Clie
   );
   await manager.query(
     `INSERT OR IGNORE INTO client_sync_events
-      (client_id, epoch, request_id, sequence, event_id, kind, metadata, payload, payload_sha256, event_sha256)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    [...identity, event.eventId, event.kind, event.metadata, Buffer.from(event.payload), event.payloadSha256, digest],
+      (client_id, epoch, request_id, sequence, event_id, kind, metadata, payload, payload_sha256, event_sha256, received_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [...identity, event.eventId, event.kind, event.metadata, Buffer.from(event.payload), event.payloadSha256, digest, Date.now()],
   );
   const rows: Array<{ event_sha256: string }> = await manager.query(
     'SELECT event_sha256 FROM client_sync_events WHERE client_id = ? AND epoch = ? AND request_id = ? AND sequence = ?',
@@ -221,12 +230,12 @@ async function commitEvent(manager: EntityManager, clientId: string, event: Clie
   if (rows[0]?.event_sha256 !== digest) throw new Error('同步事件序号冲突');
 }
 
-/** 已物化或失败的请求不再接收新事件，但允许逐事件核验后重传。 */
+/** 已物化或失败的请求不再接收新事件；在途（pending）记录继续接收增量。 */
 async function rejectLateEvent(manager: EntityManager, identity: Array<string | number>): Promise<void> {
   const materialized: Array<{ state: string }> = await manager.query(
     'SELECT state FROM client_sync_materializations WHERE client_id = ? AND epoch = ? AND request_id = ?', identity.slice(0, 3),
   );
-  if (!materialized.length) return;
+  if (!materialized.length || (materialized[0].state !== 'completed' && materialized[0].state !== 'failed')) return;
   const existing: Array<{ present: number }> = await manager.query(
     'SELECT 1 AS present FROM client_sync_events WHERE client_id = ? AND epoch = ? AND request_id = ? AND sequence = ?', identity,
   );
@@ -278,9 +287,9 @@ export async function commitStagedClientSyncEvent(
     } else {
       await manager.query('INSERT OR IGNORE INTO client_sync_requests (client_id, epoch, request_id) VALUES (?, ?, ?)', identity.slice(0, 3));
       await manager.query(`INSERT INTO client_sync_events
-        (client_id, epoch, request_id, sequence, event_id, kind, metadata, payload, payload_sha256, event_sha256)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [...identity, event.eventId, event.kind, event.metadata, Buffer.alloc(0), event.payloadSha256, digest]);
+        (client_id, epoch, request_id, sequence, event_id, kind, metadata, payload, payload_sha256, event_sha256, received_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [...identity, event.eventId, event.kind, event.metadata, Buffer.alloc(0), event.payloadSha256, digest, Date.now()]);
       await manager.query(`INSERT INTO client_sync_event_payload_parts (client_id, epoch, request_id, sequence, part, payload)
         SELECT ?, ?, ?, ?, part, payload FROM client_sync_stage.client_sync_upload_parts WHERE upload_id = ? ORDER BY part`,
       [...identity, uploadId]);

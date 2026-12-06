@@ -8,7 +8,7 @@ SSEInspector 是 OpenAI / Anthropic API 的透明代理检查器：客户端把�
 
 `client/` 是独立的 Go 模块，源码放在 `client/src/`，黑盒测试放在 `client/test/`。`client/src/main.go` 加密配置并启动本机代理、后台同步与管理页面；`init` 命令使用已有 GPG 密钥创建配置、主密钥文件和队列，从标准输入读取同步令牌。队列以 `libsqlite3` 构建标签链接 SQLCipher，打开队列前验证加密能力，拒绝以普通 SQLite 创建明文队列。
 
-转发目标只来自规则，客户端可以脱离 SSEInspector 独立完成分流与模型映射。`upstreams` 数组中的目标全部平级，不再配置上游类型；客户端所在节点是否处于链路，由下游响应中的 `X-Ssei-Node` 声明决定。未命中任何规则的请求返回 404，客户端不发出上游请求，也不产生上报事件。直连上游由客户端在旁路录制请求、响应与指标后通过后台任务同步记录；经 SSEInspector 转发的请求由服务端录制，客户端只上报链路指标。同步请求凭 `X-SSEI-Client-Token` 完成认证。配置版本为 3，版本 1 与版本 2 的配置读取时直接拒绝并要求重新初始化，不做迁移。客户端要求至少配置一把调用方访问密钥；未配置时管理页面仍可打开，但代理拒绝全部请求。链路头只用于记录关联，不承担身份认证。每个上游可以开启「隐藏客户端标识头」：开启后转发请求不携带 `X-Ssei-*` 链路头，第三方上游无法识别本机客户端。转发到 SSEInspector 的上游必须保持默认值（照常发送链路头），因为服务端只有在收到链路头时才回 `X-Ssei-Node`，客户端据此只上报指标；隐藏后服务端与客户端会各自记录同一条请求。设计依据与方案对比见 `客户端独立分流与可选中继方案.md`。
+转发目标只来自规则，客户端可以脱离 SSEInspector 独立完成分流与模型映射。`upstreams` 数组中的目标全部平级，不再配置上游类型；客户端所在节点是否处于链路，由下游响应中的 `X-Ssei-Node` 声明决定。未命中任何规则的请求返回 404，客户端不发出上游请求，也不产生上报事件。直连上游由客户端在旁路录制请求、响应与指标后通过后台任务同步记录；经 SSEInspector 转发的请求由服务端录制，客户端只上报链路指标。直连记录在响应头到达、确认上游未声明负责记录后立即解除上报暂缓，事件随产生随上传，服务端因此能在响应结束前显示增长中的内容；声明负责记录的相邻节点保持暂缓到终态，只上报链路指标。同步请求凭 `X-SSEI-Client-Token` 完成认证。配置版本为 3，版本 1 与版本 2 的配置读取时直接拒绝并要求重新初始化，不做迁移。客户端要求至少配置一把调用方访问密钥；未配置时管理页面仍可打开，但代理拒绝全部请求。链路头只用于记录关联，不承担身份认证。每个上游可以开启「隐藏客户端标识头」：开启后转发请求不携带 `X-Ssei-*` 链路头，第三方上游无法识别本机客户端。转发到 SSEInspector 的上游必须保持默认值（照常发送链路头），因为服务端只有在收到链路头时才回 `X-Ssei-Node`，客户端据此只上报指标；隐藏后服务端与客户端会各自记录同一条请求。设计依据与方案对比见 `客户端独立分流与可选中继方案.md`。
 
 ### 模型规则与凭据
 
@@ -64,9 +64,11 @@ SSEInspector 是 OpenAI / Anthropic API 的透明代理检查器：客户端把�
 
 代理端提供 `POST /client-sync/v1/events:batch` 接收接口，使用管理页面签发的独立客户端令牌认证，令牌摘要保存在数据库旁的 `client-sync.json`。接口支持 zstd 压缩的 multipart 事件，并按块交给 Recorder Worker；Worker 将事件清单解析到内存，正文分块暂存于连接专属的 SQLite 临时数据库。临时数据库随连接关闭而清理，位于服务端的临时数据与服务端数据库一样不由客户端密钥加密；接入端不会修改连接的 `temp_store` 设置。
 
-Recorder Worker 按需创建 `client_sync_requests`、`client_sync_events`、`client_sync_event_payload_parts`、`client_sync_materializations` 与 `client_sync_presence` 表，并设置 SQLite 连接的 `synchronous=FULL`。初始化会为旧版本建立的库补齐 `client_sync_materializations.failed_at` 列和 `client_sync_presence` 表，已有数据保持不变。事件的客户端身份来自认证结果，Worker 增量计算载荷摘要；通过校验后，事件与正文分块在同一事务中发布。同一客户端、队列世代、请求和序号重复到达时，内容一致视为重传，内容冲突则回滚整个事务。事务提交后返回最高连续序号及已观察到的缺口。
+Recorder Worker 按需创建 `client_sync_requests`、`client_sync_events`、`client_sync_event_payload_parts`、`client_sync_materializations` 与 `client_sync_presence` 表，并设置 SQLite 连接的 `synchronous=FULL`。初始化会为旧版本建立的库补齐 `client_sync_materializations.failed_at`、`client_sync_materializations.applied_through`、`client_sync_events.received_at` 列和 `client_sync_presence` 表，已有数据保持不变。事件的客户端身份来自认证结果，Worker 增量计算载荷摘要；通过校验后，事件与正文分块在同一事务中发布。同一客户端、队列世代、请求和序号重复到达时，内容一致视为重传，内容冲突则回滚整个事务。事务提交后返回最高连续序号及已观察到的缺口。
 
-当直连请求的结束指标和此前事件均已连续提交时，Recorder Worker 将事件恢复为请求记录，并在同一事务中写入原始响应、工具调用和恢复标记。恢复标记阻止重复创建记录，并阻止请求结束后追加事件；不同客户端或队列世代的工具结果互不回填。未完成的请求保留在接收日志中，不显示为已完成记录。恢复目前会在 Recorder Worker 中汇集完整正文并解析，大正文可能增加内存占用和阻塞时间，需要进一步优化。
+直连请求的事件在等待结束指标期间就会逐步物化：Recorder Worker 只读取已确认到 `committed_through` 的事件，按 `applied_through` 增量应用请求正文与响应分块，并写入一条 `finished='pending'` 的请求记录。该记录使用首次分配并通过 `client_sync_materializations.record_id` 固定的记录 ID，列表与详情页立即可见；响应正文以流式快照经 `/api/events` 推送，详情页随分块增长。分块按到达时间 `received_at` 计算在途耗时，服务端时钟只在本机内比较。`pending` 状态的恢复标记允许后续事件继续进入接收日志，`applied_through` 记录已应用到的事件序号，避免重复读取和重复写入。Worker 重启后不保留内存快照，会从已确认事件重新播放，得到相同的在途内容。
+
+当直连请求的结束指标和此前事件均已连续提交时，Recorder Worker 将事件恢复为完整请求记录，并在同一事务中 upsert 同 ID 的记录、写入原始响应、替换工具调用和恢复标记。终态物化会重新读取全部事件并重新解析，结果不再依赖在途阶段的内存状态；恢复标记阻止重复创建记录，并阻止请求结束后追加事件；不同客户端或队列世代的工具结果互不回填。完整性判定仍以结束指标和生命周期校验为准，在途展示不会把残缺响应当作已完成记录。终态恢复会在 Recorder Worker 中汇集完整正文并解析，大正文可能增加内存占用和阻塞时间，需要进一步优化。
 
 客户端采集的记录额外保存本机测得的连接阶段指标：`dns_ms`、`connect_ms`、`tls_ms` 与 `connection_reused`。这些值只在客户端采集的记录中存在，HTTP 代理记录为 null；连接复用时三段耗时为 null。详情页的耗时分解在「发送请求」段之前插入 DNS、建立连接、TLS 握手三段，「发送请求」只显示扣除连接阶段后的上传时间；连接阶段全部缺失时保持原有四段形态。
 

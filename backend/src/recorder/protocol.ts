@@ -110,6 +110,7 @@ export type WsCaptureCloseReason = 'downstream_closed' | 'upstream_closed' | 'up
  */
 export type MainToRecorderMessage =
   | { type: 'client-sync.materialize' }
+  | { type: 'client-sync.partial' }
   | { type: 'capture.start'; metadata: CaptureMetadata }
   | { type: 'capture.request_chunk'; id: string; chunk: Uint8Array }
   | { type: 'capture.request_end'; id: string; at: number }

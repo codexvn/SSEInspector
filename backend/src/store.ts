@@ -342,12 +342,7 @@ export async function upsertRecord(r: RecordedRequest): Promise<void> {
   const existing = await repo.findOneBy({ id: r.id });
   if (existing && r.state === 'streaming') {
     // 流式进行中：仅更新轻量列，不重写 blob（避免每 200ms 重写 MB 级 JSON）
-    await repo.update({ id: r.id }, {
-      duration_ms: r.durationMs,
-      status: r.responseStatus,
-      model: summary.model,
-      preview: summary.preview || null,
-    });
+    await repo.update({ id: r.id }, streamingColumns(r, summary, false));
   } else {
     // 全量写入（流式开始 / 流式完成 / 非流式 / 错误）
     const row = recordRow(r, summary);
@@ -365,15 +360,81 @@ export async function upsertRecord(r: RecordedRequest): Promise<void> {
   emitter.emit('update', summary);
 }
 
+/**
+ * 流式进行中允许更新的轻量列；正文只保留在内存快照，避免按块重写大字段。
+ * 客户端上报的请求额外同步字节数与分段时间，本地录制由终态物化一次性补齐。
+ */
+function streamingColumns(
+  r: RecordedRequest, summary: RecordSummary, withMetrics: boolean, extra: Record<string, unknown> = {},
+): Record<string, unknown> {
+  const columns: Record<string, unknown> = {
+    duration_ms: r.durationMs,
+    status: r.responseStatus,
+    model: summary.model,
+    preview: summary.preview || null,
+    ...extra,
+  };
+  if (!withMetrics) return columns;
+  return {
+    ...columns,
+    response_bytes: r.responseBytes ?? null,
+    response_chars: r.responseChars ?? null,
+    request_bytes: r.requestBytes ?? null,
+    request_sent_ms: r.requestSentMs ?? null,
+    response_start_ms: r.responseStartMs ?? null,
+    first_chunk_ms: r.firstChunkMs ?? null,
+    response_chunk_count: r.responseChunkCount ?? null,
+  };
+}
+
+/**
+ * 客户端上报的在途请求：先写入记录行，页面即可在请求结束前看到条目与增长中的正文。
+ * 只更新轻量列，正文以内存快照经 SSE 推送，终态物化时再一次性写入完整字段。
+ */
+export async function upsertClientSyncStreamingRecord(
+  r: RecordedRequest, manager?: import('typeorm').EntityManager,
+): Promise<void> {
+  resolveRecordIdentity({ path: r.path, apiType: r.apiType, apiEndpoint: r.apiEndpoint });
+  if (r.streamText != null) streamBuf.set(r.id, r.streamText);
+  const summary = toSummary(r);
+  const repo = manager ? manager.getRepository(RequestEntity) : reqRepo();
+  const existing = await repo.findOneBy({ id: r.id });
+  if (existing) {
+    await repo.update({ id: r.id }, streamingColumns(r, summary, true, { finished: 'pending' }));
+  } else {
+    await repo.insert(recordRow(r, summary));
+  }
+  emitter.emit('update', summary);
+}
+
+/**
+ * 在途记录的处理失败：保留记录行并置为失败终态，避免列表里留下永久「进行中」的孤立条目。
+ * 只修改已存在且仍处于 pending 的行，不覆盖终态记录。
+ */
+export async function failClientSyncRecord(
+  manager: import('typeorm').EntityManager, id: string, reason: string,
+): Promise<void> {
+  streamBuf.delete(id);
+  const repo = manager.getRepository(RequestEntity);
+  const existing = await repo.findOneBy({ id });
+  if (!existing || existing.finished !== 'pending') return;
+  await repo.update({ id, finished: 'pending' }, { finished: 'error', error: reason });
+  const updated = await repo.findOneBy({ id });
+  if (updated) emitter.emit('update', entityToSummary(updated));
+}
+
 /** 同步重放的记录、原始响应与工具调用必须由调用方的事务一起提交。 */
 export async function insertClientSyncRecord(
   manager: import('typeorm').EntityManager, r: RecordedRequest, entries: ToolCallEntry[],
   updates: Array<{ tool_call_id: string; result: string }>, source: { clientId: string; epoch: string },
 ): Promise<void> {
-  await manager.getRepository(RequestEntity).insert(recordRow(r, toSummary(r)));
+  // 在途阶段可能已经插入同一 ID 的行，终态改用 upsert 原地补齐。
+  await manager.getRepository(RequestEntity).save(recordRow(r, toSummary(r)));
   if (r.responseRawBody !== undefined) {
-    await manager.getRepository(RawResponse).insert({ request_id: r.id, body: r.responseRawBody });
+    await manager.getRepository(RawResponse).save({ request_id: r.id, body: r.responseRawBody });
   }
+  // 重试可能重复写入工具调用；先清理本记录的旧行再插入。
+  await manager.getRepository(ToolCall).delete({ request_id: r.id });
   if (entries.length) {
     const createdAt = new Date().toISOString();
     await manager.getRepository(ToolCall).insert(entries.map(entry => ({
@@ -389,8 +450,9 @@ export async function insertClientSyncRecord(
   }
 }
 
-/** 仅在重放事务提交之后向页面发布记录。 */
+/** 仅在重放事务提交之后向页面发布记录，并释放该记录的内存流式快照。 */
 export function publishClientSyncRecord(r: RecordedRequest): void {
+  streamBuf.delete(r.id);
   emitter.emit('update', toSummary(r));
 }
 

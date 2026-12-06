@@ -28,6 +28,8 @@ type wsTurn struct {
 	upstream   *wsUpstream
 	recorder   *metrics.Recorder
 	finished   bool
+	// released 标记该轮已提前恢复上报；终态不再重复释放暂缓状态。
+	released bool
 }
 
 type wsUpstream struct {
@@ -123,8 +125,10 @@ func (d Direct) serveResponsesWebSocket(w http.ResponseWriter, req *http.Request
 				reportOnce.Do(func() { d.OnError(errors.New("WebSocket 链路指标转换失败")) })
 			}
 		} else {
-			if err := d.Recorder.ReleaseHeld(turn.id); err != nil {
-				reportOnce.Do(func() { d.OnError(errors.New("WebSocket 完整记录恢复失败")) })
+			if !turn.released {
+				if err := d.Recorder.ReleaseHeld(turn.id); err != nil {
+					reportOnce.Do(func() { d.OnError(errors.New("WebSocket 完整记录恢复失败")) })
+				}
 			}
 			record(turn.id, "metrics.completed", turn.recorder.Snapshot(), nil)
 		}
@@ -415,6 +419,12 @@ func (d Direct) serveResponsesWebSocket(w http.ResponseWriter, req *http.Request
 			record(id, "request.body_chunk", struct{}{}, payload)
 			record(id, "request.body_completed", struct{}{}, nil)
 			record(id, "response.started", map[string]any{"status": 101, "headers": map[string]string{}}, nil)
+			// 直连轮次无需等待连接结束：立即恢复上报，服务端按消息增量展示。
+			if releaseErr := d.Recorder.ReleaseHeld(id); releaseErr != nil {
+				reportOnce.Do(func() { d.OnError(errors.New("WebSocket 完整记录恢复失败")) })
+			} else {
+				turn.released = true
+			}
 		}
 		mu.Unlock()
 		if event.Model != "" && selection.UpstreamModel != "" {

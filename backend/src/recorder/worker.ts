@@ -70,6 +70,8 @@ let clientSyncJournalReady = false;
 let clientSyncIngress: import('./client-sync-ingress').ClientSyncIngress | null = null;
 let clientSyncMaterializeScheduled = false;
 let clientSyncMaterializeRetry: NodeJS.Timeout | null = null;
+let clientSyncPartialScheduled = false;
+let clientSyncPartialTimer: NodeJS.Timeout | null = null;
 let activeArchive: { worker: Worker; waiters: number[]; stagedPath: string; tempDir: string; finalPath: string; fileName: string; keepCount: number; progressPath: string; dataVersion: number; finished: boolean } | null = null;
 let archiveStatus: { state: 'idle' | 'running' | 'completed' | 'failed'; deleted?: number; archivedFile?: string; total?: number; error?: string } = { state: 'idle' };
 
@@ -109,7 +111,10 @@ async function initialize(): Promise<void> {
   }
   parentPort!.on('message', enqueueMessage);
   send({ type: 'ready' });
-  if (clientSyncJournalReady) scheduleClientSyncMaterialization();
+  if (clientSyncJournalReady) {
+    scheduleClientSyncMaterialization();
+    scheduleClientSyncPartial();
+  }
 }
 
 /** 每次只恢复一个请求，让已经排队的录制消息有机会先执行。 */
@@ -117,6 +122,23 @@ function scheduleClientSyncMaterialization(): void {
   if (shuttingDown || clientSyncMaterializeScheduled) return;
   clientSyncMaterializeScheduled = true;
   enqueueMessage({ type: 'client-sync.materialize' });
+}
+
+/**
+ * 在途增量按时间片批量处理，避免同步队列积压时饿死本地录制消息。
+ * 传入 delay 用于合并窗口到期后的补写；期间不重复排队。
+ */
+function scheduleClientSyncPartial(delay = 0): void {
+  if (shuttingDown || clientSyncPartialScheduled || clientSyncPartialTimer) return;
+  if (delay > 0) {
+    clientSyncPartialTimer = setTimeout(() => {
+      clientSyncPartialTimer = null;
+      scheduleClientSyncPartial();
+    }, delay);
+    return;
+  }
+  clientSyncPartialScheduled = true;
+  enqueueMessage({ type: 'client-sync.partial' });
 }
 
 /**
@@ -279,6 +301,23 @@ async function handleMessage(message: MainToRecorderMessage): Promise<void> {
       }
       return;
     }
+    case 'client-sync.partial': {
+      clientSyncPartialScheduled = false;
+      const { AppDataSource } = require('../db') as typeof import('../db');
+      const materializer = require('./client-sync-materializer') as typeof import('./client-sync-materializer');
+      const deadline = Date.now() + 25;
+      let more = true;
+      try {
+        while (more && Date.now() < deadline && !shuttingDown) more = await materializer.applyNextClientSyncPartial(AppDataSource);
+      } catch (error) {
+        logger.error({ err: serializeError(error) }, 'client sync partial apply failed');
+      }
+      // 超过时间片仍有积压时重新排队，让录制与查询消息插队执行。
+      if (more) scheduleClientSyncPartial();
+      // 已应用但处于合并窗口内的内容由定时补写负责落库。
+      else if (materializer.hasDeferredClientSyncPartial()) scheduleClientSyncPartial(200);
+      return;
+    }
     case 'capture.start':
       captures.set(message.metadata.id, {
         metadata: message.metadata,
@@ -404,6 +443,9 @@ async function handleMessage(message: MainToRecorderMessage): Promise<void> {
     case 'shutdown':
       shuttingDown = true;
       if (clientSyncMaterializeRetry) clearTimeout(clientSyncMaterializeRetry);
+      if (clientSyncPartialTimer) clearTimeout(clientSyncPartialTimer);
+      const materializer = require('./client-sync-materializer') as typeof import('./client-sync-materializer');
+      materializer.stopClientSyncPartial();
       await shutdown();
       return;
   }
@@ -836,6 +878,7 @@ async function handleRpc(correlationId: number, method: RecorderRpcMethod, args:
         if (!clientSyncIngress) throw new Error('同步上传未初始化');
         value = await clientSyncIngress.finish(args[0] as string);
         scheduleClientSyncMaterialization();
+        scheduleClientSyncPartial();
         break;
       case 'client-sync.abort':
         await clientSyncIngress?.abort(args[0] as string);
@@ -853,6 +896,7 @@ async function handleRpc(correlationId: number, method: RecorderRpcMethod, args:
           AppDataSource, args[0] as string, args[1] as import('./client-sync-journal').ClientSyncEvent[],
         );
         scheduleClientSyncMaterialization();
+        scheduleClientSyncPartial();
         break;
       }
       case 'web-auth.configure': {

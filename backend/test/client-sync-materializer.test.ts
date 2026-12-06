@@ -13,6 +13,7 @@ import {
   clientSyncFailures, clientSyncStatus, commitClientSyncEvents, initializeClientSyncJournal,
   retryClientSyncFailures, touchClientSyncPresence, type ClientSyncEvent,
 } from '../src/recorder/client-sync-journal';
+import { streamBuf } from '../src/store';
 
 function events(requestId: string, request: unknown, response: Buffer): ClientSyncEvent[] {
   const parts: Array<[string, object, Buffer]> = [
@@ -35,7 +36,7 @@ async function run(): Promise<void> {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'ssei-materialize-test-'));
   const database = path.join(dir, 'test.db');
   setConfig({ dbPath: database });
-  const { materializeNextClientSyncRequest } = await import('../src/recorder/client-sync-materializer');
+  const { applyNextClientSyncPartial, materializeNextClientSyncRequest } = await import('../src/recorder/client-sync-materializer');
   const db = new DataSource({ type: 'better-sqlite3', database, synchronize: true, entities: [RequestEntity, RawResponse, ToolCall] });
   try {
     await db.initialize();
@@ -166,6 +167,62 @@ async function run(): Promise<void> {
     const closedRow = (await db.query(`SELECT r.error AS error FROM requests r
       JOIN client_sync_materializations m ON m.record_id = r.id WHERE m.request_id = 'closed-early'`))[0];
     assert.equal(closedRow.error, '调用方在响应完成前断开');
+
+    // 在途请求：响应尚未结束时也应出现记录与逐步增长的正文，终态沿用同一记录 ID。
+    const live = events('live', { messages: [] }, Buffer.from('{"ok":true}'));
+    await commitClientSyncEvents(db, 'client-a', live.slice(0, 5));
+    assert.equal(await applyNextClientSyncPartial(db), true);
+    const partial = (await db.query(`SELECT r.id, r.finished, r.status FROM requests r
+      JOIN client_sync_materializations m ON m.record_id = r.id WHERE m.request_id = 'live'`))[0];
+    assert.equal(partial.finished, 'pending', '在途记录不能提前标记完成');
+    assert.equal(partial.status, 200, '响应头到达后应显示状态码');
+    assert.equal(streamBuf.get(partial.id), '{"ok":true}', '在途正文应写入流式快照');
+    assert.equal(await applyNextClientSyncPartial(db), false, '没有新事件时不应重复应用');
+    await commitClientSyncEvents(db, 'client-a', live.slice(5));
+    assert.equal(await materializeNextClientSyncRequest(db), true);
+    assert.equal((await db.query("SELECT COUNT(*) AS n FROM requests WHERE id = ?", [partial.id]))[0].n, 1,
+      '终态必须复用同一记录 ID，不能产生第二行');
+    assert.equal(streamBuf.get(partial.id), undefined, '终态后释放流式快照');
+
+    // 在途记录物化失败：保留同一记录行并置为失败态，重试不得产生重复记录。
+    const broken = events('broken-live', {}, Buffer.from('{}'));
+    broken[2] = { ...broken[2], kind: 'request.started', metadata: '{}' };
+    await commitClientSyncEvents(db, 'client-a', broken.slice(0, 5));
+    assert.equal(await applyNextClientSyncPartial(db), true);
+    const pendingId = (await db.query(
+      "SELECT record_id AS recordId FROM client_sync_materializations WHERE request_id = 'broken-live'",
+    ))[0].recordId as string;
+    assert.ok(pendingId, '在途阶段应分配记录 ID');
+    await commitClientSyncEvents(db, 'client-a', broken.slice(5));
+    assert.equal(await materializeNextClientSyncRequest(db), true);
+    const failed = (await db.query('SELECT finished, error FROM requests WHERE id = ?', [pendingId]))[0];
+    assert.equal(failed.finished, 'error', '失败的在途记录必须收敛为失败终态');
+    assert.equal(streamBuf.get(pendingId), undefined, '失败后释放流式快照');
+    assert.equal((await db.query(`SELECT COUNT(*) AS n FROM requests r
+      JOIN client_sync_materializations m ON m.record_id = r.id WHERE m.request_id = 'broken-live'`))[0].n, 1,
+    '失败重试不得产生重复记录');
+    await retryClientSyncFailures(db, 'client-a');
+    while (await materializeNextClientSyncRequest(db)) { /* 重试后仍是同一行。 */ }
+    assert.equal((await db.query("SELECT COUNT(*) AS n FROM requests WHERE id = ?", [pendingId]))[0].n, 1,
+      '重试后仍复用原记录 ID');
+
+    // 序号缺口只跳过该请求，不能阻塞其他请求的在途展示。
+    const gap = events('gap', { messages: [] }, Buffer.from('{}'));
+    await commitClientSyncEvents(db, 'client-a', [gap[0], gap[2]]);
+    const healthy = events('healthy', { messages: [] }, Buffer.from('{"ok":1}'));
+    await commitClientSyncEvents(db, 'client-a', healthy.slice(0, 5));
+    await applyNextClientSyncPartial(db);
+    assert.equal((await db.query(`SELECT COUNT(*) AS n FROM requests r
+      JOIN client_sync_materializations m ON m.record_id = r.id WHERE m.request_id = 'healthy'`))[0].n, 1,
+    '有缺口请求存在时其他请求仍应增量物化');
+
+    // 升级前的旧事件 received_at 为 0，不能算出天文数字的耗时。
+    await commitClientSyncEvents(db, 'client-a', events('legacy-time', { messages: [] }, Buffer.from('{}')).slice(0, 5));
+    await db.query("UPDATE client_sync_events SET received_at = 0 WHERE request_id = 'legacy-time'");
+    await applyNextClientSyncPartial(db);
+    const legacy = (await db.query(`SELECT r.duration_ms AS durationMs FROM requests r
+      JOIN client_sync_materializations m ON m.record_id = r.id WHERE m.request_id = 'legacy-time'`))[0];
+    assert.ok(legacy && Number(legacy.durationMs) < 60_000, '零值接收时间不能参与耗时计算');
   } finally {
     if (db.isInitialized) await db.destroy();
     await fs.rm(dir, { recursive: true, force: true });
